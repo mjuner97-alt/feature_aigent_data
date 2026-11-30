@@ -52,7 +52,20 @@ let searchId = 0;
 const custom = ref(false);
 const initialRules = ref('[]');
 const draftRules = ref<PptMaterialIgnoreRule[]>([]);
-const hasDepartmentRules = computed(() => custom.value || JSON.stringify(draftRules.value) !== initialRules.value);
+const ruleEditor = ref<InstanceType<typeof PptInlineIgnoreRules>>();
+const rulesChanged = computed(() => JSON.stringify(draftRules.value) !== initialRules.value);
+const hasDepartmentRules = computed(() => custom.value || rulesChanged.value);
+const ruleStatus = computed(() => {
+  if (!hasDepartmentRules.value) return { label: '沿用材料类型', type: 'info' as const };
+  if (draftRules.value.length) return { label: '部门自定义', type: 'primary' as const };
+  return { label: rulesChanged.value ? '待清空部门规则' : '部门规则已清空', type: 'warning' as const };
+});
+const ruleEmptyText = computed(() => {
+  if (!selectedDepartment.value || !selectedType.value) return '选择材料类型和部门后可配置忽略规则。';
+  if (!hasDepartmentRules.value) return '当前材料类型暂无忽略规则。';
+  return rulesChanged.value ? '保存后，该部门处理此类材料时将不应用任何忽略规则。'
+    : '该部门处理此类材料时，不应用任何忽略规则。';
+});
 const ruleState = ref<'ready' | 'loading' | 'failed'>('ready');
 const editorLoading = ref(false);
 let editorRequest = 0;
@@ -130,7 +143,8 @@ async function loadEditor() {
   for (const person of people) choices.value.set(person.userId, person);
   custom.value = scoped?.ignoreSettings.custom ?? false;
   draftRules.value = scoped?.ignoreSettings.rules.map(rule => ({ ...rule })) ?? [];
-  if (!custom.value) await loadMaterialRules();
+  if (custom.value) initialRules.value = JSON.stringify(draftRules.value);
+  else await loadMaterialRules();
   if (request === editorRequest) editorLoading.value = false;
 }
 
@@ -172,10 +186,12 @@ async function save() {
   const type = selectedType.value;
   if (!name || !type || !rulesEditable.value || editorLoading.value || ruleState.value === 'loading') return;
   const customRules = hasDepartmentRules.value;
+  const rules = customRules ? ruleEditor.value?.prepareSave() : [];
+  if (!rules) return;
   saving.value = true;
   saveError.value = '';
   try {
-    const ignoreSettings = { custom: customRules, rules: customRules ? draftRules.value : [] };
+    const ignoreSettings = { custom: customRules, rules };
     await updatePptScopedDepartmentSettings(name, type, { supervisorIds: selected.value, ignoreSettings });
     editorOpen.value = false;
     emit('changed');
@@ -309,14 +325,14 @@ onMounted(load);
             <el-option v-for="person in personOptions" :key="person.userId" :value="person.userId" :label="personLabel(person)" />
           </el-select>
         </el-form-item>
-        <PptInlineIgnoreRules v-model="draftRules" :key="JSON.stringify([selectedType, selectedDepartment])"
-          @update:model-value="custom = true"
-          :state="ruleState" :readonly="!rulesEditable" editable-values
-          :empty-text="!selectedDepartment || !selectedType ? '选择材料类型和部门后可配置忽略规则。'
-            : hasDepartmentRules ? '当前部门的忽略规则为空。' : '当前材料类型暂无忽略规则。'">
+        <PptInlineIgnoreRules ref="ruleEditor" v-model="draftRules" :key="JSON.stringify([selectedType, selectedDepartment])"
+          :state="ruleState" :readonly="!rulesEditable" :empty-text="ruleEmptyText">
+          <template #status>
+            <el-tag v-if="selectedDepartment && selectedType" size="small" :type="ruleStatus.type">{{ ruleStatus.label }}</el-tag>
+          </template>
           <template #description>
-            <small v-if="selectedDepartment && selectedType && ruleState === 'ready'">
-              {{ hasDepartmentRules ? '保存后，这组规则只用于当前部门和材料类型。' : '当前沿用材料类型的规则，修改后可保存为部门规则。' }}
+            <small v-if="selectedDepartment && selectedType && ruleState === 'ready' && !hasDepartmentRules">
+              修改并保存后，将使用部门自己的规则。
             </small>
           </template>
           <el-button v-if="ruleState === 'failed'" link type="primary" native-type="button"

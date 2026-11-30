@@ -3,7 +3,6 @@ package com.agentscopea2a.v2.pptanomaly;
 import com.agentscopea2a.v2.auth.controller.AuthController;
 import com.agentscopea2a.v2.auth.entity.DeveloperPlPersonInfo;
 import com.agentscopea2a.v2.auth.mapper.DeveloperPlPersonInfoMapper;
-import com.agentscopea2a.v2.pptanomaly.PptAnomalyController.FeedbackNotification;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -42,7 +41,10 @@ public class PptReportNotificationController {
     public record Recipients(List<String> to, List<String> cc, Map<String, String> names) {}
 
     /** 部门的默认通知名单和维护标记。 */
-    public record Configuration(String department, String materialType, boolean editable, Recipients recipients) {}
+    public record Configuration(String department, String materialType, boolean editable, Recipients recipients,
+                                List<String> materialTypes) {}
+
+    public record ConfigurationEdit(List<String> to, List<String> cc, List<String> materialTypes) {}
 
     /** 列出所有部门的报告通知配置，并标记每行是否可以维护。 */
     @GetMapping("/configurations")
@@ -53,6 +55,7 @@ public class PptReportNotificationController {
         var access = service.configDepartmentAccess(userId);
         var names = namesFor(saved.stream().map(service::reportRecipients)
                 .flatMap(value -> Stream.concat(value.to().stream(), value.cc().stream())).distinct().toList());
+        var links = service.reportConfigTypes();
         return saved.stream().map(row -> {
             var value = service.reportRecipients(row);
             var departmentNames = new HashMap<String, String>();
@@ -60,8 +63,9 @@ public class PptReportNotificationController {
                 if (names.containsKey(id)) departmentNames.put(id, names.get(id));
             });
             return new Configuration(row.department(), row.materialType(), access.canMaintain(row.department()),
-                    new Recipients(value.to(), value.cc(), departmentNames));
-        }).toList();
+                    new Recipients(value.to(), value.cc(), departmentNames),
+                    PptConfigMaterialTypes.visibleTypes(links, row.department(), row.materialType()));
+        }).filter(row -> row.materialType().equals(row.materialTypes().get(0))).toList();
     }
 
     /** 获取部门选项及当前用户的维护标记，供通知和督办人配置共用。 */
@@ -106,8 +110,8 @@ public class PptReportNotificationController {
     /** 校验部门维护权限和收件账号后，保存默认收件人和抄送人。 */
     @PutMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void save(@RequestParam String department, @RequestParam String materialType,
-            @RequestBody FeedbackNotification body,
+    public void save(@RequestParam String department, @RequestParam(defaultValue = "") String materialType,
+            @RequestBody ConfigurationEdit body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         var name = department.strip();
         service.configDepartmentAccess(userId).requireMaintenance(name);
@@ -122,7 +126,7 @@ public class PptReportNotificationController {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "默认名单中有人员台账无法识别的账号");
             }
         }
-        service.saveReportRecipients(name, materialType, to, cc);
+        service.saveReportRecipients(name, materialType, body.materialTypes(), to, cc);
     }
 
     @DeleteMapping

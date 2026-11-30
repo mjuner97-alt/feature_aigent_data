@@ -1,6 +1,7 @@
 package com.agentscopea2a.v2.pptanomaly;
 import com.agentscopea2a.config.datasource.GaussConfig;
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
+import com.agentscopea2a.mapper.gauss.PptNotificationType;
 import com.agentscopea2a.v2.auth.controller.AuthController;
 import com.agentscopea2a.v2.auth.entity.DeveloperPlPersonInfo;
 import com.agentscopea2a.v2.auth.mapper.DeveloperPlPersonInfoMapper;
@@ -69,10 +70,11 @@ public class PptAnomalyController {
         return service.notificationRecords(versionId, service.recordDepartments(userId, canViewAllFeedback(userId)));
     }
 
-    /** 按批次和登录人部门权限查询已保存的发信名单。 */
+    /** 按批次、版本、通知类型和登录人部门权限查询已发送的通知。 */
     @GetMapping("/notifications")
     public PptAnomalyService.SentMailPage sentMailPage(@RequestParam(required = false) Long batchId,
             @RequestParam(required = false) Long versionId,
+            @RequestParam(required = false) PptNotificationType notificationType,
             @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size,
             @RequestParam(defaultValue = "true") boolean includeFilters,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -81,7 +83,7 @@ public class PptAnomalyController {
                 || (versionId != null && (batchId == null || versionId < 1))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无效的通知记录查询参数");
         }
-        return service.sentMailPage(batchId, versionId, page, size,
+        return service.sentMailPage(batchId, versionId, notificationType, page, size,
                 service.recordDepartments(userId, canViewAllFeedback(userId)), includeFilters);
     }
 

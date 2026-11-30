@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { getPptSentMailPage, type PptSentMailPage } from '../../api/pptAnomaly';
+import { getPptSentMailPage, pptNotificationTypeLabels, type PptNotificationType, type PptSentMailPage } from '../../api/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
 
 const route = useRoute();
@@ -13,6 +13,11 @@ function queryId(value: unknown) {
 }
 const batchId = computed(() => queryId(route.query.batchId));
 const versionId = computed(() => batchId.value === undefined ? undefined : queryId(route.query.versionId));
+const notificationType = computed(() => {
+  const value = route.query.notificationType;
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(pptNotificationTypeLabels, value)
+    ? value as PptNotificationType : undefined;
+});
 const page = ref(1);
 const pageSize = 20;
 const result = ref<PptSentMailPage>();
@@ -42,7 +47,8 @@ async function load(refreshFilters = false) {
   loading.value = true;
   error.value = '';
   try {
-    const data = await getPptSentMailPage(page.value, batchId.value, versionId.value, includeFilters, request.signal);
+    const data = await getPptSentMailPage(page.value, batchId.value, versionId.value, includeFilters, request.signal,
+      notificationType.value);
     if (request.signal.aborted) return;
     if (includeFilters) filters.value = data.filters;
     result.value = data;
@@ -65,6 +71,14 @@ function filterVersion(value: number | '' | undefined) {
   void router.replace({ query: { ...route.query, versionId: typeof value === 'number' ? String(value) : undefined } });
 }
 
+function filterNotificationType(value: PptNotificationType | '' | undefined) {
+  void router.replace({ query: { ...route.query, notificationType: value || undefined } });
+}
+
+function notificationTypeLabel(type: PptNotificationType) {
+  return pptNotificationTypeLabels[type] ?? pptNotificationTypeLabels.UNKNOWN;
+}
+
 function recipientLabel(id: string) {
   const name = result.value?.names[id];
   return name && name !== id ? `${name}（${id}）` : id;
@@ -77,8 +91,8 @@ function showRecipients(group: keyof typeof recipientGroups, ids: string[]) {
   fullListOpen.value = true;
 }
 
-watch([batchId, versionId], () => { page.value = 1; }, { flush: 'sync' });
-watch([batchId, versionId, page], () => { void load(); }, { immediate: true });
+watch([batchId, versionId, notificationType], () => { page.value = 1; }, { flush: 'sync' });
+watch([batchId, versionId, notificationType, page], () => { void load(); }, { immediate: true });
 onBeforeUnmount(() => activeRequest?.abort());
 </script>
 
@@ -95,6 +109,10 @@ onBeforeUnmount(() => activeRequest?.abort());
         :disabled="batchId === undefined"
         @change="filterVersion">
         <el-option v-for="version in versions" :key="version.versionId" :label="`v${version.versionNo}`" :value="version.versionId" />
+      </el-select>
+      <el-select :model-value="notificationType" class="ppt-filter-select notification-type-filter" clearable
+        aria-label="筛选通知类型" placeholder="全部通知类型" @change="filterNotificationType">
+        <el-option v-for="(label, type) in pptNotificationTypeLabels" :key="type" :label="label" :value="type" />
       </el-select>
       <el-button :loading="loading" @click="load(true)">刷新</el-button>
     </PptListFilterBar>
@@ -113,6 +131,11 @@ onBeforeUnmount(() => activeRequest?.abort());
         <template #default="{ row }">
           <el-tag size="small" type="info" effect="plain">v{{ row.versionNo }}</el-tag>
           <small class="truncate file-name" :title="row.fileName">{{ row.fileName }}</small>
+        </template>
+      </el-table-column>
+      <el-table-column label="通知类型" width="132">
+        <template #default="{ row }">
+          <el-tag size="small" effect="plain" :title="row.subject">{{ notificationTypeLabel(row.notificationType) }}</el-tag>
         </template>
       </el-table-column>
       <el-table-column prop="department" label="部门" min-width="105" show-overflow-tooltip />
@@ -156,6 +179,7 @@ onBeforeUnmount(() => activeRequest?.abort());
 .notification-records { padding: clamp(12px, 1.5vw, 20px); }
 .notification-filters { --ppt-filter-width: 220px; margin-bottom: 12px; }
 .version-filter { --ppt-filter-width: 128px; }
+.notification-type-filter { --ppt-filter-width: 152px; }
 h2 { margin: 0; color: #142441; font-size: 22px; }
 .el-alert { margin-bottom: 10px; }
 .notification-table { width: 100%; border-radius: 10px; }

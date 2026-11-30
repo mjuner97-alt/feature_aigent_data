@@ -2,6 +2,7 @@ package com.agentscopea2a.v2.pptanomaly;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
+import com.agentscopea2a.mapper.gauss.PptNotificationType;
 import com.agentscopea2a.config.datasource.GaussConfig;
 
 import com.agentscopea2a.v2.pptanomaly.PptAnomalyModels.Batch;
@@ -240,15 +241,17 @@ public class PptAnomalyService {
     }
 
     public record SentMail(long id, String batchName, int versionNo, String fileName, String department,
-                           String subject, List<String> to, List<String> cc, LocalDateTime sentAt) {}
+                           String subject, List<String> to, List<String> cc, LocalDateTime sentAt,
+                           PptNotificationType notificationType) {}
     public record SentMailPage(List<SentMail> rows, long total, Map<String, String> names,
                                List<PptAnomalyMapper.SentMailFilter> filters) {}
 
-    SentMailPage sentMailPage(Long batchId, Long versionId, int page, int size, List<String> departments,
-                              boolean includeFilters) {
-        var rows = persistence.sentMailPage(batchId, versionId, departments, size, (long) (page - 1) * size).stream()
+    SentMailPage sentMailPage(Long batchId, Long versionId, PptNotificationType notificationType, int page, int size,
+                              List<String> departments, boolean includeFilters) {
+        var rows = persistence.sentMailPage(batchId, versionId, notificationType, departments, size,
+                        (long) (page - 1) * size).stream()
                 .map(row -> new SentMail(row.id(), row.batchName(), row.versionNo(), row.fileName(), row.department(),
-                        row.subject(), readList(row.toUsers()), readList(row.ccUsers()), row.sentAt()))
+                        row.subject(), readList(row.toUsers()), readList(row.ccUsers()), row.sentAt(), row.notificationType()))
                 .toList();
         var ids = rows.stream().flatMap(row -> java.util.stream.Stream.concat(row.to().stream(), row.cc().stream()))
                 .filter(Objects::nonNull).distinct().toList();
@@ -257,7 +260,7 @@ public class PptAnomalyService {
             people.selectByUserIds(ids).stream().filter(person -> person.getName() != null && !person.getName().isBlank())
                     .forEach(person -> names.putIfAbsent(person.getUserId(), person.getName()));
         }
-        return new SentMailPage(rows, persistence.countSentMails(batchId, versionId, departments), names,
+        return new SentMailPage(rows, persistence.countSentMails(batchId, versionId, notificationType, departments), names,
                 includeFilters ? persistence.sentMailFilters(departments) : List.of());
     }
 
@@ -649,14 +652,49 @@ public class PptAnomalyService {
         return id;
     }
 
-    void saveReportRecipients(String department, String materialType, List<String> to, List<String> cc) {
-        persistence.saveReportRecipients(department, requireMaterialTypeId(materialType), write(to), write(cc));
+    List<PptAnomalyMapper.SharedConfigType> reportConfigTypes() {
+        return persistence.sharedConfigTypes("report-notification");
     }
 
-    void deleteReportRecipients(String department, String materialType) {
-        if (persistence.deleteReportRecipients(department, requireMaterialTypeId(materialType)) == 0) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "报告通知配置不存在");
+    @Transactional(GaussConfig.TX_NAME)
+    public void saveReportRecipients(String department, String materialType, List<String> materialTypes,
+                                     List<String> to, List<String> cc) {
+        var configTypes = new PptConfigMaterialTypes(persistence);
+        Long original = materialTypes != null && materialType.isBlank() ? null : requireMaterialTypeId(materialType);
+        var membership = configTypes.change("report-notification", department, original, materialTypes, this::requireMaterialTypeId);
+        if (membership.selected().isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择至少一种材料类型");
         }
+        if (materialTypes != null) {
+            var existingTypes = allReportRecipients().stream().filter(row -> department.equals(row.department()))
+                    .map(row -> requireMaterialTypeId(row.materialType())).toList();
+            if (original != null && !existingTypes.contains(original)) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "报告通知配置不存在");
+            }
+            if (membership.selected().stream().anyMatch(id -> existingTypes.contains(id) && !membership.previous().contains(id))) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "所选材料类型已有该部门的报告通知配置");
+            }
+        }
+        for (long typeId : membership.selected()) {
+            persistence.saveReportRecipients(department, typeId, write(to), write(cc));
+        }
+        for (long typeId : membership.previous()) {
+            if (!membership.selected().contains(typeId)) persistence.deleteReportRecipients(department, typeId);
+        }
+        configTypes.save("report-notification", department, membership);
+    }
+
+    @Transactional(GaussConfig.TX_NAME)
+    public void deleteReportRecipients(String department, String materialType) {
+        var configTypes = new PptConfigMaterialTypes(persistence);
+        var membership = configTypes.change("report-notification", department, requireMaterialTypeId(materialType),
+                List.of(), this::requireMaterialTypeId);
+        for (long typeId : membership.previous()) {
+            if (persistence.deleteReportRecipients(department, typeId) == 0) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "报告通知配置不存在");
+            }
+        }
+        configTypes.save("report-notification", department, membership);
     }
 
     public record AssignmentOptions(List<PptAnomalyMapper.PageAssignment> pages, List<String> departments) {}
@@ -1365,7 +1403,7 @@ public class PptAnomalyService {
         long typeId = versionMaterialScope(versionId);
         // 导入与配置页对全局默认板块和标题使用同一权限。
         boolean maintainDefaults = canManageBoardsAndTitles(userId);
-        if (maintainDefaults && typeId != 0 && persistence.lockMaterialTypeName(typeId) == null) {
+        if (maintainDefaults && typeId != 0 && !persistence.lockConfigMaterialTypes().contains(typeId)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "材料类型配置已变更，请重试");
         }
         if (!maintainDefaults && assignments.stream().filter(Objects::nonNull)
@@ -1559,20 +1597,33 @@ public class PptAnomalyService {
             }
         }
         for (String board : newBoards) persistence.ensureBoard(board, typeId);
+        var sharedBoards = maintainDefaults && !defaultOwners.isEmpty()
+                ? persistence.sharedConfigTypes("board") : List.<PptAnomalyMapper.SharedConfigType>of();
         for (String board : defaultOwners) {
-            persistence.rememberBoardOwner(board, owners.get(board), typeId);
+            for (long member : PptConfigMaterialTypes.memberIds(sharedBoards, board, typeId)) {
+                persistence.rememberBoardOwner(board, owners.get(board), member);
+            }
         }
+        var sharedTitles = maintainDefaults && (!confirmedTitles.isEmpty() || !handlerUpdates.isEmpty())
+                ? persistence.sharedConfigTypes("title") : List.<PptAnomalyMapper.SharedConfigType>of();
         for (var entry : confirmedTitles.entrySet()) {
             String title = entry.getKey();
             if (conflictingTitles.contains(title)) continue;
-            persistence.rememberSection(title, entry.getValue().section(), typeId);
-            if (persistence.scanRules(typeId).stream().noneMatch(r -> importTitleKey(r.title(), configuredTitles).equals(title))) {
-                persistence.rememberScope(title, entry.getValue().mode(), typeId);
+            String section = entry.getValue().section();
+            var members = PptConfigMaterialTypes.memberIds(sharedTitles, title, typeId);
+            boolean updateScope = persistence.scanRules(typeId).stream()
+                    .noneMatch(rule -> importTitleKey(rule.title(), configuredTitles).equals(title));
+            for (long member : members) {
+                persistence.rememberSection(title, section, member);
+                if (updateScope) persistence.rememberScope(title, entry.getValue().mode(), member);
             }
         }
         for (var entry : handlerUpdates.entrySet()) {
             // 写入默认经办人时与配置页共用标题锁。
-            if (maintainDefaults) persistence.lockConfiguredTitle(entry.getKey(), typeId);
+            var members = PptConfigMaterialTypes.memberIds(sharedTitles, entry.getKey(), typeId);
+            if (maintainDefaults) {
+                for (long member : members) persistence.lockConfiguredTitle(entry.getKey(), member);
+            }
             for (String id : entry.getValue()) {
                 var person = ledgerPerson(id);
                 if (person == null || person.depts().isEmpty()) {
@@ -1580,8 +1631,10 @@ public class PptAnomalyService {
                 }
                 if (maintainDefaults) {
                     // 即使本次没有命中该部门，也记住上传时确认的标题经办人。
-                    for (String department : person.depts()) {
-                        persistence.insertTitleHandler(entry.getKey(), department, person.userId(), typeId);
+                    for (long member : members) {
+                        for (String department : person.depts()) {
+                            persistence.insertTitleHandler(entry.getKey(), department, person.userId(), member);
+                        }
                     }
                 }
             }

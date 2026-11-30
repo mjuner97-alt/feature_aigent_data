@@ -92,6 +92,12 @@ public interface PptAnomalyMapper {
     Long findMaterialTypeConfigId(@Param("name") String name);
     long materialTypeConfigId(@Param("name") String name);
     String lockMaterialTypeName(@Param("id") long id);
+    List<Long> lockConfigMaterialTypes();
+    record SharedConfigType(String groupId, String name, long typeId, String materialType) {}
+    List<SharedConfigType> sharedConfigTypes(@Param("kind") String kind);
+    boolean isSharedConfigEntry(@Param("id") long id);
+    void setSharedConfigGroup(@Param("kind") String kind, @Param("name") String name,
+                              @Param("typeId") long typeId, @Param("groupId") String groupId);
     int renameBatchMaterialType(@Param("previousName") String previousName, @Param("name") String name);
     boolean materialNotificationsEnabledThisWeek(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now);
     boolean materialNotificationsAllowed(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now,
@@ -116,12 +122,15 @@ public interface PptAnomalyMapper {
                               String toUsers, String ccUsers, String sentBy, String status,
                               java.time.LocalDateTime sentAt) {}
     record SentMailRow(long id, String batchName, int versionNo, String fileName, String department,
-                       String subject, String toUsers, String ccUsers, java.time.LocalDateTime sentAt) {}
+                       String subject, String toUsers, String ccUsers, java.time.LocalDateTime sentAt,
+                       PptNotificationType notificationType) {}
     record SentMailFilter(long batchId, String batchName, long versionId, int versionNo) {}
     List<SentMailRow> sentMailPage(@Param("batchId") Long batchId, @Param("versionId") Long versionId,
+                                   @Param("notificationType") PptNotificationType notificationType,
                                    @Param("departments") List<String> departments,
                                    @Param("size") int size, @Param("offset") long offset);
     long countSentMails(@Param("batchId") Long batchId, @Param("versionId") Long versionId,
+                        @Param("notificationType") PptNotificationType notificationType,
                         @Param("departments") List<String> departments);
     List<SentMailFilter> sentMailFilters(@Param("departments") List<String> departments);
     List<FeedbackMailRecord> feedbackMailRecords(@Param("versionId") long versionId,
@@ -140,7 +149,8 @@ public interface PptAnomalyMapper {
                                              @Param("subject") String subject);
     int recordFeedbackMail(@Param("versionId") long versionId, @Param("department") String department,
                            @Param("subject") String subject, @Param("body") String body, @Param("toUsers") String toUsers,
-                           @Param("ccUsers") String ccUsers, @Param("sender") String sender);
+                           @Param("ccUsers") String ccUsers, @Param("sender") String sender,
+                           @Param("notificationType") PptNotificationType notificationType);
     /** 反馈任务、通知及反馈时间关联查询的持久化结果。 */
     record FeedbackRecordRow(long batchId, String batchName, long versionId, int versionNo, String fileName,
                              String recipient, Long findingId, Integer pageNo, String title, String section,

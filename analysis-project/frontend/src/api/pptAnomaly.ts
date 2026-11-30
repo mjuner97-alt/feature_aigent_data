@@ -2,9 +2,20 @@
 /** 例会材料接口层，统一处理材料导入、配置、反馈、附件及结果导出请求。 */
 import type { PptBatch, PptBatchSummary, PptFinding, PptSectionWork, PptSlide, PptVersion, PptVersionWork } from '../types/pptAnomaly';
 const base='/api/ppt-anomaly';
+export const pptNotificationTypeLabels = {
+  INITIAL_ANALYSIS: '首次分析通知',
+  REANALYSIS: '重新分析通知',
+  ASSIGNMENT_CHANGE: '经办人调整',
+  OVERDUE_REMINDER: '逾期催复',
+  COMPLETION_REPORT: '自动完成报告',
+  MANUAL_REPORT: '手动发送报告',
+  UNKNOWN: '类型未识别',
+} as const;
+export type PptNotificationType = keyof typeof pptNotificationTypeLabels;
+
 export interface PptSentMail {
   id: number; batchName: string; versionNo: number; fileName: string; department: string;
-  subject: string; to: string[]; cc: string[]; sentAt: string;
+  subject: string; to: string[]; cc: string[]; sentAt: string; notificationType: PptNotificationType;
 }
 export interface PptSentMailPage {
   rows: PptSentMail[];
@@ -14,10 +25,11 @@ export interface PptSentMailPage {
 }
 
 export async function getPptSentMailPage(page: number, batchId?: number, versionId?: number,
-  includeFilters = true, signal?: AbortSignal) {
+  includeFilters = true, signal?: AbortSignal, notificationType?: PptNotificationType) {
   const query = new URLSearchParams({ page: String(page), includeFilters: String(includeFilters) });
   if (batchId !== undefined) query.set('batchId', String(batchId));
   if (versionId !== undefined) query.set('versionId', String(versionId));
+  if (notificationType !== undefined) query.set('notificationType', notificationType);
   return parse<PptSentMailPage>(await fetch(`${base}/notifications?${query}`, {
     headers: headers(), cache: 'no-store', signal,
   }));
@@ -115,7 +127,7 @@ export interface PptReportRecipients {
 }
 
 export interface PptReportConfiguration {
-  department: string; materialType: string; editable: boolean; recipients: PptReportRecipients;
+  department: string; materialType: string; materialTypes?: string[]; editable: boolean; recipients: PptReportRecipients;
 }
 
 export async function listPptReportConfigurations() {
@@ -136,9 +148,10 @@ export async function getPptReportRecipients(department: string, versionId: numb
   }));
 }
 
-export async function savePptReportRecipients(department: string, materialType: string, { to, cc }: PptReportRecipients) {
+export async function savePptReportRecipients(department: string, materialType: string, { to, cc }: PptReportRecipients,
+  materialTypes?: string[]) {
   const response = await fetch(`${reportNotification}?${new URLSearchParams({ department, materialType })}`, {
-    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ to, cc }),
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ to, cc, materialTypes }),
   });
   if (!response.ok) await parse(response);
 }

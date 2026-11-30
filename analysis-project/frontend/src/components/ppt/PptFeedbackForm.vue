@@ -473,8 +473,8 @@ function insertTable() {
             @click="openReuse">复用上一版反馈</el-button>
           <el-button v-if="editing" size="small" type="primary" :disabled="editorDisabled || !draft || conflict"
             @click="emit('save')">保存本页</el-button>
-          <button v-else class="tool" type="button" :disabled="saving || loadingFeedback || loadFailed"
-            @click="startEditing">编辑</button>
+          <el-button v-else size="small" :disabled="saving || loadingFeedback || loadFailed"
+            @click="startEditing">编辑</el-button>
         </template>
       </div>
     </div>
@@ -580,8 +580,8 @@ function insertTable() {
 .composer { border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; }
 .composer-editing:focus-within { border-color: #2563eb; box-shadow: 0 0 0 2px #dbeafe; }
 .feedback-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
-.feedback-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.feedback-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.feedback-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+.feedback-actions .el-button { margin: 0; }
 :global(.ppt-feedback-history-dialog.el-dialog) {
   --el-dialog-padding-primary: clamp(14px, 2vw, 24px);
   --el-dialog-border-radius: 14px;
@@ -671,7 +671,7 @@ function insertTable() {
 @media (max-width: 640px) {
   .edit-comparison { grid-template-columns: minmax(0, 1fr); }
 }
-.draft-status { align-self: center; color: #80520c; font-size: 13px; }
+.draft-status { display: inline-flex; align-items: center; min-height: 24px; color: #80520c; font-size: 13px; }
 .tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px; background: #f8fafc; align-items: center; border-bottom: 1px solid #e3e9f2; }
 .tool { position: relative; background: #fff; color: #344054; border: 1px solid #d0d5dd; border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
 .tool input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }

@@ -72,6 +72,54 @@
     <select id="materialTypeConfigId" resultType="long">
         SELECT id FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND name=#{name}
     </select>
+    <select id="lockConfigMaterialTypes" resultType="long">
+        SELECT id FROM digital_qa_ppt_keyword_config WHERE kind = 'material-type' ORDER BY id FOR UPDATE
+    </select>
+
+    <select id="sharedConfigTypes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SharedConfigType">
+        <choose>
+            <when test='kind == "report-notification"'>
+                SELECT n.shared_group_id AS group_id, n.department AS name, n.material_type_id AS type_id, t.name AS material_type
+                FROM digital_qa_ppt_report_notification n
+                JOIN digital_qa_ppt_keyword_config t ON t.id = n.material_type_id AND t.kind = 'material-type'
+                WHERE n.shared_group_id IS NOT NULL
+                ORDER BY n.material_type_id
+            </when>
+            <otherwise>
+                SELECT c.shared_group_id AS group_id, c.name, c.material_type_id AS type_id, t.name AS material_type
+                FROM digital_qa_ppt_keyword_config c
+                JOIN digital_qa_ppt_keyword_config t ON t.id = c.material_type_id AND t.kind = 'material-type'
+                WHERE c.shared_group_id IS NOT NULL
+                  AND c.kind = CASE WHEN #{kind} = 'title' THEN 'section' ELSE 'board' END
+                ORDER BY c.material_type_id
+            </otherwise>
+        </choose>
+    </select>
+
+    <select id="isSharedConfigEntry" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_keyword_config c
+            JOIN digital_qa_ppt_keyword_config s ON s.material_type_id = c.material_type_id AND s.name = c.name
+              AND ((s.kind = 'section' AND c.kind IN ('section', 'scope')) OR
+                   (s.kind = 'board' AND c.kind IN ('board', 'contact')))
+            WHERE c.id = #{id} AND s.shared_group_id IS NOT NULL
+        )
+    </select>
+
+    <update id="setSharedConfigGroup">
+        <choose>
+            <when test='kind == "report-notification"'>
+                UPDATE digital_qa_ppt_report_notification SET shared_group_id = #{groupId,jdbcType=VARCHAR}
+                WHERE department = #{name} AND material_type_id = #{typeId}
+            </when>
+            <otherwise>
+                UPDATE digital_qa_ppt_keyword_config SET shared_group_id = #{groupId,jdbcType=VARCHAR}
+                WHERE name = #{name} AND material_type_id = #{typeId}
+                  AND kind = CASE WHEN #{kind} = 'title' THEN 'section' ELSE 'board' END
+            </otherwise>
+        </choose>
+    </update>
+
     <select id="lockMaterialTypeName" resultType="string">
         SELECT name FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND id=#{id} FOR UPDATE
     </select>
@@ -203,9 +251,9 @@
     </update>
     <insert id="recordFeedbackReminder">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,
-            sent_by,status,sent_at,reminder_finding_ids)
+            sent_by,status,sent_at,reminder_finding_ids,notification_type)
         VALUES (#{version},#{department},#{subject},#{body},#{to},#{cc},'SYSTEM',#{status},
-            #{sentAt,jdbcType=TIMESTAMP},#{ids})
+            #{sentAt,jdbcType=TIMESTAMP},#{ids},'OVERDUE_REMINDER')
     </insert>
     <insert id="enqueueAssignmentNotice">
         INSERT INTO digital_qa_ppt_assignment_notice(event_id,version_id,finding_id,recipient,previous_department,previous_handlers)
@@ -357,9 +405,11 @@
     <sql id="sentMailSelection">
         <if test="batchId != null">AND b.id=#{batchId}</if>
         <if test="versionId != null">AND m.version_id=#{versionId}</if>
+        <if test="notificationType != null">AND m.notification_type=#{notificationType}</if>
     </sql>
     <select id="sentMailPage" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SentMailRow">
-        SELECT m.id,b.name AS batch_name,v.version_no,v.file_name,m.department,m.subject,m.to_users,m.cc_users,m.sent_at
+        SELECT m.id,b.name AS batch_name,v.version_no,v.file_name,m.department,m.subject,m.to_users,m.cc_users,
+               m.sent_at,m.notification_type
         <include refid="sentMailHistory"/>
         <include refid="sentMailSelection"/>
         ORDER BY m.sent_at DESC,m.id DESC LIMIT #{size} OFFSET #{offset}
@@ -380,8 +430,8 @@
         ORDER BY sent_at DESC,id DESC
     </select>
     <insert id="enqueueCompletionReport">
-        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status)
-        SELECT #{versionId},#{department},'例会材料完成报告','报告待生成','SYSTEM_REPORT','PENDING_REPORT'
+        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status,notification_type)
+        SELECT #{versionId},#{department},'例会材料完成报告','报告待生成','SYSTEM_REPORT','PENDING_REPORT','COMPLETION_REPORT'
         WHERE NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
             WHERE version_id=#{versionId} AND department=#{department} AND sent_by='SYSTEM_REPORT'
@@ -406,8 +456,10 @@
         WHERE id=#{id} AND status='PENDING_REPORT'
     </update>
     <insert id="recordFeedbackMail">
-        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at)
-        VALUES (#{versionId},#{department},#{subject},#{body},#{toUsers},#{ccUsers},#{sender},'SENT',CURRENT_TIMESTAMP)
+        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at,
+            notification_type)
+        VALUES (#{versionId},#{department},#{subject},#{body},#{toUsers},#{ccUsers},#{sender},'SENT',CURRENT_TIMESTAMP,
+            #{notificationType})
     </insert>
     <!-- 读取通知表实际列名，兼容历史表结构中的通知时间字段。 -->
     <select id="feedbackNoticeColumns" resultType="string">

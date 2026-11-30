@@ -4,7 +4,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, savePptMaterialIgnoreRules, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
+import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
 import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
 import { Clock, Document, Download, Plus, Search, UploadFilled, User } from '@element-plus/icons-vue';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -30,10 +30,10 @@ interface Entry {
 }
 
 /** 标题归属、解析范围及联系人组合数据。 */
-type TitleRow = { name: string; materialType: string; section?: Entry; scope?: Entry; contact?: Entry; ownerName?: string };
+type TitleRow = { name: string; materialType: string; materialTypes?: string[]; section?: Entry; scope?: Entry; contact?: Entry; ownerName?: string };
 
 /** 板块默认联系人及关联标题数量。 */
-type BoardRow = { name: string; materialType: string; owner: string | null; ownerName: string | null; titleCount: number };
+type BoardRow = { name: string; materialType: string; materialTypes?: string[]; owner: string | null; ownerName: string | null; titleCount: number };
 
 // 标签顺序对所有登录用户一致。
 const tabs = [
@@ -175,8 +175,9 @@ const people = ref<PptPerson[]>([]);
 const knownBoardContacts = ref(new Map<string, string>());
 const peopleLoading = ref(false);
 const sections = ref<BoardRow[]>([]);
+const unavailableSections = ref<{ name: string; missingTypes: string[] }[]>([]);
 const boardRows = ref<BoardRow[]>([]);
-const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '', create: true });
+const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '', materialTypes: [] as string[], create: true });
 const boardOwnerIds = ref<string[]>([]);
 const sectionsLoading = ref(false);
 const sectionsReady = ref(false);
@@ -297,10 +298,7 @@ const importOpen = ref(false);
 const importing = ref(false);
 const importFile = ref<File>();
 const importError = ref('');
-const ruleOpen = ref(false);
-const ruleMaterialType = ref('');
-const ignoreRules = ref<PptMaterialIgnoreRule[]>([]);
-const newRule = ref<PptMaterialIgnoreRule>({ ruleType: 'KEYWORD', ruleValue: '', ruleScope: 'PAGE', enabled: true });
+const materialRuleEditor = ref<InstanceType<typeof PptInlineIgnoreRules>>();
 const materialEditorRules = ref<PptMaterialIgnoreRule[]>([]);
 const materialEditorRulesState = ref<'ready' | 'loading' | 'failed'>('ready');
 let materialEditorRulesRequest = 0;
@@ -327,17 +325,6 @@ function addReminderWindow() {
   }
   materialEditorWindows.value.push({ id: ++reminderWindowId, startDay: 0, startTime: '10:00', endDay: 0, endTime: '18:00' });
 }
-function addIgnoreRule() {
-  if (!newRule.value.ruleValue.trim()) return;
-  ignoreRules.value.push({ ...newRule.value, ruleValue: newRule.value.ruleValue.trim(), ruleScope: newRule.value.ruleType === 'CHAPTER' ? 'SECTION' : 'PAGE' });
-  newRule.value = { ruleType: 'KEYWORD', ruleValue: '', ruleScope: 'PAGE', enabled: true };
-}
-async function saveIgnoreRules() {
-  await savePptMaterialIgnoreRules(ruleMaterialType.value, ignoreRules.value);
-  ElMessage.success('忽略规则已保存');
-  ruleOpen.value = false;
-}
-
 function resetMaterialEditorReminder() {
   Object.assign(materialEditorReminder, defaultReminderSettings);
   materialEditorWeekly.value = false;
@@ -493,11 +480,19 @@ watch(active, () => {
 }, { immediate: true });
 watch([page, size], () => void load());
 
-const titleForm = ref({ originalName: undefined as string | undefined, name: '', section: '', materialType: '',
+const titleForm = ref({ originalName: undefined as string | undefined, name: '', section: '', materialType: '', materialTypes: [] as string[],
   handlerUserIds: [] as string[] });
+function configuredMaterialTypes(row: { materialType: string; materialTypes?: string[] }) {
+  return row.materialTypes ?? (row.materialType ? [row.materialType] : []);
+}
+function initialMaterialTypes(row?: { materialType: string; materialTypes?: string[] }) {
+  return row ? [...configuredMaterialTypes(row)] : materialTypeFilter.value ? [materialTypeFilter.value] : [];
+}
+
 const recognitionScope = ref<PptRecognitionScope>({ scope: 'FULL' });
 const recognitionEditor = ref<InstanceType<typeof PptRecognitionSettings>>();
 const selectedBoard = computed(() => sections.value.find(board => board.name === titleForm.value.section));
+const boardConfigUrl = computed(() => router.resolve({ path: route.path, query: { tab: 'board' } }).href);
 const knownTitleHandlers = ref(new Map<string, string>());
 const titleHandlerReuseOpen = ref(false);
 const titleHandlerReuseError = ref('');
@@ -587,6 +582,7 @@ async function editTitle(row?: TitleRow) {
   titleForm.value = {
     originalName: row?.name, name: row?.name ?? '', section: row?.section?.target ?? '',
     materialType: row?.materialType ?? (materialTypeFilter.value || ''),
+    materialTypes: initialMaterialTypes(row),
     handlerUserIds: [],
   };
   titleHandlerReuseOpen.value = false;
@@ -607,7 +603,7 @@ async function editTitle(row?: TitleRow) {
 /** 打开正式板块及默认联系人的编辑窗口。 */
 function editBoard(row?: BoardRow) {
   editKind.value = 'board';
-  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? (materialTypeFilter.value || ''), create: !row };
+  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? '', materialTypes: initialMaterialTypes(row), create: !row };
   const ids = row?.owner?.split(',') ?? [];
   boardOwnerIds.value = ids;
   const names = row?.ownerName?.split('、') ?? [];
@@ -625,19 +621,29 @@ function openHandlers(row: TitleRow) {
 let sectionRequestId = 0;
 async function loadSections() {
   const id = ++sectionRequestId;
-  const { materialType, originalName } = titleForm.value;
+  const { materialTypes, originalName, materialType } = titleForm.value;
+  const legacy = originalName !== undefined && !materialType;
   sectionsReady.value = false;
   sections.value = [];
-  if (!materialType && originalName === undefined) {
+  unavailableSections.value = [];
+  if (!materialTypes.length && !legacy) {
     sectionsLoading.value = false;
     return;
   }
   sectionsLoading.value = true;
   try {
-    const query = new URLSearchParams({ materialType, legacy: String(!materialType) });
-    const boards = await (await request('/section-options?' + query)).json();
+    const byType = await Promise.all((legacy ? [''] : materialTypes).map(async type => {
+      const query = new URLSearchParams({ materialType: type, legacy: String(legacy) });
+      return (await request('/section-options?' + query)).json() as Promise<BoardRow[]>;
+    }));
     if (id !== sectionRequestId) return;
-    sections.value = boards;
+    const namesByType = byType.map(rows => new Set(rows.map(board => board.name)));
+    sections.value = byType[0].filter(board => namesByType.every(options => options.has(board.name)));
+    if (!sections.value.length && materialTypes.length > 1) {
+      unavailableSections.value = [...new Set(namesByType.flatMap(names => [...names]))]
+        .map(name => ({ name, missingTypes: materialTypes.filter((_, index) => !namesByType[index].has(name)) }));
+    }
+    if (!sections.value.some(board => board.name === titleForm.value.section)) titleForm.value.section = '';
     sectionsReady.value = true;
   } catch (error) {
     ElMessage.error(String(error));
@@ -658,8 +664,10 @@ async function save() {
   const isTitle = editKind.value === 'section';
   const isBoard = editKind.value === 'board';
   const isMaterialType = editKind.value === 'material-type';
-  if ((isBoard && boardForm.value.create && !boardForm.value.materialType)
-    || (isTitle && titleForm.value.originalName === undefined && !titleForm.value.materialType)) {
+  const legacyBoard = isBoard && !boardForm.value.create && !boardForm.value.materialType;
+  const legacyTitle = isTitle && titleForm.value.originalName !== undefined && !titleForm.value.materialType;
+  if ((isBoard && !legacyBoard && !boardForm.value.materialTypes.length)
+    || (isTitle && !legacyTitle && !titleForm.value.materialTypes.length)) {
     ElMessage.warning('请选择材料类型');
     return;
   }
@@ -684,7 +692,7 @@ async function save() {
     }
   }
   // 材料类型只要求名称，部门关键字还需选中有权维护的目标部门。
-  const valid = isTitle ? titleForm.value.name.trim() && titleForm.value.section.trim()
+  const valid = isTitle ? titleForm.value.name.trim() && sectionsReady.value && selectedBoard.value
     : isBoard ? boardForm.value.name.trim() : entry.name.trim() && (isMaterialType || canMaintain('department', entry.target));
   if (!valid) {
     ElMessage.warning('请填写完整配置');
@@ -692,9 +700,15 @@ async function save() {
   }
   const recognition = isTitle ? recognitionEditor.value?.prepareSave() : undefined;
   if (isTitle && !recognition) return;
-  const payload = isTitle ? { ...titleForm.value, ...recognitionScope.value, scanRules: recognition?.changedRules }
-    : isBoard ? boardForm.value : isMaterialType
-      ? { name: entry.name, reminder, ignoreRules: materialEditorRulesState.value === 'ready' ? materialEditorRules.value : undefined }
+  let ignoreRules: PptMaterialIgnoreRule[] | undefined;
+  if (isMaterialType && materialEditorRulesState.value === 'ready') {
+    ignoreRules = materialRuleEditor.value?.prepareSave();
+    if (!ignoreRules) return;
+  }
+  const payload = isTitle ? { ...titleForm.value, materialTypes: legacyTitle ? undefined : titleForm.value.materialTypes,
+    ...recognitionScope.value, scanRules: recognition?.changedRules }
+    : isBoard ? { ...boardForm.value, materialTypes: legacyBoard ? undefined : boardForm.value.materialTypes } : isMaterialType
+      ? { name: entry.name, reminder, ignoreRules }
       : { ...entry, handlerUserIds: [...departmentHandlerIds.value] };
   saving.value = true;
   try {
@@ -732,8 +746,10 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
       return;
     }
   }
+  const types = kind === 'board' || kind === 'section' ? configuredMaterialTypes(entry as BoardRow) : [];
+  const label = types.length > 1 ? types.join('、') + '中的「' + entry.name + '」' : '「' + entry.name + '」';
   try {
-    await ElMessageBox.confirm(`删除「${entry.name}」？`, '删除配置', { type: 'warning', customClass: 'ppt-confirm-box' });
+    await ElMessageBox.confirm('删除' + label + '？', '删除配置', { type: 'warning', customClass: 'ppt-confirm-box' });
   } catch {
     return;
   }
@@ -802,7 +818,7 @@ async function showMaterialTypeInUse(name: string) {
         </form>
         <el-table v-if="active === 'section'" v-loading="loading" :data="titleRows" :row-key="configRowKey">
           <el-table-column label="材料类型" min-width="130">
-            <template #default="{ row }">{{ row.materialType || '历史默认' }}</template>
+            <template #default="{ row }">{{ configuredMaterialTypes(row).join('、') || '历史默认' }}</template>
           </el-table-column>
           <el-table-column prop="name" label="页面标题" min-width="124" show-overflow-tooltip />
           <el-table-column label="识别范围" min-width="140">
@@ -829,7 +845,7 @@ async function showMaterialTypeInUse(name: string) {
         </el-table>
         <el-table v-else-if="active === 'board'" v-loading="loading" :data="boardRows" :row-key="configRowKey">
           <el-table-column label="材料类型" min-width="130">
-            <template #default="{ row }">{{ row.materialType || '历史默认' }}</template>
+            <template #default="{ row }">{{ configuredMaterialTypes(row).join('、') || '历史默认' }}</template>
           </el-table-column>
           <el-table-column prop="name" label="板块名称" min-width="180" />
           <el-table-column label="板块联系人" min-width="180">
@@ -938,27 +954,6 @@ async function showMaterialTypeInUse(name: string) {
         <el-button type="primary" :disabled="!importFile" :loading="importing" @click="importDepartmentKeywords">确认导入</el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="ruleOpen" title="材料忽略规则" class="ignore-rule-dialog" width="min(760px, 94vw)" append-to-body destroy-on-close>
-      <div class="rule-dialog-intro">
-        <div class="rule-dialog-title">{{ ruleMaterialType }}</div>
-        <p>章节规则从匹配到的章节标题开始，持续忽略到下一章节。关键字规则只忽略命中的页面。</p>
-      </div>
-      <div class="rule-add-row">
-        <el-select v-model="newRule.ruleType" style="width: 150px">
-          <el-option label="关键字" value="KEYWORD" />
-          <el-option label="章节编号" value="CHAPTER" />
-        </el-select>
-        <el-input v-model="newRule.ruleValue" :placeholder="newRule.ruleType === 'CHAPTER' ? '例如 2 或 3' : '例如 目录'" />
-        <el-button type="primary" @click="addIgnoreRule">添加</el-button>
-      </div>
-      <el-table class="ignore-rule-table" :data="ignoreRules" row-key="id" empty-text="暂无忽略规则">
-        <el-table-column label="规则类型" width="120"><template #default="{ row }">{{ row.ruleType === 'CHAPTER' ? '章节编号' : '关键字' }}</template></el-table-column>
-        <el-table-column prop="ruleValue" label="匹配内容" />
-        <el-table-column label="忽略范围" width="150"><template #default="{ row }">{{ row.ruleScope === 'SECTION' ? '整个章节' : '当前页' }}</template></el-table-column>
-        <el-table-column label="操作" width="88"><template #default="{ $index }"><el-button class="ignore-rule-delete" link type="danger" @click="ignoreRules.splice($index, 1)">删除</el-button></template></el-table-column>
-      </el-table>
-      <template #footer><el-button @click="ruleOpen = false">取消</el-button><el-button type="primary" @click="saveIgnoreRules">保存</el-button></template>
-    </el-dialog>
     <el-dialog
       v-model="editorOpen"
       :title="`${!canMaintainEditor ? '查看' : (isTitleEditor ? titleForm.originalName !== undefined : editKind === 'board' ? !boardForm.create : form.id) ? '编辑' : '新增'}${tab.label}`"
@@ -971,27 +966,38 @@ async function showMaterialTypeInUse(name: string) {
       <el-form :id="editKind === 'material-type' ? 'material-type-form' : undefined"
         label-position="top" :disabled="saving || !canMaintainEditor" @submit.prevent="save">
         <template v-if="editKind === 'section'">
+          <el-form-item label="页面标题" required><el-input v-model="titleForm.name" maxlength="512" /></el-form-item>
           <el-form-item label="材料类型" required>
-            <el-select v-model="titleForm.materialType" filterable placeholder="请选择材料类型"
-              :disabled="titleForm.originalName !== undefined" @change="titleForm.section = ''; loadSections()">
-              <el-option v-if="titleForm.originalName !== undefined && !titleForm.materialType" label="历史默认" value="" />
+            <span v-if="titleForm.originalName !== undefined && !titleForm.materialType">历史默认</span>
+            <el-select v-else v-model="titleForm.materialTypes" multiple filterable clearable
+              placeholder="请选择材料类型" @change="loadSections">
               <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
             </el-select>
           </el-form-item>
-          <el-form-item label="页面标题" required><el-input v-model="titleForm.name" maxlength="512" /></el-form-item>
-          <PptRecognitionSettings v-if="editorOpen" ref="recognitionEditor" v-model="recognitionScope"
-            :original-title="titleForm.originalName" :material-type="titleForm.materialType" :editable="canMaintainEditor" />
           <el-form-item label="所属板块" required>
             <el-select v-if="sectionsReady || sectionsLoading" v-model="titleForm.section" filterable
-              :disabled="sectionsLoading" :loading="sectionsLoading" placeholder="搜索或选择已有板块">
+              :disabled="sectionsLoading || (!sections.length && !unavailableSections.length)" :loading="sectionsLoading"
+              :placeholder="sectionsReady && !sections.length ? '暂无可用板块' : '搜索或选择已有板块'">
               <el-option v-for="section in sections" :key="section.name" :value="section.name" :label="section.name" />
+              <el-option v-for="section in unavailableSections" :key="section.name" :value="section.name"
+                :label="`${section.name}（未关联 ${section.missingTypes.join('、')}）`" disabled />
             </el-select>
-            <el-button v-else-if="titleForm.materialType || titleForm.originalName !== undefined" @click="loadSections">重新加载板块</el-button>
+            <el-button v-else-if="titleForm.materialTypes.length || titleForm.originalName !== undefined" @click="loadSections">重新加载板块</el-button>
             <span v-else>请先选择材料类型</span>
+            <div v-if="sectionsReady && !sections.length" class="title-board-empty">
+              <span v-if="titleForm.materialTypes.length > 1">所选材料类型没有共同板块。请在板块配置中让同一个板块覆盖全部所选类型。</span>
+              <span v-else>当前材料类型暂无板块，请先配置板块。</span>
+              <div v-if="canMaintainEditor" class="title-board-actions">
+                <el-button tag="a" :href="boardConfigUrl" target="_blank" rel="noopener" link type="primary">打开板块配置</el-button>
+                <el-button link type="primary" native-type="button" @click="loadSections">刷新板块</el-button>
+              </div>
+            </div>
           </el-form-item>
           <el-form-item v-if="sectionsReady && titleForm.section" label="板块联系人">
             <span aria-live="polite">{{ selectedBoard?.owner ? contactLabel(selectedBoard.owner, selectedBoard.ownerName ?? undefined) : '—' }}</span>
           </el-form-item>
+          <PptRecognitionSettings v-if="editorOpen" ref="recognitionEditor" v-model="recognitionScope"
+            :original-title="titleForm.originalName" :material-type="titleForm.materialType" :editable="canMaintainEditor" />
           <el-form-item v-if="titleForm.originalName === undefined" label="标题经办人">
             <div class="title-handler-editor">
               <el-select v-model="titleForm.handlerUserIds" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople"
@@ -1002,15 +1008,8 @@ async function showMaterialTypeInUse(name: string) {
             </div>
             <small class="title-handler-hint">可直接搜索添加，也可从已有标题追加经办人，人员会随标题一起保存。</small>
           </el-form-item>
-          <el-button v-if="canMaintainEditor && sectionsReady && !sections.length" link type="primary" @click="editorOpen = false; active = 'board'">前往板块配置</el-button>
         </template>
         <template v-else-if="editKind === 'board'">
-          <el-form-item label="材料类型" required>
-            <el-select v-model="boardForm.materialType" filterable placeholder="请选择材料类型" :disabled="!boardForm.create">
-              <el-option v-if="!boardForm.create && !boardForm.materialType" label="历史默认" value="" />
-              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
-            </el-select>
-          </el-form-item>
           <el-form-item label="板块名称" required><el-input v-model="boardForm.name" maxlength="512" /></el-form-item>
           <el-form-item label="板块联系人" required>
             <el-select :model-value="boardOwnerIds" multiple filterable remote clearable :reserve-keyword="false"
@@ -1020,14 +1019,20 @@ async function showMaterialTypeInUse(name: string) {
             </el-select>
             <small>材料内容的咨询对象。</small>
           </el-form-item>
+          <el-form-item label="材料类型" required>
+            <span v-if="!boardForm.create && !boardForm.materialType">历史默认</span>
+            <el-select v-else v-model="boardForm.materialTypes" multiple filterable clearable placeholder="请选择材料类型">
+              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
+            </el-select>
+          </el-form-item>
         </template>
         <template v-else>
           <el-form-item :label="editKind === 'material-type' ? '材料类型名称' : '匹配关键字'" required>
             <el-input v-model="form.name" maxlength="512" />
           </el-form-item>
           <template v-if="editKind === 'material-type'">
-            <PptInlineIgnoreRules :key="materialEditorRulesRequest" v-model="materialEditorRules" :state="materialEditorRulesState"
-              empty-text="暂未设置忽略规则，上传时会完整识别。">
+            <PptInlineIgnoreRules ref="materialRuleEditor" :key="materialEditorRulesRequest" v-model="materialEditorRules"
+              :state="materialEditorRulesState" :readonly="!canMaintainEditor || saving" empty-text="材料类型暂无忽略规则。">
               <template #description><small>可选，创建后也可以单独维护</small></template>
             </PptInlineIgnoreRules>
             <div class="material-reminder-editor">
@@ -1142,7 +1147,7 @@ async function showMaterialTypeInUse(name: string) {
         <el-button v-if="canMaintainEditor" form="material-type-form" native-type="submit" type="primary" :loading="saving">保存</el-button>
       </template>
     </el-dialog>
-    <PptTitleHandlerReuseDialog v-model="titleHandlerReuseOpen" title="" :material-type="titleForm.materialType" :existing-ids="new Set(titleForm.handlerUserIds)"
+    <PptTitleHandlerReuseDialog v-model="titleHandlerReuseOpen" title="" :material-type="titleForm.materialTypes[0] || titleForm.materialType" :existing-ids="new Set(titleForm.handlerUserIds)"
       :saving="saving" :error="titleHandlerReuseError"
       note="选择一个已配置经办人的标题，将其人员追加到当前新标题。已有人员会自动去重。"
       @apply="applyTitleHandlerReuse" @select="titleHandlerReuseError = ''" />
@@ -1280,20 +1285,11 @@ h2 { margin: 0 0 14px; font-size: 22px; color: #142441; }
 .invalid-notice-window { border-color: var(--el-color-danger-light-5); }
 .notice-window-error { grid-column: 1 / -1; color: var(--el-color-danger-dark-2); font-size: 12px; }
 .notification-period-actions { flex-wrap: wrap; }
-.rule-hint { margin: -4px 0 14px; color: #7b8799; font-size: 13px; line-height: 1.6; }
-.ignore-rule-button { display: inline-flex; align-items: center; gap: 5px; border-radius: 6px; font-weight: 600; }
-.ignore-rule-button:hover { background: #eff6ff; }
-.ignore-rule-dialog :deep(.el-dialog__body) { padding-top: 8px; }
-.rule-dialog-intro { padding: 12px 14px; margin-bottom: 16px; border: 1px solid #dbeafe; border-radius: 8px; background: linear-gradient(135deg, #f8fbff, #eff6ff); }
-.rule-dialog-title { color: #1e3a8a; font-size: 14px; font-weight: 700; }
-.rule-dialog-intro p { margin: 5px 0 0; color: #64748b; font-size: 13px; line-height: 1.55; }
-.rule-add-row { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; gap: 10px; align-items: center; margin-bottom: 16px; }
-.ignore-rule-table { border: 1px solid #e5eaf2; border-radius: 8px; overflow: hidden; }
-.ignore-rule-table :deep(.el-table__header th) { background: #f7f9fc; color: #52627a; font-weight: 700; }
-.ignore-rule-table :deep(.el-table__row:hover > td) { background: #f8fbff; }
-.ignore-rule-delete { font-weight: 600; }
-@media (max-width: 560px) { .rule-add-row { grid-template-columns: 1fr; } }
 .el-pagination { margin-top: 10px; justify-content: flex-end; flex-wrap: wrap; }
+.title-board-empty { display: grid; width: 100%; gap: 4px; margin-top: 6px; color: #52627a; line-height: 1.5; }
+.title-board-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.title-board-actions .el-button { min-height: 24px; margin: 0; }
+.title-board-actions a.el-button { text-decoration: none; }
 .editor-actions { display: flex; justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e3eaf4; }
 .title-editor-actions { position: sticky; bottom: -20px; z-index: 1; padding-bottom: 10px; background: var(--el-dialog-bg-color, #fff); }
 .department-import-content { display: grid; gap: 16px; }

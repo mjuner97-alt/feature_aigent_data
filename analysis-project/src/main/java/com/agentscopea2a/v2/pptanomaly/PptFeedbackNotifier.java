@@ -4,6 +4,7 @@ import com.agentscopea2a.config.datasource.GaussConfig;
 import com.agentscopea2a.constant.AgentToolConstant;
 import com.agentscopea2a.v2.auth.mapper.DeveloperPlPersonInfoMapper;
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
+import com.agentscopea2a.mapper.gauss.PptNotificationType;
 import com.agentscopea2a.v2.skillManager.notification.NotificationPayload;
 import com.agentscopea2a.v2.skillManager.notification.NotificationSender;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -250,7 +251,7 @@ public class PptFeedbackNotifier {
                 persistence.markFeedbackNotified(List.of(notice.findingId()), sentAt, feedbackDeadline(sentAt, 1));
             }
             persistence.recordFeedbackMail(notice.versionId(), department, subject, body,
-                    recipientJson(to), recipientJson(cc), "SYSTEM");
+                    recipientJson(to), recipientJson(cc), "SYSTEM", PptNotificationType.ASSIGNMENT_CHANGE);
             persistence.finishAssignmentNotice(notice.eventId(), notice.recipient(), "SENT");
         });
     }
@@ -360,7 +361,8 @@ public class PptFeedbackNotifier {
                         status.setRollbackOnly();
                         return;
                     }
-                    send(firstTime, subject, body, url, sentAt);
+                    var notificationType = firstVersion ? PptNotificationType.INITIAL_ANALYSIS : PptNotificationType.REANALYSIS;
+                    send(firstTime, subject, body, url, sentAt, notificationType);
                 }
             });
         } catch (RuntimeException e) {
@@ -383,7 +385,7 @@ public class PptFeedbackNotifier {
 
     /** 准备通知请求并调用统一发送器执行发送。 */
     private void send(List<PptAnomalyMapper.FeedbackNotice> group, String subject, String body, String url,
-                      LocalDateTime sentAt) {
+                      LocalDateTime sentAt, PptNotificationType notificationType) {
         group = group.stream().filter(notice -> "PENDING".equals(notice.kind())).toList();
         if (group.isEmpty()) return;
         var first = group.get(0);
@@ -397,7 +399,7 @@ public class PptFeedbackNotifier {
         persistence.markFeedbackNotified(group.stream().map(PptAnomalyMapper.FeedbackNotice::findingId).distinct().toList(),
                 LocalDateTime.now(CHINA), feedbackDeadline(sentAt, 2));
         persistence.recordFeedbackMail(first.versionId(), departmentOf(first), subject, body,
-                recipientJson(recipients), recipientJson(cc), "SYSTEM");
+                recipientJson(recipients), recipientJson(cc), "SYSTEM", notificationType);
     }
 
     private List<String> supervisors(long versionId, String department, List<String> recipients) {
@@ -534,7 +536,7 @@ public class PptFeedbackNotifier {
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
             sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
             persistence.recordFeedbackMail(versionId, department, subject, body,
-                    recipientJson(to), recipientJson(cc), operator);
+                    recipientJson(to), recipientJson(cc), operator, PptNotificationType.MANUAL_REPORT);
         });
     }
 

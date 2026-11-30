@@ -13,11 +13,13 @@ const materialType = defineModel<string>('materialType', { default: '' });
 const types = ref<string[]>([]);
 const departments = ref<Awaited<ReturnType<typeof listPptReportDepartments>>>([]);
 const adding = ref(false);
-const newType = ref('');
+const newTypes = ref<string[]>([]);
 const newDepartment = ref('');
+const editedTypes = ref<string[]>([]);
+const configuredTypes = (row: PptReportConfiguration) => row.materialTypes ?? (row.materialType ? [row.materialType] : []);
 const visibleRows = computed(() => rows.value.filter(row =>
   (!department.value || row.department === department.value)
-  && (!materialType.value || row.materialType === materialType.value)));
+  && (!materialType.value || configuredTypes(row).includes(materialType.value))));
 const departmentOptions = computed(() => [...new Set([
   ...departments.value.map(row => row.name), ...rows.value.map(row => row.department),
 ])].sort());
@@ -52,22 +54,29 @@ async function load() {
 
 function edit(row: PptReportConfiguration) {
   editingRow.value = row;
+  editedTypes.value = [...configuredTypes(row)];
   saveError.value = '';
   editing.value = true;
 }
 
 function add() {
-  newType.value = materialType.value || '';
+  newTypes.value = materialType.value ? [materialType.value] : [];
   newDepartment.value = departments.value.some(row => row.editable && row.name === department.value) ? department.value : '';
   adding.value = true;
 }
 
 function editNew() {
-  if (!newType.value || !departments.value.some(row => row.editable && row.name === newDepartment.value)) return;
-  const existing = rows.value.find(row => row.materialType === newType.value && row.department === newDepartment.value);
+  if (!newTypes.value.length || !departments.value.some(row => row.editable && row.name === newDepartment.value)) return;
+  const existing = rows.value.find(row => row.department === newDepartment.value
+    && newTypes.value.length === 1 && configuredTypes(row).includes(newTypes.value[0]));
+  if (!existing && rows.value.some(row => row.department === newDepartment.value
+    && configuredTypes(row).some(type => newTypes.value.includes(type)))) {
+    ElMessage.warning('所选材料类型已有该部门的报告通知配置，请编辑已有配置');
+    return;
+  }
   adding.value = false;
   edit(existing ?? {
-    department: newDepartment.value, materialType: newType.value, editable: true,
+    department: newDepartment.value, materialType: '', materialTypes: newTypes.value, editable: true,
     recipients: { to: [], cc: [], names: {} },
   });
 }
@@ -75,10 +84,14 @@ function editNew() {
 async function save(value: PptReportRecipients) {
   const row = editingRow.value;
   if (!row?.editable || saving.value) return;
+  if (!editedTypes.value.length) {
+    saveError.value = '请选择至少一种材料类型';
+    return;
+  }
   saving.value = true;
   saveError.value = '';
   try {
-    await savePptReportRecipients(row.department, row.materialType, value);
+    await savePptReportRecipients(row.department, row.materialType, value, editedTypes.value);
     await load();
     editing.value = false;
     ElMessage.success('报告通知配置已保存');
@@ -92,7 +105,7 @@ async function save(value: PptReportRecipients) {
 async function remove(row: PptReportConfiguration) {
   if (!row.materialType || !row.editable) return;
   try {
-    await ElMessageBox.confirm(`删除「${row.materialType} · ${row.department}」的通知配置？`,
+    await ElMessageBox.confirm(`删除「${configuredTypes(row).join('、')} · ${row.department}」的通知配置？`,
       '删除报告通知配置', { type: 'warning' });
     await deletePptReportRecipients(row.department, row.materialType);
     await load();
@@ -129,7 +142,7 @@ onMounted(load);
     </el-alert>
     <el-table v-else :data="visibleRows" :row-key="rowKey" empty-text="暂无报告通知配置">
       <el-table-column label="材料类型" min-width="140">
-        <template #default="{ row }">{{ row.materialType }}</template>
+        <template #default="{ row }">{{ configuredTypes(row).join('、') }}</template>
       </el-table-column>
       <el-table-column prop="department" label="部门" min-width="140" show-overflow-tooltip />
       <el-table-column v-for="group in (['to', 'cc'] as const)" :key="group"
@@ -151,22 +164,30 @@ onMounted(load);
     </el-table>
     <el-dialog v-model="adding" title="新增报告通知配置" width="440px">
       <el-form label-position="top" @submit.prevent="editNew">
-        <el-form-item label="材料类型" required>
-          <el-select v-model="newType" filterable placeholder="请选择材料类型">
-            <el-option v-for="name in types" :key="name" :label="name" :value="name" />
-          </el-select>
-        </el-form-item>
         <el-form-item label="部门" required>
           <el-select v-model="newDepartment" filterable placeholder="请选择部门">
             <el-option v-for="row in departments.filter(item => item.editable)" :key="row.name" :label="row.name" :value="row.name" />
           </el-select>
         </el-form-item>
-        <el-button native-type="submit" type="primary" :disabled="!newType || !newDepartment">管理收件人</el-button>
+        <el-form-item label="材料类型" required>
+          <el-select v-model="newTypes" multiple filterable placeholder="请选择材料类型">
+            <el-option v-for="name in types" :key="name" :label="name" :value="name" />
+          </el-select>
+        </el-form-item>
+        <el-button native-type="submit" type="primary" :disabled="!newTypes.length || !newDepartment">管理收件人</el-button>
       </el-form>
     </el-dialog>
     <MailRecipientDialog v-if="editingRow" v-model:open="editing" mode="config" v-bind="editingRow.recipients"
-      :description="`为${editingRow.materialType} · ${editingRow.department}设置默认收件人和抄送人。`"
-      :search-users="searchPeople" :submitting="saving" :error="saveError" @confirm="save" />
+      :description="`为${editingRow.department}设置默认收件人和抄送人。`"
+      :search-users="searchPeople" :submitting="saving" :error="saveError" @confirm="save">
+      <el-form label-position="top" :disabled="saving">
+        <el-form-item label="材料类型" required>
+          <el-select v-model="editedTypes" multiple filterable :teleported="false" placeholder="请选择材料类型">
+            <el-option v-for="name in types" :key="name" :label="name" :value="name" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+    </MailRecipientDialog>
   </section>
 </template>
 

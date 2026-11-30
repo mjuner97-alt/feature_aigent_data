@@ -576,35 +576,33 @@ onMounted(async () => {
       <section v-if="displayedFindings.length" ref="content" class="content">
         <article v-for="item in displayedFindings" :key="item.id" :data-finding-id="item.id" class="feedback-column">
           <header class="finding-header">
-            <div class="finding-title">
-              <h3>{{ feedbackPageTitle(directory?.originalTitles?.[item.pageNo], item.title) }}</h3>
-              <dl class="finding-meta">
-                <dt>识别关键字</dt>
-                <dd>
-                  <span v-if="item.anomalyKeyword?.trim()" class="keyword-tag">{{ item.anomalyKeyword }}</span>
-                  <span v-else class="meta-empty">无关键字记录</span>
-                </dd>
-                <dt>经办人</dt>
-                <dd>
-                  <span v-for="handler in handlersFor(item.id)" :key="handler.userId" class="handler-tag">
-                    <strong>{{ handler.name || handler.userId }}</strong>
-                    <span v-if="handler.name && handler.name !== handler.userId" class="handler-id">{{ handler.userId }}</span>
-                  </span>
-                  <span v-if="!handlersFor(item.id).length" class="meta-empty">未分派</span>
-                </dd>
-              </dl>
-            </div>
+            <h3 class="finding-title">{{ feedbackPageTitle(directory?.originalTitles?.[item.pageNo], item.title) }}</h3>
             <div class="finding-actions">
               <span class="feedback-status">{{ feedbackStatuses[item.status] || '-' }}</span>
               <el-button v-if="!readOnly && !isFeedbackComplete(item)" type="primary" size="small"
                 :disabled="saving || loading" @click="finishFeedback(item)">反馈完成</el-button>
-              <el-button v-if="item.canAdjustHandlers && !readOnly" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
+              <el-button v-if="item.canAdjustHandlers && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
                 @click="assignmentDialog = { finding: item, handlersOnly: true }">调整经办人</el-button>
-              <el-button v-if="canManage && !readOnly" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
+              <el-button v-if="canManage && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
                 @click="assignmentDialog = { finding: item }">调整归属</el-button>
-              <el-button v-if="canManage && !readOnly" link type="danger" :disabled="saving || loading"
+              <el-button v-if="canManage && !readOnly" size="small" link type="danger" :disabled="saving || loading"
                 @click="removeFinding(item)">删除事项</el-button>
             </div>
+            <dl class="finding-meta">
+              <dt>识别关键字</dt>
+              <dd>
+                <span v-if="item.anomalyKeyword?.trim()" class="keyword-tag">{{ item.anomalyKeyword }}</span>
+                <span v-else class="meta-empty">无关键字记录</span>
+              </dd>
+              <dt>经办人</dt>
+              <dd>
+                <span v-for="handler in handlersFor(item.id)" :key="handler.userId" class="handler-tag">
+                  <strong>{{ handler.name || handler.userId }}</strong>
+                  <span v-if="handler.name && handler.name !== handler.userId" class="handler-id">{{ handler.userId }}</span>
+                </span>
+                <span v-if="!handlersFor(item.id).length" class="meta-empty">未分派</span>
+              </dd>
+            </dl>
           </header>
           <div :key="`${versionId}:${item.pageNo}`" v-preview-visible="{ version: versionId, page: item.pageNo, finding: item.id }">
             <PptSlideViewer :page-no="item.pageNo" :slide="previews.get(item.pageNo) ?? undefined"
@@ -723,8 +721,9 @@ onMounted(async () => {
   background: #f3f6fb;
 }
 .page-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-.page-actions { display: flex; flex-wrap: wrap; margin-inline-start: auto; }
-.page-header h2 { margin: 0 0 4px; font-size: 24px; color: #142441; }
+.page-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+.page-actions .el-button { margin: 0; }
+.page-header h2 { margin: 0; font-size: 24px; color: #142441; }
 .page-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .ppt-page p { margin: 0; color: #52627a; font-size: 13px; }
 .ppt-page main {
@@ -745,10 +744,9 @@ onMounted(async () => {
   .feedback-editors-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .board-contact { display: grid; gap: 8px; padding: 0 4px; overflow-wrap: anywhere; }
-.finding-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
-.finding-title { min-width: 0; }
-.finding-title h3 { margin: 3px 0 0; font-size: 20px; color: #142441; overflow-wrap: anywhere; }
-.finding-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px 12px; margin: 10px 0 0; font-size: 13px; }
+.finding-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.finding-title { flex: 1 1 10rem; min-width: 0; margin: 0; font-size: 20px; color: #142441; overflow-wrap: anywhere; }
+.finding-meta { display: grid; flex: 1 0 100%; min-width: 0; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 8px 12px; margin: 0; font-size: 13px; }
 .finding-meta dt { padding-top: 4px; color: #52627a; }
 .finding-meta dd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; overflow-wrap: anywhere; }
 .keyword-tag { max-width: 100%; padding: 3px 8px; border-radius: 6px; background: #e8f0ff; color: #2252a3; }
@@ -756,8 +754,9 @@ onMounted(async () => {
 .handler-tag strong { color: #253b60; font-weight: 600; }
 .handler-id { color: #52627a; font-size: 12px; }
 .meta-empty { padding-block: 4px; color: #66758b; }
-.finding-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
-.feedback-status { padding: 3px 9px; border-radius: 12px; background: #e8f0ff; color: #225bb7; font-size: 13px; }
+.finding-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 12px; margin-inline-start: auto; }
+.finding-actions .el-button { min-height: 24px; margin: 0; }
+.feedback-status { display: inline-flex; align-items: center; min-height: 24px; padding-inline: 9px; border-radius: 12px; background: #e8f0ff; color: #225bb7; font-size: 13px; white-space: nowrap; }
 @media (max-width: 900px), (max-height: 480px) {
   .ppt-page { height: auto; min-height: 100%; }
   .ppt-page main { flex: 0 0 auto; flex-direction: column; }
