@@ -14,6 +14,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
 import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -84,13 +85,7 @@ public class PptResultWordWriter {
                         text(document.createParagraph(), numbered ? number++ + ". " + status : status).setColor(FEEDBACK_BLUE);
                     } else {
                         for (String explanation : item.feedbackExplanations()) {
-                            if (numbered) {
-                                var label = document.createParagraph();
-                                label.setSpacingAfter(0);
-                                label.setKeepNext(true);
-                                text(label, number++ + ".").setColor(FEEDBACK_BLUE);
-                            }
-                            feedback(document, item.findingId(), explanation, userId);
+                            feedback(document, item.findingId(), explanation, userId, numbered ? number++ : null);
                         }
                     }
                 }
@@ -104,7 +99,7 @@ public class PptResultWordWriter {
     }
 
     /** 解包反馈说明和附件索引，将富文本及图片写入 Word。 */
-    private void feedback(XWPFDocument document, long findingId, String value, String userId) throws IOException {
+    private void feedback(XWPFDocument document, long findingId, String value, String userId, Integer number) throws IOException {
         List<String> files = List.of();
         // 先拆出附件索引，再按说明版本标记处理富文本或历史纯文字。
         if (value.startsWith(FILE_PREFIX)) {
@@ -113,38 +108,55 @@ public class PptResultWordWriter {
             files = mapper.convertValue(content.path("files"), new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
         }
         var context = new Images(findingId, userId, files, new HashSet<>());
+        XWPFParagraph first = null;
+        if (number != null) {
+            first = document.createParagraph();
+            text(first, number + ". ").setColor(FEEDBACK_BLUE);
+        }
         if (value.startsWith(HTML_PREFIX)) {
             var body = Jsoup.parseBodyFragment(value.substring(HTML_PREFIX.length())).body();
             body.select("script,style,iframe,object,svg").remove();
-            blocks(document, body.childNodes(), context);
+            first = blocks(document, body.childNodes(), context, first);
         } else {
-            text(document.createParagraph(), label(value, "已反馈，未填写说明")).setColor(FEEDBACK_BLUE);
+            text(first == null ? document.createParagraph() : first, label(value, "已反馈，未填写说明")).setColor(FEEDBACK_BLUE);
+            first = null;
         }
         for (int index = 0; index < files.size(); index++) {
-            if (!context.used().contains(index)) attachment(document.createParagraph(), context, index, 470);
+            if (!context.used().contains(index)) {
+                attachment(first == null ? document.createParagraph() : first, context, index, 470);
+                first = null;
+            }
         }
     }
 
     /** 递归将反馈 HTML 的块级内容转换为 Word 段落及表格。 */
-    private void blocks(XWPFDocument document, List<Node> nodes, Images images) throws IOException {
+    private XWPFParagraph blocks(XWPFDocument document, List<Node> nodes, Images images, XWPFParagraph first) throws IOException {
         XWPFParagraph inline = null;
         for (var node : nodes) {
             if (node instanceof Element element && element.tagName().equals("table")) {
+                if (element.selectFirst("tr") == null) continue;
+                if (first != null) first.setKeepNext(true);
+                first = null;
                 table(document, element, images);
                 inline = null;
             } else if (node instanceof Element element && Set.of("div", "ul", "ol").contains(element.tagName())) {
-                blocks(document, element.childNodes(), images);
+                first = blocks(document, element.childNodes(), images, first);
                 inline = null;
             } else if (node instanceof Element element && Set.of("p", "li").contains(element.tagName())) {
-                var paragraph = document.createParagraph();
+                var paragraph = first == null ? document.createParagraph() : first;
+                first = null;
                 if (element.tagName().equals("li")) text(paragraph, "• ").setColor(FEEDBACK_BLUE);
                 inline(paragraph, element, images, false, false, false, 470);
                 inline = null;
             } else if (!(node instanceof TextNode textNode && textNode.isBlank())) {
-                if (inline == null) inline = document.createParagraph();
+                if (inline == null) {
+                    inline = first == null ? document.createParagraph() : first;
+                    first = null;
+                }
                 inline(inline, node, images, false, false, false, 470);
             }
         }
+        return first;
     }
 
     /** Word 表格跨行单元格的结束行及列跨度。 */
@@ -256,16 +268,33 @@ public class PptResultWordWriter {
         context.used().add(index);
     }
 
-    /** 等比缩放反馈图片并转换为 PNG 后嵌入 Word。 */
+    /** 直接嵌入 PNG 和 JPEG，按原始尺寸等比设置在 Word 中的显示大小。 */
     private void picture(XWPFParagraph paragraph, byte[] bytes, String name, int maxWidth) throws IOException {
-        var image = ImageIO.read(new ByteArrayInputStream(bytes));
-        if (image == null) throw new IOException("无法读取图片 " + name);
-        double scale = Math.min(1, Math.min((double) maxWidth / image.getWidth(), 500d / image.getHeight()));
-        var png = new ByteArrayOutputStream();
-        ImageIO.write(image, "png", png);
-        try {
-            paragraph.createRun().addPicture(new ByteArrayInputStream(png.toByteArray()), Document.PICTURE_TYPE_PNG, name,
-                    Units.toEMU(image.getWidth() * scale), Units.toEMU(image.getHeight() * scale));
+        try (var source = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+            var readers = ImageIO.getImageReaders(source);
+            if (!readers.hasNext()) throw new IOException("无法读取图片 " + name);
+            var reader = readers.next();
+            try {
+                reader.setInput(source, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                double scale = Math.min(1, Math.min((double) maxWidth / width, 500d / height));
+                int format = switch (reader.getFormatName().toLowerCase(java.util.Locale.ROOT)) {
+                    case "png" -> Document.PICTURE_TYPE_PNG;
+                    case "jpeg", "jpg" -> Document.PICTURE_TYPE_JPEG;
+                    default -> 0;
+                };
+                if (format == 0) {
+                    var png = new ByteArrayOutputStream();
+                    if (!ImageIO.write(reader.read(0), "png", png)) throw new IOException("无法转换图片 " + name);
+                    bytes = png.toByteArray();
+                    format = Document.PICTURE_TYPE_PNG;
+                }
+                paragraph.createRun().addPicture(new ByteArrayInputStream(bytes), format, name,
+                        Units.toEMU(width * scale), Units.toEMU(height * scale));
+            } finally {
+                reader.dispose();
+            }
         } catch (org.apache.poi.openxml4j.exceptions.InvalidFormatException e) {
             throw new IOException("无法导出图片 " + name, e);
         }

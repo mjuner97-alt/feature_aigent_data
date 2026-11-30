@@ -14,6 +14,7 @@ import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
 import PptSlideViewer from '../../components/ppt/PptSlideViewer.vue';
 import PptBoardContactList from '../../components/ppt/PptBoardContactList.vue';
 import PptPreviewPdfDialog from '../../components/ppt/PptPreviewPdfDialog.vue';
+import PptReRecognitionDialog from '../../components/ppt/PptReRecognitionDialog.vue';
 import PptRecognitionSettings from '../../components/ppt/PptRecognitionSettings.vue';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
@@ -30,6 +31,11 @@ const historyErrors = ref<Record<number, boolean>>({});
 const historyBatch = ref<PptBatchSummary>();
 const assignmentVersion = ref<{ id: number; versionNo: number | null }>();
 const pdfVersion = ref<PptVersion>();
+const reRecognition = ref<{ versionId: number; versionNo: number; fileName: string }>();
+// 批次可能已有新上传但尚未识别的版本，入口以最近一次已识别的版本为准。
+const latestAnalyzedVersion = computed(() => historyBatch.value
+  ? histories.value[historyBatch.value.id]?.find(version => version.status === 'ANALYZED')?.id
+  : undefined);
 const loading = ref(false);
 const busy = ref(false);
 const deletingBatchId = ref<number>();
@@ -645,6 +651,12 @@ function openHistory(batch: PptBatchSummary) {
   void loadHistory(batch.id);
 }
 
+/** 打开指定材料版本的重识别预览。 */
+function openReRecognition(versionId: number | null, versionNo: number | null, fileName: string | null) {
+  if (versionId === null || versionNo === null || fileName === null) return;
+  reRecognition.value = { versionId, versionNo, fileName };
+}
+
 /** 初始化新批次或已有批次的材料上传窗口。 */
 function openUpload(batch?: PptBatchSummary) {
   reviewTarget.value = undefined;
@@ -867,6 +879,8 @@ onMounted(async () => {
               @click="openVersionAssignments(row.versionId, row.versionNo)">调整经办人</el-button> -->
             <el-button v-if="row.status === 'ANALYZED'" link type="primary"
               @click="router.push({ path: '/ppt-anomaly/feedback-records', state: { pptFeedbackFilter: { batch: row.id } } })">反馈记录</el-button>
+            <el-button v-if="row.versionId && row.status === 'ANALYZED'" link type="primary" :disabled="busy"
+              @click="openReRecognition(row.versionId, row.versionNo, row.fileName)">重新识别</el-button>
             <!-- 暂时隐藏生成结果入口。
             <el-button v-if="row.versionId" link type="primary"
               @click="router.push(`/ppt-anomaly/materials/${row.id}/result`)">生成结果</el-button>
@@ -912,12 +926,16 @@ onMounted(async () => {
                 <el-button link type="primary" @click="download(row)">下载原件</el-button>
                 <el-button v-if="row.uploadedBy === getLoggedInUser()?.userId" link type="primary"
                   @click="pdfVersion = row">上传预览 PDF</el-button>
+                <el-button v-if="row.id === latestAnalyzedVersion" link type="primary"
+                  @click="openReRecognition(row.id, row.versionNo, row.fileName)">重新识别</el-button>
               </div>
             </template>
           </el-table-column>
         </el-table>
       </template>
     </el-drawer>
+    <PptReRecognitionDialog v-if="reRecognition" :key="reRecognition.versionId" v-bind="reRecognition"
+      @applied="refresh" @close="reRecognition = undefined" />
     <PptPreviewPdfDialog v-if="pdfVersion" :key="pdfVersion.id" :version="pdfVersion" @close="pdfVersion = undefined" />
     <PptVersionAssignmentsDialog v-if="assignmentVersion" :key="assignmentVersion.id"
       :version-id="assignmentVersion.id" :version-no="assignmentVersion.versionNo"

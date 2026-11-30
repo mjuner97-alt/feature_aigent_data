@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import { OfficeBuilding } from '@element-plus/icons-vue';
 import {
   assignmentOptions, PptApiError, searchPptPeople, saveFindingAssignment, saveFindingHandlers, type PptPerson,
 } from '../../api/pptAnomaly';
@@ -17,7 +18,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; saved: []; reload: [] }>();
 
-const page = ref(props.fixedPage?.page ?? props.finding?.pageNo ?? 0);
+const page = ref(props.fixedPage?.page ?? props.finding?.pageNo);
 const originalDepartment = props.finding?.departments.length === 1 ? props.finding.departments[0] : '';
 const department = ref(props.newFindingDepartment ?? props.fixedDepartment ?? originalDepartment);
 const requiresHandlers = computed(() => !props.newFindingDepartment);
@@ -27,6 +28,7 @@ const matchedPeople = ref<PptPerson[]>([]);
 const remembered = ref(new Map(props.handlers.map(person =>
   [person.userId, person.name ? `${person.name}（${person.userId}）` : person.userId])));
 const busy = ref(false);
+const loadingOptions = ref(!props.fixedDepartment && props.availableDepartments === undefined);
 const searching = ref(false);
 const error = ref('');
 const conflict = ref(false);
@@ -54,10 +56,13 @@ onMounted(async () => {
   try {
     if (!props.fixedDepartment && props.availableDepartments === undefined) {
       options.value = await assignmentOptions(props.versionId);
+      loadingOptions.value = false;
     }
     if (department.value) await searchPeople('');
   } catch {
     error.value = '页面或部门加载失败，请重新打开后重试';
+  } finally {
+    loadingOptions.value = false;
   }
 });
 
@@ -116,17 +121,22 @@ async function save() {
 
 <template>
   <el-dialog :model-value="true" :title="title ?? (fixedDepartment ? '调整经办人' : finding ? '调整归属' : '补建事项')" append-to-body
+    :class="{ 'ppt-add-finding-dialog': newFindingDepartment }"
     width="min(540px, 94vw)" align-center :close-on-click-modal="false" :before-close="() => { if (!busy) emit('close') }">
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-form label-position="top" :disabled="busy" @submit.prevent="save">
-      <el-form-item label="PPT 页面">
+    <el-form :class="{ 'add-finding-form': newFindingDepartment }" label-position="top" :disabled="busy" @submit.prevent="save">
+      <el-form-item label="PPT 页面" :required="!!newFindingDepartment">
         <span v-if="fixedPage || finding">P{{ page }} {{ (fixedPage ? fixedPage.title : finding?.title) || '未命名页面' }}</span>
-        <el-select v-else v-model="page" filterable placeholder="选择页面" style="width: 100%">
+        <el-select v-else v-model="page" filterable :loading="loadingOptions"
+          :placeholder="loadingOptions ? '正在加载页面…' : '请选择 PPT 页面'"
+          no-data-text="暂无可选页面" no-match-text="没有匹配的页面" style="width: 100%">
           <el-option v-for="entry in options?.pages" :key="entry.page" :value="entry.page"
             :label="`P${entry.page} ${entry.title || '未命名页面'}`" />
         </el-select>
       </el-form-item>
-      <el-form-item v-if="newFindingDepartment" label="反馈部门">{{ newFindingDepartment }}</el-form-item>
+      <el-form-item v-if="newFindingDepartment" label="反馈部门">
+        <span class="finding-department"><OfficeBuilding aria-hidden="true" />{{ newFindingDepartment }}</span>
+      </el-form-item>
       <el-form-item v-else-if="!fixedDepartment" label="反馈部门">
         <el-select v-model="department" filterable :allow-create="availableDepartments === undefined"
           default-first-option :placeholder="availableDepartments ? '选择反馈部门' : '选择或输入部门全称'"
@@ -134,12 +144,13 @@ async function save() {
           <el-option v-for="name in departments" :key="name" :value="name" :label="name" />
         </el-select>
       </el-form-item>
-      <el-form-item label="经办人" :required="requiresHandlers">
+      <el-form-item :label="newFindingDepartment ? '经办人（选填）' : '经办人'" :required="requiresHandlers">
         <el-select v-model="handlers" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople" :loading="searching"
-          :disabled="!department" :placeholder="fixedDepartment ? '搜索姓名或认证号，可跨部门选择' : newFindingDepartment ? '可搜索并选择经办人' : '请搜索并选择至少一位经办人'" style="width: 100%">
+          :disabled="!department" :placeholder="fixedDepartment ? '搜索姓名或认证号，可跨部门选择' : newFindingDepartment ? '搜索姓名或认证号' : '请搜索并选择至少一位经办人'" style="width: 100%">
           <el-option v-for="person in people" :key="person.id" :value="person.id" :label="person.label" />
         </el-select>
         <span v-if="searchError">{{ searchError }}</span>
+        <span v-else-if="newFindingDepartment" class="finding-field-hint">留空可稍后分派。</span>
       </el-form-item>
       <p v-if="!fixedDepartment && finding && department && department !== originalDepartment">
         转给新部门后，原反馈保留在原部门的历史记录里，新部门需重新填写。
@@ -149,7 +160,38 @@ async function save() {
       <el-button :disabled="busy" @click="emit('close')">取消</el-button>
       <el-button v-if="conflict" type="primary" @click="emit('reload')">重新加载分派</el-button>
       <el-button v-else type="primary" :loading="busy" :disabled="!page || !department || (requiresHandlers && !handlers.length)"
-        @click="save">保存</el-button>
+        @click="save">{{ newFindingDepartment ? '新增事项' : '保存' }}</el-button>
     </template>
   </el-dialog>
 </template>
+
+<style scoped>
+:global(.ppt-add-finding-dialog.el-dialog) {
+  --el-dialog-padding-primary: clamp(16px, 4vw, 24px);
+  --el-dialog-border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 24px);
+}
+:global(.ppt-add-finding-dialog .el-dialog__title) { color: #172b49; font-size: 20px; font-weight: 700; }
+:global(.ppt-add-finding-dialog .el-dialog__body) { min-height: 0; padding-block: 0; overflow: auto; }
+:global(.ppt-add-finding-dialog .el-dialog__footer) { margin-top: 16px; border-top: 1px solid #e4ebf4; }
+.add-finding-form { padding: 16px; border: 1px solid #e4ebf4; border-radius: 10px; background: #f7f9fc; }
+.add-finding-form :deep(.el-form-item) { margin-bottom: 16px; }
+.add-finding-form :deep(.el-form-item:last-child) { margin-bottom: 0; }
+.add-finding-form :deep(.el-form-item__label) { color: #243b5a; font-weight: 600; }
+.finding-department {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border: 1px solid #d8e5f7;
+  border-radius: 6px;
+  background: #ecf3ff;
+  color: #245087;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.finding-department svg { flex: none; width: 15px; height: 15px; }
+.finding-field-hint { margin-top: 6px; color: #53647b; font-size: 13px; line-height: 1.5; }
+</style>

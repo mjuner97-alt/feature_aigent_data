@@ -3,19 +3,22 @@
 
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { feedbackOriginalTitles, listFeedbackRecords, type PptFeedbackRecord } from '../../api/pptAnomaly';
+import { feedbackAttachmentUrl, feedbackHistory, feedbackOriginalTitles, listFeedbackRecords, type PptFeedbackRecord } from '../../api/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
+import { unpackFeedback } from '../../components/ppt/feedbackContent';
 import { feedbackPageTitle } from '../../components/ppt/feedbackPageTitle';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 
 /** 反馈列表中的一条原始事项记录。 */
 type Page = PptFeedbackRecord['page'] & { configurableTitle: string | null; recipientNames: string[]; recipientIds: string[] };
-const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '—'] as const;
+const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
+const removedFromRecognition = (page: Page) => page.status === 'NOT_MATCHED';
 
 function feedbackStatusRank(page: Page) {
+  if (removedFromRecognition(page)) return 3;
   if (page.recipient === null || page.status === 'UNASSIGNED') return 0;
   if (page.status === 'PENDING_FEEDBACK') return 1;
-  return page.status ? 2 : 3;
+  return page.status ? 2 : 4;
 }
 /** 按版本和责任部门聚合，人员只作为通知对象，不拆分反馈任务。 */
 type Recipient = {
@@ -26,6 +29,10 @@ type Recipient = {
 const router = useRouter();
 const versionAssignments = ref<{ versionId: number; versionNo: number; section: string | null; pageNo: number | null }>();
 const emptyVersion = ref<Recipient>();
+const archivedPage = ref<Page>();
+const archivedFeedback = ref<ReturnType<typeof unpackFeedback>>();
+const archivedLoading = ref(false);
+const archivedError = ref('');
 const records = ref<PptFeedbackRecord[]>([]);
 const originalTitles = ref(new Map<number, Record<number, string> | null>());
 const loadingTitles = new Set<number>();
@@ -88,6 +95,7 @@ const recipients = computed(() => {
       });
     }
   }
+  // 保留接口返回的批次上传顺序，按部门聚合后仍从最近上传的批次开始。
   return [...groups.values()].map(group => {
     const pages = new Map<number, Page>();
     for (const page of group.pages) {
@@ -103,23 +111,22 @@ const recipients = computed(() => {
         noticeKind: previous.noticeKind ?? page.noticeKind,
       });
     }
-    const completed = [...pages.values()].filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     const detailPages = [...pages.values()].sort((a, b) =>
       feedbackStatusRank(a) - feedbackStatusRank(b)
       || (a.pageNo ?? Number.MAX_SAFE_INTEGER) - (b.pageNo ?? Number.MAX_SAFE_INTEGER));
+    // 已移出的事项继续列在明细中，当前反馈进度只统计仍在清单内的事项。
+    const currentPages = detailPages.filter(page => !removedFromRecognition(page));
+    const completed = currentPages.filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     return {
-      ...group, pages: [...pages.values()], detailPages, total: pages.size, completed,
+      ...group, pages: [...pages.values()], detailPages, total: currentPages.length, completed,
+      archived: detailPages.length - currentPages.length,
       hasNotice: group.pages.some(page => page.noticeKind),
-      unassigned: group.pages.some(page => page.recipient === null),
+      unassigned: currentPages.some(page => page.recipient === null),
       unassignedTitles: [...new Set(group.pages
-        .filter(page => page.recipient === null && page.configurableTitle)
+        .filter(page => !removedFromRecognition(page) && page.recipient === null && page.configurableTitle)
         .map(page => page.configurableTitle!))],
       notifiedAt: latest(group.pages.map(page => page.notifiedAt)),
     };
-  }).sort((a, b) => {
-    const first = a.notifiedAt ?? '';
-    const second = b.notifiedAt ?? '';
-    return first === second ? 0 : first < second ? 1 : -1;
   });
 });
 const filtered = computed(() => recipients.value.filter(row =>
@@ -127,6 +134,7 @@ const filtered = computed(() => recipients.value.filter(row =>
   && (!department.value || row.departments.includes(department.value))
   && (!progress.value
     || (progress.value === 'unassigned' && row.unassigned)
+    || (progress.value === 'archived' && row.archived > 0)
     || (progress.value === 'done' && row.total > 0 && row.completed === row.total)
     || (progress.value === 'pending' && row.completed < row.total)),
 ));
@@ -150,7 +158,8 @@ function notificationTime(value: string | null) {
 
 /** 统一打开反馈详情，实际编辑权限由详情接口决定，正文通过内部编辑按钮修改。 */
 function openDetail(row: Recipient) {
-  const page = row.pages.find(item => item.status === 'PENDING_FEEDBACK') ?? row.pages[0];
+  const page = row.pages.find(item => item.status === 'PENDING_FEEDBACK')
+    ?? row.pages.find(item => !removedFromRecognition(item)) ?? row.pages[0];
   if (page) openPage(page, row.departments[0], true);
   else if (row.departments[0]) openDepartmentDetail(row.versionId, row.departments[0]);
   else emptyVersion.value = row;
@@ -163,7 +172,12 @@ function openDepartmentDetail(versionId: number, department: string) {
   });
 }
 
+/** 当前事项进入反馈页，已移出的事项打开只读反馈。 */
 function openPage(page: Page, department?: string, fromDetail = false) {
+  if (removedFromRecognition(page)) {
+    archivedPage.value = page;
+    return;
+  }
   const context: Record<string, string> = {
     version: String(page.versionId), mode: 'edit', exact: '1',
   };
@@ -173,6 +187,27 @@ function openPage(page: Page, department?: string, fromDetail = false) {
   if (department) context.department = department;
   void router.push({ path: '/ppt-anomaly/overview', state: { pptFeedbackContext: context } });
 }
+
+// 切换或关闭原反馈弹窗时取消旧请求，避免把上一条反馈回显到当前事项。
+watch(archivedPage, async (page, _, onCleanup) => {
+  archivedFeedback.value = undefined;
+  archivedError.value = '';
+  const findingId = page?.findingId;
+  archivedLoading.value = findingId != null;
+  if (findingId == null) return;
+  const request = new AbortController();
+  onCleanup(() => request.abort());
+  try {
+    const { current } = await feedbackHistory(findingId, request.signal);
+    if (!request.signal.aborted && current?.explanation) {
+      archivedFeedback.value = unpackFeedback(current.explanation, name => feedbackAttachmentUrl(findingId, name));
+    }
+  } catch (cause) {
+    if (!request.signal.aborted) archivedError.value = cause instanceof Error ? cause.message : '历史反馈加载失败';
+  } finally {
+    if (!request.signal.aborted) archivedLoading.value = false;
+  }
+});
 
 function openVersionAssignments(row: Page) {
   versionAssignments.value = {
@@ -219,6 +254,7 @@ onMounted(load);
         <el-option label="未完成" value="pending" />
         <el-option label="已完成" value="done" />
         <el-option label="待分派" value="unassigned" />
+        <el-option label="已移出" value="archived" />
       </el-select>
     </PptListFilterBar>
     <el-alert v-if="error" :title="error" type="error" :closable="false">
@@ -251,8 +287,10 @@ onMounted(load);
             </el-table-column>
             <el-table-column label="操作" width="150">
               <template #default="{ row: item }">
-                <el-button link type="primary" @click="openPage(item, row.departments[0])">查看</el-button>
-                <el-button v-if="item.configurableTitle" link type="primary" @click="openVersionAssignments(item)">
+                <el-button link type="primary" @click="openPage(item, row.departments[0])">
+                  {{ removedFromRecognition(item) ? '查看原反馈' : '查看' }}
+                </el-button>
+                <el-button v-if="item.configurableTitle && !removedFromRecognition(item)" link type="primary" @click="openVersionAssignments(item)">
                   调整分派
                 </el-button>
               </template>
@@ -269,7 +307,10 @@ onMounted(load);
         <template #default="{ row }">{{ notificationTime(row.notifiedAt) }}</template>
       </el-table-column>
       <el-table-column label="反馈进度" width="125">
-        <template #default="{ row }">{{ row.completed }}/{{ row.total }}</template>
+        <template #default="{ row }">
+          <div v-if="row.total || !row.archived">{{ row.completed }}/{{ row.total }}</div>
+          <div v-if="row.archived" class="archived-count">{{ row.archived }} 条已移出</div>
+        </template>
       </el-table-column>
       <el-table-column label="操作" width="130" fixed="right">
         <template #default="{ row }">
@@ -289,6 +330,20 @@ onMounted(load);
         <el-empty description="此版本暂无反馈任务" />
       </template>
     </el-dialog>
+    <el-dialog :model-value="!!archivedPage" title="原反馈" width="min(680px, 94vw)"
+      @update:model-value="(open: boolean) => { if (!open) archivedPage = undefined }">
+      <template v-if="archivedPage">
+        <p>第 {{ archivedPage.pageNo }} 页 · {{ archivedPage.title || '未命名' }}</p>
+        <p>该事项重识别后已移出当前清单。</p>
+        <p v-if="archivedLoading" role="status">正在加载原反馈…</p>
+        <el-alert v-else-if="archivedError" :title="archivedError" type="error" :closable="false" />
+        <div v-else-if="archivedFeedback" class="archived-feedback">
+          <div v-html="archivedFeedback.html" />
+          <img v-for="file in archivedFeedback.files" :key="file" :src="feedbackAttachmentUrl(archivedPage.findingId!, file)" alt="反馈图片" />
+        </div>
+        <el-empty v-else description="此事项没有已保存的反馈" />
+      </template>
+    </el-dialog>
     <PptVersionAssignmentsDialog v-if="versionAssignments" :version-id="versionAssignments.versionId"
       :version-no="versionAssignments.versionNo" :initial-section="versionAssignments.section"
       :initial-page-no="versionAssignments.pageNo" @close="closeVersionAssignments" />
@@ -302,5 +357,8 @@ h2 { margin: 0; color: #142441; font-size: 24px; }
 .page-details { padding-inline: 12px; box-sizing: border-box; }
 .record-actions { display: flex; align-items: center; gap: 16px; flex-wrap: nowrap; white-space: nowrap; }
 .record-actions :deep(.el-button) { margin-left: 0; flex-shrink: 0; }
+.archived-count { color: #586577; font-size: 12px; }
+.archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }
+.archived-feedback :deep(img) { display: block; max-width: 100%; height: auto; margin: 8px 0; }
 .el-pagination { margin-top: 12px; justify-content: flex-end; }
 </style>

@@ -1,21 +1,22 @@
 <script setup lang="ts">
 /** 例会反馈详情页，根据本人经办关系选择默认目录并维护反馈草稿。 */
 
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, h, nextTick, onMounted, ref, watch } from 'vue';
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Message } from '@element-plus/icons-vue';
 import { completePptFeedback, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
-  searchPptPeople, sendPptFeedbackNotification, slide, slidePreviewUrl, saveFeedback, pptAnomalyPermissions, PptApiError,
+  searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFeedback, pptAnomalyPermissions, PptApiError,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
-import type { PptFinding, PptSlide, PptVersionWork } from '../../types/pptAnomaly';
+import type { PptFinding, PptVersionWork } from '../../types/pptAnomaly';
 import PptSidebarIndex from '../../components/ppt/PptSidebarIndex.vue';
 import PptBoardContactList from '../../components/ppt/PptBoardContactList.vue';
 import PptSlideViewer from '../../components/ppt/PptSlideViewer.vue';
 import { feedbackPageTitle } from '../../components/ppt/feedbackPageTitle';
 import PptFeedbackForm from '../../components/ppt/PptFeedbackForm.vue';
+import PptFeedbackHistoryDialog from '../../components/ppt/PptFeedbackHistoryDialog.vue';
 import PptAssignmentDialog from '../../components/ppt/PptAssignmentDialog.vue';
 import MailRecipientDialog from '../../components/MailRecipientDialog.vue';
 import type { FeedbackDraft } from '../../components/ppt/feedbackContent';
@@ -50,22 +51,30 @@ function handlersFor(id: number) {
 }
 const boardContacts = computed(() => directory.value?.contacts ?? {});
 const content = ref<HTMLElement>();
-// undefined 表示正在加载，null 表示没有可用预览。
-const previews = ref(new Map<number, PptSlide | null | undefined>());
 const visibleFeedback = ref(new Set<number>());
 // 草稿按事项主键隔离，批量提交时只处理当前用户具有编辑权限的条目。
 const drafts = ref(new Map<string, FeedbackDraft>());
 const conflicts = ref(new Set<string>());
 const savedEditors = ref(new Map<string, number>());
+const historyDialog = ref<{ findingId: number; editor?: { key: string; handler: string; shared: boolean } }>();
 const addingFinding = ref(false);
 
+/** 按保存顺序渲染反馈栏，多位经办人用姓名和账号区分填写位置。 */
 function feedbackEditors(id: number) {
   const handlers = handlersFor(id);
-  return (handlers.length ? handlers : [{ userId: '', name: null }]).map(handler => ({
-    handler: handler.userId,
-    key: JSON.stringify([id, handler.userId]),
-    label: handlers.length > 1 ? handler.name || handler.userId : '',
-  }));
+  const handlerIds = handlers.length ? handlers.map(handler => handler.userId) : [''];
+  const slots = directory.value?.feedbackEditors?.[id] ?? handlerIds
+    .map(handler => ({ handler, historical: false, shared: false }));
+  return slots.map(slot => {
+    const name = handlers.find(handler => handler.userId === slot.handler)?.name;
+    return {
+      ...slot,
+      // 共享历史栏和未分派填写栏都可能传空账号，必须用不同键区分。
+      key: JSON.stringify([id, slot.shared ? null : slot.handler]),
+      label: slot.historical ? '历史反馈' : handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
+      showAccount: !slot.historical && handlers.length > 1 && !!name && name !== slot.handler,
+    };
+  });
 }
 
 function hasFindingDraft(id: number) {
@@ -88,7 +97,8 @@ let notificationRequestId = 0;
 const saveError = ref('');
 const hasDrafts = computed(() => drafts.value.size > 0);
 const feedbackChanges = computed(() => records.value.filter(item => item.editable).flatMap(item =>
-  feedbackEditors(item.id).flatMap(({ handler, key }) => {
+  feedbackEditors(item.id).flatMap(({ handler, key, historical }) => {
+    if (historical) return [];
     const draft = drafts.value.get(key);
     return draft && !conflicts.value.has(key) ? [{ item, handler, key, ...draft }] : [];
   }),
@@ -335,12 +345,25 @@ function assignmentSaved() {
 }
 
 async function removeFinding(item: PptFinding) {
+  const targetVersion = versionId.value;
+  const title = feedbackPageTitle(directory.value?.originalTitles?.[item.pageNo], item.title);
   try {
-    await ElMessageBox.confirm('删除后，该事项将不再计入汇总和导出，操作历史仍会保留。', '删除事项', { type: 'warning' });
+    await ElMessageBox.confirm(h('div', { class: 'ppt-finding-delete-content' }, [
+      h('div', { class: 'ppt-finding-delete-target' }, [
+        h('span', `P${item.pageNo}`),
+        h('strong', title),
+      ]),
+      h('p', '删除后，此事项将从当前清单、汇总和导出中移出。操作历史仍会保留。'),
+      hasFindingDraft(item.id) ? h('p', { class: 'ppt-finding-delete-draft' }, '此事项的未提交草稿也会清除。') : null,
+    ]), '删除事项', {
+      type: 'warning', customClass: 'ppt-finding-delete-box', autofocus: false, closeOnClickModal: false,
+      confirmButtonType: 'danger', confirmButtonText: '确认删除', cancelButtonText: '取消',
+    });
   } catch { return; }
+  if (saving.value || versionId.value !== targetVersion) return;
   saving.value = true;
   try {
-    await deletePptFinding(versionId.value, item.id);
+    await deletePptFinding(targetVersion, item.id);
     for (const { key } of feedbackEditors(item.id)) {
       drafts.value.delete(key);
       conflicts.value.delete(key);
@@ -380,25 +403,11 @@ async function scrollToFinding(id: number) {
   }
 }
 
-/** 同一版本内共享原页预览，包括同一页上的多个事项。 */
-async function loadPreview(id: number, pageNo: number) {
-  const cache = previews.value;
-  if (cache.has(pageNo)) return;
-  cache.set(pageNo, undefined);
-  try {
-    const result = await slide(id, pageNo);
-    cache.set(pageNo, { ...result, imageUrl: slidePreviewUrl(id, pageNo) });
-  } catch {
-    cache.set(pageNo, null);
-  }
-}
-watch(versionId, () => { previews.value = new Map(); }, { flush: 'sync' });
 const previewObservers = new WeakMap<HTMLElement, IntersectionObserver>();
-const vPreviewVisible: Directive<HTMLElement, { version: number; page: number; finding: number }> = {
+const vPreviewVisible: Directive<HTMLElement, number> = {
   mounted(element, { value }) {
     const activate = () => {
-      visibleFeedback.value.add(value.finding);
-      void loadPreview(value.version, value.page);
+      visibleFeedback.value.add(value);
     };
     if (!('IntersectionObserver' in window)) {
       activate();
@@ -498,6 +507,7 @@ watch([requestedVersionId, linkedFindingId, linkedDepartment, historical, exactV
   drafts.value.clear();
   conflicts.value.clear();
   savedEditors.value.clear();
+  historyDialog.value = undefined;
   addingFinding.value = false;
   assignmentDialog.value = undefined;
   resolvedVersionId.value = undefined;
@@ -604,19 +614,24 @@ onMounted(async () => {
               </dd>
             </dl>
           </header>
-          <div :key="`${versionId}:${item.pageNo}`" v-preview-visible="{ version: versionId, page: item.pageNo, finding: item.id }">
-            <PptSlideViewer :page-no="item.pageNo" :slide="previews.get(item.pageNo) ?? undefined"
-              :unavailable="previews.get(item.pageNo) === null" />
+          <div :key="`${versionId}:${item.pageNo}`" v-preview-visible="item.id">
+            <PptSlideViewer :page-no="item.pageNo"
+              :image-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo) : undefined" />
           </div>
-          <div v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
-            :class="{ 'feedback-editors-paired': handlersFor(item.id).length > 1 }">
+          <section v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
+            :aria-labelledby="`feedback-title-${item.id}`">
+            <header class="feedback-header">
+              <h4 :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
+              <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
+            </header>
             <PptFeedbackForm v-for="editor in feedbackEditors(item.id)"
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
-              :finding="item" :handler="editor.handler" :label="editor.label" :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly" :conflict="conflicts.has(editor.key)"
+              :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
+              :draft="drafts.get(editor.key)" :saving="saving"
+              :read-only="readOnly || editor.historical" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
               @draft="setDraft(editor.key, $event)" @save="submitFeedback(editor.key)"
-              @retry="retryFeedback(editor.key, $event)" />
-          </div>
+              @review-conflict="historyDialog = { findingId: item.id, editor }" />
+          </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">
               <p>如对材料内容有疑问，请联系以下板块联系人。</p>
@@ -630,6 +645,10 @@ onMounted(async () => {
         <el-empty description="暂无反馈事项" />
       </section>
     </main>
+    <PptFeedbackHistoryDialog v-if="historyDialog" :finding-id="historyDialog.findingId"
+      :handler="historyDialog.editor?.handler" :shared="historyDialog.editor?.shared"
+      @close="historyDialog = undefined"
+      @retry="historyDialog.editor && retryFeedback(historyDialog.editor.key, $event)" />
     <PptAssignmentDialog v-if="addingFinding && linkedDepartment" :version-id="versionId" :handlers="[]"
       :new-finding-department="linkedDepartment" title="新增事项" @close="addingFinding = false" @saved="findingAdded" />
     <PptAssignmentDialog v-if="assignmentDialog" :version-id="versionId" :finding="assignmentDialog.finding"
@@ -672,6 +691,30 @@ onMounted(async () => {
   </div>
 </template>
 <style scoped>
+:global(.ppt-finding-delete-box.el-message-box) {
+  --el-messagebox-width: min(480px, calc(100vw - 24px));
+  --el-messagebox-border-radius: 14px;
+  --el-messagebox-padding-primary: clamp(16px, 4vw, 24px);
+}
+:global(.ppt-finding-delete-box .el-message-box__title) { color: #172b49; font-size: 20px; font-weight: 700; }
+:global(.ppt-finding-delete-box .el-message-box__container) { align-items: flex-start; }
+:global(.ppt-finding-delete-box .el-message-box__status) { margin-top: 6px; }
+:global(.ppt-finding-delete-box .el-message-box__message) { min-width: 0; }
+:global(.ppt-finding-delete-box .el-message-box__btns) { margin-top: 14px; }
+:global(.ppt-finding-delete-target) {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid #f4d7db;
+  border-radius: 8px;
+  background: #fff4f4;
+  color: #7c2932;
+}
+:global(.ppt-finding-delete-target span) { flex: none; font-weight: 600; }
+:global(.ppt-finding-delete-target strong) { min-width: 0; overflow-wrap: anywhere; }
+:global(.ppt-finding-delete-content p) { margin: 10px 0 0; color: #52627a; line-height: 1.6; }
+:global(.ppt-finding-delete-content .ppt-finding-delete-draft) { color: #8b303a; }
 :global(.ppt-feedback-confirm.el-message-box) {
   --el-messagebox-width: 400px;
   --el-messagebox-padding-primary: 20px;
@@ -739,10 +782,18 @@ onMounted(async () => {
 .content { min-width: 0; flex: 1; overflow: auto; padding: clamp(12px, 1.8vw, 22px); }
 .feedback-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .feedback-column + .feedback-column { margin-top: 24px; padding-top: 20px; border-top: 1px solid #dfe6f0; }
-.feedback-editors { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
-@media (min-width: 1200px) {
-  .feedback-editors-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.feedback-editors {
+  display: grid;
+  /* 共用姓名列，使多行输入框对齐，同时按实际文字宽度收紧。 */
+  grid-template-columns: fit-content(12rem) minmax(0, 1fr);
+  gap: 16px 8px;
+  padding: clamp(12px, 1.5vw, 18px);
+  background: #fff;
+  border: 1px solid #e3e9f2;
+  border-radius: 9px;
 }
+.feedback-header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.feedback-title { margin: 0; color: #0000ff; font-size: 17px; font-weight: 600; }
 .board-contact { display: grid; gap: 8px; padding: 0 4px; overflow-wrap: anywhere; }
 .finding-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
 .finding-title { flex: 1 1 10rem; min-width: 0; margin: 0; font-size: 20px; color: #142441; overflow-wrap: anywhere; }

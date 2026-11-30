@@ -14,14 +14,22 @@ import org.springframework.http.HttpStatus;
 public class PptRuleEngine {
     private final PptAnomalyMapper persistence;
     private final PptFeedbackNotifier notifier;
+    private final PptAnomalyService service;
 
-    public PptRuleEngine(PptAnomalyMapper persistence, PptFeedbackNotifier notifier) {
+    public PptRuleEngine(PptAnomalyMapper persistence, PptFeedbackNotifier notifier, PptAnomalyService service) {
         this.persistence = persistence;
         this.notifier = notifier;
+        this.service = service;
     }
 
+    /** 发布导入快照，继承上一已发布版本的反馈，提交后排队发送通知。 */
     @Transactional(GaussConfig.TX_NAME)
     public int analyze(long versionId) {
+        // 与重识别采用相同的加锁顺序，串行处理同一批次的发布与重识别。
+        Long batchId = persistence.versionBatchId(versionId);
+        if (batchId == null || persistence.lockBatch(batchId) == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
+        }
         String status = persistence.lockVersion(versionId);
         if (status == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
         if ("ANALYZED".equals(status)) {
@@ -33,7 +41,10 @@ public class PptRuleEngine {
         }
         Long previous = persistence.previous(versionId);
         if (previous != null) persistence.reconcile(versionId, previous);
-        persistence.carryFeedback(versionId);
+        // 锁住继承来源，保证读取反馈内容和经办顺序期间不会发生跨事务变更。
+        Long feedbackSource = persistence.previousAnalyzed(versionId);
+        if (feedbackSource != null) persistence.lockVersion(feedbackSource);
+        service.carryFeedback(versionId);
         persistence.markAnalyzed(versionId);
         notifier.notifyVersionAfterCommit(versionId);
         return persistence.findingCount(versionId);

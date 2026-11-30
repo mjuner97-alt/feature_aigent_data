@@ -14,7 +14,7 @@ import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
-/** 仅在确认导入的事务中生成版本事项和经办人快照。 */
+/** 供确认导入和重识别共用的关键词匹配逻辑，负责生成并写入事项及经办人快照。 */
 final class PptImportSnapshotWriter {
     private final PptAnomalyMapper persistence;
     private final ObjectMapper mapper;
@@ -24,18 +24,30 @@ final class PptImportSnapshotWriter {
         this.mapper = mapper;
     }
 
+    /** 确认导入时，为尚未发布的版本生成完整的事项和经办人快照。 */
     int save(long versionId, Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
              Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
              Map<String, Set<Integer>> ignoredPagesByDepartment) {
+        var findings = recognize(persistence.analysisSlides(versionId), confirmedHandlers, keywordHandlers, ignoredPagesByDepartment);
         persistence.deleteFindings(versionId);
-        var slides = persistence.analysisSlides(versionId);
-        // 先按关键词长度排序，再将识别来源中的命中按目标部门合并。
+        int sequence = 0;
+        for (var finding : findings) insert(versionId, ++sequence, finding);
+        persistence.markImportConfirmed(versionId);
+        return sequence;
+    }
+
+    /** 按已提取的页面内容匹配部门关键词，每页每个责任部门生成一个候选事项。 */
+    List<RecognizedFinding> recognize(List<PptAnomalyMapper.AnalysisSlide> slides,
+             Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
+             Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
+             Map<String, Set<Integer>> ignoredPagesByDepartment) {
         var departmentMappings = keywordHandlers.keySet().stream()
                 .filter(mapping -> mapping.keyword() != null && !mapping.keyword().isBlank())
                 .sorted(Comparator.comparingInt((PptAnomalyMapper.DepartmentMapping mapping) -> mapping.keyword().length())
-                        .reversed().thenComparing(PptAnomalyMapper.DepartmentMapping::keyword))
+                        .reversed().thenComparing(PptAnomalyMapper.DepartmentMapping::keyword)
+                        .thenComparing(PptAnomalyMapper.DepartmentMapping::department))
                 .toList();
-        int sequence = 0;
+        var findings = new java.util.ArrayList<RecognizedFinding>();
         for (var slide : slides) {
             String section = slide.section() == null ? slide.title() : slide.section();
             String title = slide.title() == null ? "" : slide.title();
@@ -46,13 +58,15 @@ final class PptImportSnapshotWriter {
             var matchTexts = new java.util.ArrayList<String>();
             if (!title.isBlank()) matchTexts.add(slide.title());
             matchTexts.addAll(read(slide.texts()));
-            for (String text : matchTexts) {
+            for (int index = 0; index < matchTexts.size(); index++) {
+                String text = matchTexts.get(index);
                 for (var mapping : departmentMappings) {
                     if (text.contains(mapping.keyword())
                             && !ignoredPagesByDepartment.getOrDefault(mapping.department(), Set.of()).contains(slide.pageNo())) {
-                        matchesByDepartment.computeIfAbsent(mapping.department(),
-                                ignored -> new Match(text, mapping.keyword(), new LinkedHashSet<>()))
-                                .keywords().add(mapping.keyword());
+                        var match = matchesByDepartment.computeIfAbsent(mapping.department(),
+                                ignored -> new Match(text, new LinkedHashSet<>(), new java.util.ArrayList<>()));
+                        match.keywords().add(mapping.keyword());
+                        match.hits().add(new Hit(index, text, mapping.keyword()));
                     }
                 }
             }
@@ -63,32 +77,59 @@ final class PptImportSnapshotWriter {
                         .map(keyword -> new PptAnomalyMapper.DepartmentMapping(keyword, department))
                         .flatMap(mapping -> keywordHandlers.getOrDefault(mapping, List.of()).stream())
                         .distinct().toList();
+                // 关键词没有配置有效经办人时，取该标题在同一责任部门内的经办人。
                 if (handlers.isEmpty()) {
                     handlers = titleHandlers.stream().filter(handler -> handler.depts().contains(department))
                             .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
                 }
-                String fingerprint = fingerprint(slide.title() + "|" + department + "|" + match.keyword() + "|" + match.text());
-                int findingSequence = ++sequence;
-                // 每页每个命中部门生成一条事项，没有匹配经办人的部门保留待分派事项。
-                persistence.createDepartmentFinding(versionId, slide.id(), findingSequence, slide.title(), section,
-                        match.text(), String.join("、", match.keywords()), write(List.of(department)), department,
-                        handlers.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK", fingerprint);
-                for (String handler : handlers) {
-                    persistence.addFindingHandler(versionId, findingSequence, handler);
-                }
+                // 用全部命中片段和关键词计算指纹，固定排序以排除配置顺序的影响。
+                var hits = match.hits().stream().sorted(Comparator.comparingInt(Hit::fragment)
+                        .thenComparing(Hit::keyword)).toList();
+                var evidence = hits.stream().map(Hit::text).distinct().toList();
+                findings.add(new RecognizedFinding(slide.id(), slide.pageNo(), title, section, department,
+                        match.text(), List.copyOf(match.keywords()), handlers.stream().sorted().toList(),
+                        "scan:" + fingerprint(write(hits)), evidence));
             }
         }
-        persistence.markImportConfirmed(versionId);
-        return sequence;
+        return findings;
     }
 
-    /** 正文部门关键词命中的原文及匹配关键词。 */
-    private record Match(String text, String keyword, LinkedHashSet<String> keywords) {}
+    /** 保存一条新事项及其经办人，未匹配到经办人时保留为待分派。 */
+    void insert(long versionId, int sequence, RecognizedFinding finding) {
+        persistence.createDepartmentFinding(versionId, finding.slideId(), sequence, finding.title(), finding.section(),
+                finding.evidenceText(), finding.keywordLabel(), write(List.of(finding.department())), finding.department(),
+                finding.handlers().isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK", finding.fingerprint());
+        for (String handler : finding.handlers()) persistence.addFindingHandler(versionId, sequence, handler);
+    }
 
-    /** 将页面文本 JSON 解析为字符串列表，格式异常返回空列表。 */
-    private List<String> read(String json){try{return mapper.readValue(json,new TypeReference<>(){});}catch(Exception e){return List.of();}}
-    /** 将识别出的部门集合序列化为 JSON。 */
+    /** 某页某责任部门的识别结果，首段原文用于比对只保存首段的旧事项。 */
+    record RecognizedFinding(long slideId, int pageNo, String title, String section, String department, String text,
+                             List<String> keywords, List<String> handlers, String fingerprint, List<String> evidence) {
+        String keywordLabel() { return String.join("、", keywords); }
+        String evidenceText() { return String.join("\n", evidence); }
+    }
+
+    private record Match(String text, LinkedHashSet<String> keywords, List<Hit> hits) {}
+
+    private record Hit(int fragment, String text, String keyword) {}
+
+    /** 读取已提取的页面文本，解析失败时中止，避免误把识别失败当成未命中。 */
+    private List<String> read(String json) {
+        try {
+            return mapper.readValue(json, new TypeReference<>() {});
+        } catch (Exception e) {
+            throw new IllegalStateException("无法读取已提取的页面文本", e);
+        }
+    }
+    /** 将责任部门或有序命中片段序列化为 JSON。 */
     private String write(Object value){try{return mapper.writeValueAsString(value);}catch(Exception e){throw new IllegalStateException(e);}}
     /** 计算事项内容的 SHA-256 指纹。 */
-    private static String fingerprint(String value){try{byte[] d=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder b=new StringBuilder();for(byte x:d)b.append(String.format("%02x",x));return b.toString();}catch(Exception e){throw new IllegalStateException(e);}}
+    static String fingerprint(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
 }

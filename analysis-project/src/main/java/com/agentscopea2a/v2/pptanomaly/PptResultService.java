@@ -86,6 +86,12 @@ public class PptResultService {
                 .sorted(Comparator.comparingInt(PptAnomalyMapper.FindingRow::sequence)
                         .thenComparingLong(PptAnomalyMapper.FindingRow::id))
                 .forEach(row -> byPage.computeIfAbsent(row.page(), key -> new ArrayList<>()).add(row));
+        Map<Long, PptAnomalyMapper.ResultFeedback> feedback = new HashMap<>();
+        if (!byPage.isEmpty()) {
+            for (var note : persistence.resultFeedback(version.id(), findingIds)) {
+                feedback.put(note.findingId(), note);
+            }
+        }
         List<Page> pages = new ArrayList<>();
         for (var entry : byPage.entrySet()) {
             var pageHandlers = new LinkedHashSet<Handler>();
@@ -94,11 +100,12 @@ public class PptResultService {
                 var assigned = handlers.getOrDefault(row.id(), row.owner() == null || row.owner().isBlank()
                         ? List.of() : List.of(people.computeIfAbsent(row.owner(), this::handler)));
                 // 每条事项采用最新反馈，附件索引保留在说明载荷中交给导出器解析。
-                var note = persistence.feedbackState(row.id());
+                var note = feedback.get(row.id());
                 pageHandlers.addAll(assigned);
                 items.add(new Item(row.id(), departments(row.departments()), List.copyOf(assigned), row.text(),
                         note == null ? null : note.judgement(), note == null ? null : note.explanation(), row.status(),
-                        service.feedbackExplanations(note, assigned.stream().map(Handler::userId).toList())));
+                        note == null ? List.of() : service.feedbackExplanations(note.handlerFeedback(), note.explanation(),
+                                assigned.stream().map(Handler::userId).toList())));
             }
             pages.add(new Page(entry.getKey(), entry.getValue().get(0).title(), List.copyOf(pageHandlers), List.copyOf(items)));
         }

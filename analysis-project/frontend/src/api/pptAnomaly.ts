@@ -247,6 +247,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
     fileName: string; materialMailLabel: string; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
+    feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
     canDownloadOriginal: boolean;
   }>(
     await fetch(`${base}/versions/${versionId}/feedback-directory?${query}`, { headers: headers() }),
@@ -287,11 +288,14 @@ export interface FeedbackEdit {
   before: FeedbackNote | null;
   after: FeedbackNote;
 }
-/** 读取事项当前反馈、历史反馈及标题明细链接。 */
-export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string) {
-  const query = handler === undefined ? '' : `?${new URLSearchParams({ handler })}`;
+/** 读取事项反馈和标题明细；可按经办人取单栏，也可单独读取旧共享说明。 */
+export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string, shared = false) {
+  const query = new URLSearchParams();
+  if (shared) query.set('shared', 'true');
+  else if (handler !== undefined) query.set('handler', handler);
+  const suffix = query.size ? `?${query}` : '';
   return parse<{ current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
-    await fetch(`${base}/findings/${findingId}/feedback-history${query}`, { headers: headers(), signal }),
+    await fetch(`${base}/findings/${findingId}/feedback-history${suffix}`, { headers: headers(), signal }),
   );
 }
 
@@ -775,4 +779,41 @@ export async function completePptFeedback(id: number, baseRevision: string) {
 /** 删除单条事项，历史记录保留。 */
 export async function deletePptFinding(versionId: number, findingId: number) {
   return parse(await fetch(`${base}/versions/${versionId}/findings/${findingId}`, { method: 'DELETE', headers: headers() }));
+}
+
+/** 一条待核对的重识别差异，含原命中、本次命中及经办人变化。 */
+export interface PptReRecognitionChange {
+  key: string;
+  action: 'ADD' | 'UPDATE' | 'REMOVE' | 'RESTORE' | 'ASSIGN' | 'REVIEW';
+  pageNo: number;
+  title: string | null;
+  department: string;
+  previousKeywords?: string | null;
+  keywords?: string | null;
+  previousSourceText?: string | null;
+  sourceText?: string | null;
+  addedHandlers?: string[] | null;
+  canReopen?: boolean;
+  reason?: string | null;
+}
+
+/** 预览时取得修订标识，确认时随选择一起提交。 */
+export interface PptReRecognitionPreview {
+  revision: string;
+  changes: PptReRecognitionChange[];
+  unchanged: number;
+}
+
+/** 用当前关键词预览已识别材料的差异。 */
+export async function previewPptReRecognition(versionId: number, signal?: AbortSignal) {
+  return parse<PptReRecognitionPreview>(await fetch(`${base}/versions/${versionId}/re-recognition/preview`, {
+    method: 'POST', headers: headers(), cache: 'no-store', signal,
+  }));
+}
+
+/** 提交此前预览的差异版本，数据变化后由用户重新核对。 */
+export async function confirmPptReRecognition(versionId: number, revision: string, reopenKeys: string[] = []) {
+  return parse<PptReRecognitionPreview>(await fetch(`${base}/versions/${versionId}/re-recognition`, {
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ revision, reopenKeys }),
+  }));
 }

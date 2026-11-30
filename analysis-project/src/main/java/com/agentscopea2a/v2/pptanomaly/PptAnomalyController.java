@@ -179,9 +179,10 @@ public class PptAnomalyController {
     @GetMapping("/findings/{findingId}/feedback-history")
     public PptAnomalyService.FeedbackHistory feedbackHistory(@PathVariable long findingId,
             @RequestParam(required = false) String handler,
+            @RequestParam(defaultValue = "false") boolean shared,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackHistory(findingId, userId, canViewAllFeedback(userId), handler);
+        return service.feedbackHistory(findingId, userId, canViewAllFeedback(userId), handler, shared);
     }
 
     @GetMapping("/findings/{findingId}/feedback-reuse")
@@ -324,7 +325,8 @@ public class PptAnomalyController {
             List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
             Map<Integer, String> originalTitles,
             Map<Long, PptAnomalyService.BoardContact> contacts,
-            Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers, boolean canDownloadOriginal) {}
+            Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
+            Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -333,6 +335,23 @@ public class PptAnomalyController {
             @RequestParam(required = false) String department,
             @RequestParam(defaultValue = "true") boolean includeOriginalTitles,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        var scope = feedbackScope(versionId, recordOwner, department, userId);
+        var assigned = scope.assigned();
+        var departmentFindings = scope.departmentFindings();
+        var handlers = service.feedbackHandlers(versionId, assigned, departmentFindings);
+        return new FeedbackDirectory(scope.fileName(), service.versionMailLabel(versionId),
+                scope.departments(), assigned, departmentFindings, scope.myPending(), scope.myAssigned(),
+                includeOriginalTitles ? service.originalSlideTitles(versionId, departmentFindings) : Map.of(),
+                service.feedbackContacts(versionId, assigned, departmentFindings),
+                handlers, service.feedbackEditors(versionId, handlers),
+                service.canDownloadOriginal(versionId, userId));
+    }
+
+    private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
+                                 List<PptAnomalyModels.Finding> departmentFindings,
+                                 List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned) {}
+
+    private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId) {
         requireUser(userId);
         boolean canViewAll = canViewAllFeedback(userId);
         if (recordOwner != null && !userId.equals(recordOwner) && !canViewAll) {
@@ -366,12 +385,9 @@ public class PptAnomalyController {
                 .filter(item -> myAssignmentIds.contains(item.id())).toList();
         var myPending = myAssigned.stream()
                 .filter(item -> "PENDING_FEEDBACK".equals(item.status())).toList();
-        return new FeedbackDirectory(fileName, service.versionMailLabel(versionId),
+        return new FeedbackScope(fileName, canViewAll,
                 department == null ? List.copyOf(visibleDepartments) : List.of(department), assigned, departmentFindings,
-                myPending, myAssigned, includeOriginalTitles ? service.originalSlideTitles(versionId, departmentFindings) : Map.of(),
-                service.feedbackContacts(versionId, assigned, departmentFindings),
-                service.feedbackHandlers(versionId, assigned, departmentFindings),
-                service.canDownloadOriginal(versionId, userId));
+                myPending, myAssigned);
     }
 
     @GetMapping("/versions/{versionId}/feedback-directory/word")
@@ -380,7 +396,7 @@ public class PptAnomalyController {
             @RequestParam(required = false) String department,
             @RequestParam(defaultValue = "mine") String scope,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
-        var directory = feedbackDirectory(versionId, recordOwner, department, true, userId);
+        var directory = feedbackScope(versionId, recordOwner, department, userId);
         var items = switch (scope) {
             case "mine" -> directory.assigned();
             case "pending" -> directory.myPending();
@@ -388,10 +404,9 @@ public class PptAnomalyController {
             case "all" -> directory.departmentFindings();
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无效的导出范围");
         };
-        boolean admin = canViewAllFeedback(userId);
         var ids = items.stream().map(PptAnomalyModels.Finding::id).collect(Collectors.toSet());
         if (ids.isEmpty()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可导出的反馈事项");
-        return PptResultController.wordResponse(results.generateVisible(versionId, ids, userId, admin), writer, userId);
+        return PptResultController.wordResponse(results.generateVisible(versionId, ids, userId, directory.admin()), writer, userId);
     }
 
     public record FeedbackNotification(List<String> to, List<String> cc) {}
@@ -674,6 +689,26 @@ public class PptAnomalyController {
         ruleEngine.analyze(version.id());
         return new Version(version.id(), version.batchId(), version.versionNo(), version.versionName(),
                 version.fileName(), "ANALYZED", version.uploadedAt(), version.uploadedBy());
+    }
+
+    /** 确认参数，包含预览修订和操作人勾选重新确认的事项键。 */
+    public record ReRecognitionRequest(String revision, List<String> reopenKeys) {}
+
+    /** 计算重识别差异供材料管理人核对。 */
+    @PostMapping("/versions/{versionId}/re-recognition/preview")
+    public PptReRecognition.Preview previewReRecognition(@PathVariable long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireProductDepartment(userId, people);
+        return service.previewReRecognition(versionId, userId);
+    }
+
+    /** 校验预览修订并将差异应用到原材料版本。 */
+    @PutMapping("/versions/{versionId}/re-recognition")
+    public PptReRecognition.Preview confirmReRecognition(@PathVariable long versionId,
+            @RequestBody ReRecognitionRequest request,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireProductDepartment(userId, people);
+        return service.confirmReRecognition(versionId, userId, request.revision(), request.reopenKeys());
     }
 
     /** 按标题和正文部门关键词识别事项、分配经办人并触发通知。 */

@@ -5,18 +5,19 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { FullScreen } from '@element-plus/icons-vue';
 import type { PptSlide } from '../../types/pptAnomaly';
 
-const props = defineProps<{ pageNo: number; slide?: PptSlide; unavailable: boolean; plain?: boolean; wide?: boolean }>();
+const props = defineProps<{ pageNo: number; slide?: PptSlide; imageUrl?: string; unavailable?: boolean; plain?: boolean; wide?: boolean }>();
 const enlarged = ref(false);
 const enlargeButton = ref<HTMLButtonElement>();
 const failed = ref(false);
 const loaded = ref(false);
 const attempt = ref(0);
+const sourceUrl = computed(() => props.imageUrl ?? props.slide?.imageUrl);
 const previewUrl = computed(() => {
-  const url = props.slide?.imageUrl;
+  const url = sourceUrl.value;
   if (!url || url.startsWith('blob:')) return url;
   return `${url}${url.includes('?') ? '&' : '?'}attempt=${attempt.value}`;
 });
-watch(() => props.slide?.imageUrl, () => {
+watch(sourceUrl, () => {
   enlarged.value = false;
   failed.value = false;
   loaded.value = false;
@@ -41,8 +42,7 @@ async function closePreview() {
     <summary v-if="!plain && !wide">核对 PPT 原页 · P{{ pageNo }}</summary>
     <div class="preview-body">
       <p v-if="wide" class="preview-label">上一版 PPT 原页</p>
-      <p v-if="!slide" class="preview-state" role="status">{{ unavailable ? '暂无可用预览' : '正在读取预览…' }}</p>
-      <p v-else-if="!slide.imageUrl" class="preview-state">暂无可用预览</p>
+      <p v-if="!sourceUrl" class="preview-state" role="status">{{ unavailable || slide ? '暂无可用预览' : '正在读取预览…' }}</p>
       <div v-else-if="failed" class="preview-state">
         预览暂时无法加载
         <el-button link type="primary" @click="retry">重试</el-button>

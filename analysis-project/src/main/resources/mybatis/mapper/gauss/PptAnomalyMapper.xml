@@ -287,7 +287,7 @@
     </update>
     <update id="deleteFinding">
         UPDATE digital_qa_ppt_finding SET deleted_previous_status=status,status='DELETED',deleted_by=#{user},deleted_at=CURRENT_TIMESTAMP
-        WHERE id=#{id} AND status &lt;&gt; 'DELETED'
+        WHERE id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
     </update>
     <!-- 匹配标题开头的数字层级序号，供标题归一化复用。 -->
     <sql id="titlePrefix"> '^[[:space:]　]*([一二三四五六七八九十百零]+[.．、][[:space:]　]*|[0-9]+(([.．][0-9]+)+[.．、[:space:]　]*|[.．、[:space:]　]+))' </sql>
@@ -466,7 +466,7 @@
         SELECT lower(column_name) FROM information_schema.columns
         WHERE lower(table_name)='digital_qa_ppt_feedback_notice' AND table_schema=CURRENT_SCHEMA
     </select>
-    <!-- 按当前用户权限查询反馈任务、通知时间和反馈时间。 -->
+    <!-- 查询反馈记录和通知时间；重识别退出的事项保留在历史记录中。 -->
     <select id="feedbackRecords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackRecordRow">
         WITH recipients AS (
             SELECT f.version_id, f.id AS finding_id, handler.user_id AS recipient
@@ -477,7 +477,7 @@
                 UNION ALL
                 SELECT f.version_id, f.id, NULL AS recipient
                 FROM digital_qa_ppt_finding f
-                WHERE f.status IN ('UNASSIGNED','CONFIRMED','ADJUSTED') AND NOT EXISTS (
+                WHERE f.status IN ('UNASSIGNED','CONFIRMED','ADJUSTED','NOT_MATCHED') AND NOT EXISTS (
                     SELECT 1 FROM digital_qa_ppt_finding_recipient handler WHERE handler.finding_id=f.id
                 )
             </if>
@@ -485,8 +485,9 @@
         )
         SELECT b.id AS batch_id, b.name AS batch_name, v.id AS version_id, v.version_no, v.file_name,
                r.recipient, f.id AS finding_id, s.page_no, f.title, f.chapter AS section, f.auto_departments AS finding_departments,
+               <!-- 重识别后已有说明仍可参考，进度以事项当前状态为准。 -->
                CASE WHEN v.id=f.version_id THEN
-                   CASE WHEN f.status='PENDING_FEEDBACK' THEN COALESCE((
+                   CASE WHEN f.status='PENDING_FEEDBACK' AND f.recognition_revision=0 THEN COALESCE((
                        SELECT CASE WHEN length(note.explanation) &gt; 0 THEN
                            CASE WHEN note.judgement='NON_ANOMALY' THEN 'ADJUSTED' ELSE 'CONFIRMED' END
                        END
@@ -504,13 +505,18 @@
                    <when test="notices and hasNoticeTime">n.notified_at</when>
                    <otherwise>CAST(NULL AS TIMESTAMP)</otherwise>
                </choose> AS notified_at,
-               CASE WHEN v.id=f.version_id AND f.status IN ('CONFIRMED','ADJUSTED') THEN (
+               CASE WHEN v.id=f.version_id AND f.status IN ('CONFIRMED','ADJUSTED','NOT_MATCHED') THEN (
                    SELECT MAX(note.created_at) FROM digital_qa_ppt_finding_feedback note
                    WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision AND (r.recipient IS NULL OR note.user_id=r.recipient
-                       OR (assigned.user_id IS NOT NULL AND f.status IN ('CONFIRMED','ADJUSTED')))
+                       OR (assigned.user_id IS NOT NULL AND f.status IN ('CONFIRMED','ADJUSTED','NOT_MATCHED')))
                ) END AS feedback_at
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        JOIN (
+            SELECT batch_id, MAX(uploaded_at) AS uploaded_at
+            FROM digital_qa_ppt_material_version
+            GROUP BY batch_id
+        ) latest_upload ON latest_upload.batch_id=b.id
         JOIN recipients r ON r.version_id=v.id
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
         LEFT JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
@@ -523,12 +529,13 @@
                      OR (n.kind='RESOLVED' AND n.assignment_revision=0))
         </if>
         WHERE v.status='ANALYZED'
-          AND NOT EXISTS (
+          <!-- 当前任务取最新已识别版本，退出事项可跨版本查看原反馈。 -->
+          AND (f.status='NOT_MATCHED' OR NOT EXISTS (
               SELECT 1 FROM digital_qa_ppt_material_version newer
               WHERE newer.batch_id=v.batch_id AND newer.status='ANALYZED' AND newer.version_no &gt; v.version_no
-          )
+          ))
         <if test="!admin">AND r.recipient=#{user}</if>
-        ORDER BY b.id DESC,v.version_no DESC,r.recipient,s.page_no
+        ORDER BY latest_upload.uploaded_at DESC NULLS LAST, b.id DESC, v.version_no DESC, r.recipient, s.page_no
     </select>
     <!-- 汇总各批次最新版本、文件名称及识别状态。 -->
     <select id="batchSummaries" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$BatchSummary">
@@ -687,7 +694,7 @@
                COUNT(f.id) AS total, COUNT(CASE WHEN handler.user_id IS NOT NULL THEN 1 END) AS mine,
                COUNT(CASE WHEN handler.user_id IS NOT NULL AND f.status='PENDING_FEEDBACK' THEN 1 END) AS my_pending
         FROM digital_qa_ppt_material_version v JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
-        LEFT JOIN digital_qa_ppt_finding f ON f.version_id=v.id AND f.status &lt;&gt; 'DELETED'
+        LEFT JOIN digital_qa_ppt_finding f ON f.version_id=v.id AND f.status NOT IN ('DELETED','NOT_MATCHED')
         LEFT JOIN digital_qa_ppt_finding_recipient handler ON handler.finding_id=f.id AND handler.user_id=#{user}
         WHERE v.status='ANALYZED'
           AND NOT EXISTS (
@@ -708,7 +715,7 @@
                                WHEN COUNT(*)=1 THEN MAX(CASE WHEN EXISTS (SELECT 1 FROM digital_qa_ppt_finding_recipient h WHERE h.finding_id=m.id AND h.user_id=#{user})
                                    OR #{admin} OR latest.uploaded_by=#{user} THEN m.id END) END
                    FROM digital_qa_ppt_finding m
-                   WHERE m.version_id=latest.id AND m.status &lt;&gt; 'DELETED'
+                   WHERE m.version_id=latest.id AND m.status NOT IN ('DELETED','NOT_MATCHED')
                      AND (f.feedback_department IS NULL OR m.feedback_department=f.feedback_department)
                      AND length(<include refid="normalizedTitle"><property name="title" value="f.title"/></include>) &gt; 0
                      AND <include refid="normalizedTitle"><property name="title" value="m.title"/></include> =
@@ -722,7 +729,7 @@
                )) AS title_present
         FROM digital_qa_ppt_material_version original
         JOIN digital_qa_ppt_material_version latest ON latest.batch_id=original.batch_id AND latest.status='ANALYZED'
-        LEFT JOIN digital_qa_ppt_finding f ON f.id=#{finding,jdbcType=BIGINT} AND f.version_id=original.id AND f.status &lt;&gt; 'DELETED'
+        LEFT JOIN digital_qa_ppt_finding f ON f.id=#{finding,jdbcType=BIGINT} AND f.version_id=original.id AND f.status NOT IN ('DELETED','NOT_MATCHED')
         WHERE original.id=#{version}
           AND (#{finding,jdbcType=BIGINT} IS NULL OR f.id IS NOT NULL)
           AND (latest.id=original.id OR NOT EXISTS (
@@ -755,7 +762,7 @@
         JOIN digital_qa_ppt_finding p ON p.id=(
             SELECT CASE WHEN COUNT(*)=1 THEN MAX(old.id) END
             FROM digital_qa_ppt_finding old
-            WHERE old.version_id=prior.id AND old.status &lt;&gt; 'DELETED'
+            WHERE old.version_id=prior.id AND old.status NOT IN ('DELETED','NOT_MATCHED')
               AND <include refid="feedbackDepartmentKey"><property name="finding" value="old"/></include> =
                   <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>
               AND <include refid="feedbackTitleKey"><property name="title" value="old.title"/></include> =
@@ -765,12 +772,12 @@
             SELECT MAX(note.id) FROM digital_qa_ppt_finding_feedback note
             WHERE note.finding_id=p.id AND note.assignment_revision=p.assignment_revision
         )
-        WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED' AND p.status IN ('CONFIRMED','ADJUSTED')
+        WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND p.status IN ('CONFIRMED','ADJUSTED')
           AND length(r.explanation) &gt; 0
           AND length(<include refid="feedbackTitleKey"><property name="title" value="f.title"/></include>) &gt; 0
           AND NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_finding peer
-            WHERE peer.version_id=f.version_id AND peer.id&lt;&gt;f.id AND peer.status &lt;&gt; 'DELETED'
+            WHERE peer.version_id=f.version_id AND peer.id&lt;&gt;f.id AND peer.status NOT IN ('DELETED','NOT_MATCHED')
               AND <include refid="feedbackDepartmentKey"><property name="finding" value="peer"/></include> =
                   <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>
               AND <include refid="feedbackTitleKey"><property name="title" value="peer.title"/></include> =
@@ -789,7 +796,7 @@
             SELECT f.id, f.title, f.version_id,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
             FROM digital_qa_ppt_finding f
-            WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED'
+            WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
         ), previous_version AS (
             SELECT prior.id, prior.version_no
             FROM target t
@@ -824,14 +831,14 @@
         </choose>
         ORDER BY s.page_no, p.id
     </select>
-    <!-- 按去序号标题与责任部门一对一继承上一已识别版本的当前有效反馈。 -->
-    <insert id="carryFeedback">
+    <!-- 按去序号标题和责任部门匹配来源，查询上一已识别版本可继承的有效反馈。 -->
+    <select id="feedbackCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackCarrySource">
         WITH inherit_findings AS (
             SELECT f.id, f.version_id, f.status, f.assignment_revision,
                    <include refid="feedbackTitleKey"><property name="title" value="f.title"/></include> AS title_key,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
             FROM digital_qa_ppt_finding f
-            WHERE f.status &lt;&gt; 'DELETED' AND (f.version_id=#{id} OR f.version_id=(
+            WHERE f.status NOT IN ('DELETED','NOT_MATCHED') AND (f.version_id=#{id} OR f.version_id=(
                 SELECT prior.id FROM digital_qa_ppt_material_version v
                 JOIN digital_qa_ppt_material_version prior ON prior.batch_id=v.batch_id AND prior.version_no&lt;v.version_no
                 WHERE v.id=#{id} AND prior.status='ANALYZED'
@@ -846,23 +853,31 @@
                 AND p.department_key=f.department_key
             WHERE f.version_id=#{id} AND length(f.title_key) &gt; 0
         ), inherit_notes AS (
-            SELECT c.finding_id, current_finding.assignment_revision, r.judgement, r.adjusted_departments,
-                   r.explanation, r.user_id, r.created_at, r.handler_feedback,
+            SELECT c.finding_id, c.prior_id AS source_finding_id, prior_finding.version_id AS source_version_id,
+                   r.id AS feedback_id, r.handler_feedback, r.explanation,
                    ROW_NUMBER() OVER (PARTITION BY c.finding_id ORDER BY r.id DESC) AS priority
             FROM inherit_candidates c
             JOIN inherit_findings prior_finding ON prior_finding.id=c.prior_id
             JOIN inherit_findings current_finding ON current_finding.id=c.finding_id
             JOIN digital_qa_ppt_finding_feedback r ON r.finding_id=c.prior_id
                 AND r.assignment_revision=prior_finding.assignment_revision
+            <!-- 双向唯一才允许继承，已有反馈的目标事项保持原记录。 -->
             WHERE c.candidate_count=1 AND c.destination_count=1
               AND prior_finding.status IN ('CONFIRMED','ADJUSTED')
-              AND current_finding.status='PENDING_FEEDBACK' AND current_finding.assignment_revision=0
-              AND EXISTS (SELECT 1 FROM digital_qa_ppt_finding_recipient h WHERE h.finding_id=c.finding_id)
+              AND current_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND current_finding.assignment_revision=0
               AND NOT EXISTS (SELECT 1 FROM digital_qa_ppt_finding_feedback own WHERE own.finding_id=c.finding_id)
         )
-        INSERT INTO digital_qa_ppt_finding_feedback(finding_id,judgement,adjusted_departments,explanation,user_id,created_at,assignment_revision,handler_feedback)
-        SELECT finding_id,judgement,adjusted_departments,explanation,user_id,created_at,assignment_revision,handler_feedback
+        SELECT finding_id,source_finding_id,source_version_id,feedback_id,handler_feedback,explanation
         FROM inherit_notes WHERE priority=1 AND length(explanation) &gt; 0
+        ORDER BY finding_id
+    </select>
+
+    <!-- 复制来源说明及作者时间，按应用层整理后的顺序写入分栏。 -->
+    <insert id="carryFeedback">
+        INSERT INTO digital_qa_ppt_finding_feedback(finding_id,judgement,adjusted_departments,explanation,user_id,created_at,assignment_revision,handler_feedback)
+        SELECT f.id,r.judgement,r.adjusted_departments,r.explanation,r.user_id,r.created_at,f.assignment_revision,#{layout}
+        FROM digital_qa_ppt_finding f CROSS JOIN digital_qa_ppt_finding_feedback r
+        WHERE f.id=#{id} AND r.id=#{source}
     </insert>
 
     <!-- 读取指定事项最新提交的一次反馈。 -->
@@ -872,12 +887,46 @@
         WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED' ORDER BY r.id DESC LIMIT 1
     </select>
 
+    <!-- 保留重识别已退出事项的反馈读取能力，返回重识别修订用于提交校验。 -->
     <select id="feedbackState" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackState">
-        SELECT f.assignment_revision,r.id,r.judgement,r.explanation,r.user_id,r.handler_feedback
+        SELECT f.assignment_revision,r.id,r.judgement,r.explanation,r.user_id,r.handler_feedback,f.recognition_revision
         FROM digital_qa_ppt_finding f
         LEFT JOIN digital_qa_ppt_finding_feedback r ON r.finding_id=f.id AND r.assignment_revision=f.assignment_revision
         WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED' ORDER BY r.id DESC LIMIT 1
     </select>
+
+    <select id="resultFeedback" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ResultFeedback">
+        SELECT f.id AS finding_id,r.judgement,r.explanation,r.handler_feedback
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_finding_feedback r ON r.id=(
+            SELECT MAX(note.id) FROM digital_qa_ppt_finding_feedback note
+            WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision
+        )
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+        <if test="findingIds != null and !findingIds.isEmpty()">
+            AND f.id IN
+            <foreach collection="findingIds" item="findingId" open="(" separator="," close=")">
+                #{findingId}
+            </foreach>
+        </if>
+    </select>
+
+    <!-- 批量读取当前事项的分栏；旧反馈未分栏时回传共享说明。 -->
+    <select id="feedbackLayouts" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackLayoutRow">
+        SELECT f.id AS finding_id,r.handler_feedback,
+               CASE WHEN r.handler_feedback IS NULL THEN r.explanation END AS explanation
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_finding_feedback r ON r.id=(
+            SELECT MAX(note.id) FROM digital_qa_ppt_finding_feedback note
+            WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision
+        )
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+    </select>
+
+    <!-- 经办人变更时只固化显示顺序，保留原反馈正文、来源及时间。 -->
+    <update id="saveFeedbackLayout">
+        UPDATE digital_qa_ppt_finding_feedback SET handler_feedback=#{layout} WHERE id=#{id}
+    </update>
 
     <select id="feedbackRevisions" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackRevision">
         SELECT r.id,r.assignment_revision,r.judgement,r.explanation,r.user_id,r.created_at,
@@ -895,7 +944,7 @@
     <select id="findingAssignment" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingAssignment">
         SELECT f.id,s.page_no,f.feedback_department,f.auto_departments,f.assignment_revision,f.status
         FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-        WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED' AND f.version_id=#{version} FOR UPDATE OF f
+        WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id=#{version} FOR UPDATE OF f
     </select>
 
     <select id="assignmentHandlers" resultType="string">
@@ -929,7 +978,7 @@
     <select id="assignmentExists" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-            WHERE f.version_id=#{version} AND f.status &lt;&gt; 'DELETED' AND s.page_no=#{page} AND f.id &lt;&gt; #{exclude}
+            WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND s.page_no=#{page} AND f.id &lt;&gt; #{exclude}
                 AND (f.feedback_department=#{department} OR
                      (f.feedback_department IS NULL AND f.auto_departments=#{departments}))
         )
@@ -981,7 +1030,7 @@
         SELECT r.finding_id, r.user_id
         FROM digital_qa_ppt_finding_recipient r
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
-        WHERE f.version_id=#{id} AND f.status &lt;&gt; 'DELETED'
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
         ORDER BY r.finding_id, r.user_id
     </select>
 
@@ -990,7 +1039,7 @@
         SELECT f.id,f.sequence_no,s.page_no,f.title,f.chapter,f.source_text,f.anomaly_keyword,
                f.auto_departments,f.owner_user_id,f.status,f.version_relation
         FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-        WHERE f.version_id=#{id} AND f.status &lt;&gt; 'DELETED'
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
     </sql>
 
     <select id="findings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingRow">
@@ -1003,7 +1052,7 @@
 
     <select id="findingDepartmentStatuses" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingDepartmentStatus">
         SELECT auto_departments AS departments, status FROM digital_qa_ppt_finding
-        WHERE version_id=#{id} AND status &lt;&gt; 'DELETED'
+        WHERE version_id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
     </select>
 
     <!-- 读取指定版本和页码的页面元数据。 -->
@@ -1012,7 +1061,7 @@
     </select>
 
     <select id="findingVersionId" resultType="long">
-        SELECT version_id FROM digital_qa_ppt_finding WHERE id=#{id} AND status &lt;&gt; 'DELETED'
+        SELECT version_id FROM digital_qa_ppt_finding WHERE id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
     </select>
 
     <!-- 查询事项及其负责人，供反馈写入权限校验。 -->
@@ -1071,9 +1120,70 @@
         SELECT status FROM digital_qa_ppt_material_version WHERE id=#{id} FOR UPDATE
     </select>
 
+    <!-- 判断同一批次是否存在更晚的已识别版本，上传中间态不参与比较。 -->
+    <select id="isLatestAnalyzedVersion" resultType="boolean">
+        SELECT NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_material_version v
+            JOIN digital_qa_ppt_material_version newer ON newer.batch_id=v.batch_id AND newer.version_no &gt; v.version_no
+            WHERE v.id=#{id} AND newer.status='ANALYZED'
+        )
+    </select>
+
+    <!-- 重识别沿用原版本已确定的扫描范围和页面提取文本。 -->
+    <select id="reRecognitionSlides" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisSlide">
+        SELECT s.id,s.title,s.extracted_json,s.assigned_section AS section,CAST(NULL AS VARCHAR) AS default_owner,s.page_no
+        FROM digital_qa_ppt_slide s
+        WHERE s.version_id=#{id} AND NOT s.assignment_skipped
+          AND COALESCE(s.recognition_type,'FULL') NOT IN ('SKIP','OUT_OF_SCOPE','NO_SCAN','RULE_CONFLICT')
+          <!-- 旧页面缺少板块时可借原自动事项确认扫描范围，人工补录不扩大范围。 -->
+          AND (s.assigned_section IS NOT NULL OR EXISTS (
+              SELECT 1 FROM digital_qa_ppt_finding f WHERE f.slide_id=s.id AND f.content_fingerprint NOT LIKE 'manual:%'
+          ))
+        ORDER BY s.page_no
+    </select>
+
+    <!-- 读取完整事项快照。已移出事项用于恢复匹配，人工删除及转派记录用于核对。 -->
+    <select id="reRecognitionFindings" resultType="com.agentscopea2a.v2.pptanomaly.PptReRecognition$Existing">
+        SELECT f.id,s.page_no,f.title,
+               <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department,
+               f.anomaly_keyword AS keywords,f.source_text,f.content_fingerprint AS fingerprint,f.status,f.assignment_revision,
+               (SELECT string_agg(h.user_id,chr(31) ORDER BY h.user_id)
+                  FROM digital_qa_ppt_finding_recipient h WHERE h.finding_id=f.id) AS handler_ids,
+               <!-- 最新反馈和分派记录参与预览修订校验。 -->
+               (SELECT MAX(r.id) FROM digital_qa_ppt_finding_feedback r
+                  WHERE r.finding_id=f.id AND r.assignment_revision=f.assignment_revision) AS feedback_id,
+               (SELECT MAX(c.id) FROM digital_qa_ppt_assignment_change c WHERE c.finding_id=f.id) AS assignment_change_id,
+               (SELECT string_agg(c.previous_department,chr(31) ORDER BY c.id) FROM digital_qa_ppt_assignment_change c
+                  WHERE c.finding_id=f.id AND c.assignment_revision &gt; 0 AND length(trim(c.previous_department)) &gt; 0
+                    AND c.previous_department &lt;&gt; c.department) AS transferred_from,
+               f.recognition_revision
+        FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
+        WHERE f.version_id=#{id}
+        ORDER BY s.page_no,f.id
+    </select>
+
+    <!-- 序号在同一版本内唯一，取最大值时包含退出和人工删除事项。 -->
+    <select id="maxFindingSequence" resultType="int">
+        SELECT COALESCE(MAX(sequence_no),0) FROM digital_qa_ppt_finding WHERE version_id=#{id}
+    </select>
+
+    <!-- 退出当前清单时保留原事项主键及反馈关系，并使旧编辑修订失效。 -->
+    <update id="archiveReRecognitionFinding">
+        UPDATE digital_qa_ppt_finding SET status='NOT_MATCHED',recognition_revision=recognition_revision+1
+        WHERE id=#{id}
+    </update>
+
+    <!-- 原地更新命中内容与处理状态，已有经办关系和反馈继续关联原事项。 -->
+    <update id="updateReRecognitionFinding">
+        UPDATE digital_qa_ppt_finding
+        SET anomaly_keyword=#{keyword},source_text=#{text},content_fingerprint=#{fingerprint},
+            status=#{status},recognition_revision=recognition_revision+1
+        WHERE id=#{id}
+    </update>
+
     <!-- 统计指定版本的识别事项数量。 -->
     <select id="findingCount" resultType="int">
-        SELECT COUNT(*) FROM digital_qa_ppt_finding WHERE version_id=#{id} AND status &lt;&gt; 'DELETED'
+        SELECT COUNT(*) FROM digital_qa_ppt_finding WHERE version_id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
     </select>
 
     <!-- 清除版本已有事项，供识别重建使用。 -->
@@ -1369,7 +1479,7 @@
     <!-- 查找最新已识别版本中可按标题配置补充分派的版本。 -->
     <select id="unassignedTitleVersions" resultType="long">
         SELECT DISTINCT v.id FROM digital_qa_ppt_material_version v
-        JOIN digital_qa_ppt_finding f ON f.version_id=v.id AND f.status &lt;&gt; 'DELETED'
+        JOIN digital_qa_ppt_finding f ON f.version_id=v.id AND f.status NOT IN ('DELETED','NOT_MATCHED')
         JOIN digital_qa_ppt_title_handler h ON h.title=#{title} AND h.department=f.feedback_department
         WHERE f.status='UNASSIGNED' AND v.status='ANALYZED'
           AND trim(regexp_replace(COALESCE(f.title,''), <include refid="titlePrefix"/>, '')) =
@@ -1383,27 +1493,27 @@
         INSERT INTO digital_qa_ppt_finding_handler(finding_id,user_id)
         SELECT f.id,h.user_id FROM digital_qa_ppt_finding f
         JOIN digital_qa_ppt_title_handler h ON h.title=#{title} AND h.department=f.feedback_department
-        WHERE f.version_id=#{version} AND f.status &lt;&gt; 'DELETED' AND f.status='UNASSIGNED'
+        WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND f.status='UNASSIGNED'
           AND trim(regexp_replace(COALESCE(f.title,''), <include refid="titlePrefix"/>, '')) =
               trim(regexp_replace(h.title, <include refid="titlePrefix"/>, ''))
     </insert>
     <!-- 将已补齐经办人的待分派事项改为待反馈。 -->
     <update id="markAssignedTitleFindingsPending">
         UPDATE digital_qa_ppt_finding f SET status='PENDING_FEEDBACK'
-        WHERE f.version_id=#{version} AND f.status &lt;&gt; 'DELETED' AND f.status='UNASSIGNED'
+        WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND f.status='UNASSIGNED'
           AND EXISTS (SELECT 1 FROM digital_qa_ppt_finding_handler h WHERE h.finding_id=f.id)
     </update>
     <!-- 查询指定用户在版本中负责的事项主键。 -->
     <select id="recipientFindingIds" resultType="long">
         SELECT f.id FROM digital_qa_ppt_finding f
         JOIN digital_qa_ppt_finding_recipient h ON h.finding_id=f.id
-        WHERE f.version_id=#{version} AND f.status &lt;&gt; 'DELETED' AND h.user_id=#{user}
+        WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND h.user_id=#{user}
     </select>
     <!-- 查询当前经办人在同一版本中受分派事项的责任部门。 -->
     <select id="recipientFindingDepartments" resultType="string">
         SELECT DISTINCT f.auto_departments FROM digital_qa_ppt_finding f
         JOIN digital_qa_ppt_finding_recipient h ON h.finding_id=f.id
-        WHERE f.version_id=#{version} AND f.status &lt;&gt; 'DELETED' AND h.user_id=#{user}
+        WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND h.user_id=#{user}
           AND f.auto_departments IS NOT NULL
     </select>
     <!-- 判断用户是否属于当前事项的反馈接收人。 -->
@@ -1441,7 +1551,7 @@
         UPDATE digital_qa_ppt_finding current SET version_relation='CONTINUED'
         WHERE current.version_id=#{id} AND EXISTS (
             SELECT 1 FROM digital_qa_ppt_finding prior
-            WHERE prior.version_id=#{previous}
+            WHERE prior.version_id=#{previous} AND prior.status NOT IN ('DELETED','NOT_MATCHED')
               AND trim(regexp_replace(prior.title, <include refid="titlePrefix"/>, '')) =
                   trim(regexp_replace(current.title, <include refid="titlePrefix"/>, ''))
               AND length(trim(regexp_replace(current.title, <include refid="titlePrefix"/>, ''))) &gt; 0
@@ -1588,7 +1698,7 @@
 
     <!-- 查询指定部门对应的事项，供历史邮件预览使用。 -->
     <select id="mailFindings" resultType="map">
-        SELECT sequence_no AS "sequenceNo",title,source_text AS "sourceText",anomaly_keyword AS "anomalyKeyword",status FROM digital_qa_ppt_finding WHERE version_id=#{id} AND status &lt;&gt; 'DELETED' AND auto_departments LIKE #{department} ORDER BY sequence_no
+        SELECT sequence_no AS "sequenceNo",title,source_text AS "sourceText",anomaly_keyword AS "anomalyKeyword",status FROM digital_qa_ppt_finding WHERE version_id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED') AND auto_departments LIKE #{department} ORDER BY sequence_no
     </select>
 
     <!-- 登记部门邮件发送记录及操作用户。 -->

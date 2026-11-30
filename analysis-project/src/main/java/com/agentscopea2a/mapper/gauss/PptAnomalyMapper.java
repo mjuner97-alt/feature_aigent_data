@@ -7,10 +7,30 @@ import com.agentscopea2a.v2.pptanomaly.PptKeywordConfigController.Entry;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.ibatis.annotations.Param;
 
 /** 例会材料持久化接口，对应 PptAnomalyMapper.xml 中的配置、批次、识别、分派、反馈和通知 SQL。 */
 public interface PptAnomalyMapper {
+    /** 判断同一批次是否没有更晚的已识别版本，调用方另行校验当前版本状态。 */
+    boolean isLatestAnalyzedVersion(@Param("id") long versionId);
+
+    /** 从版本已保存的页面范围中读取重识别所需的提取文本。 */
+    List<AnalysisSlide> reRecognitionSlides(@Param("id") long versionId);
+
+    /** 读取同一版本的已有事项、历史退出事项及反馈和分派修订。 */
+    List<com.agentscopea2a.v2.pptanomaly.PptReRecognition.Existing> reRecognitionFindings(@Param("id") long versionId);
+
+    /** 查询版本内已占用的最大事项序号，包含退出和人工删除的事项。 */
+    int maxFindingSequence(@Param("id") long versionId);
+
+    /** 将不再命中的事项移出当前清单，保留其反馈及其他关联记录。 */
+    void archiveReRecognitionFinding(@Param("id") long findingId);
+
+    /** 更新原事项的命中内容和待办状态，并递增重识别修订号。 */
+    void updateReRecognitionFinding(@Param("id") long findingId, @Param("keyword") String keyword,
+                                    @Param("text") String text, @Param("fingerprint") String fingerprint,
+                                    @Param("status") String status);
     /** 督办人配置的账号名单、停用名单及账号到督办部门的 JSON 映射。 */
     record FeedbackSupervisorConfig(String userIds, String disabledUserIds, String departmentAssignments) {}
 
@@ -260,13 +280,25 @@ public interface PptAnomalyMapper {
     /** 读取指定事项最新提交的一次反馈。 */
     FeedbackNote latestFeedback(@Param("id") long id);
 
+    /** 反馈内容及其校验所需的归属和重识别修订号。 */
     record FeedbackState(int assignmentRevision, Long id, String judgement, String explanation, String userId,
-                         String handlerFeedback) {}
+                         String handlerFeedback, int recognitionRevision) {}
 
     record FeedbackRevision(long id, int assignmentRevision, String judgement, String explanation,
                             String userId, java.time.LocalDateTime createdAt, String department, boolean active) {}
 
+    /** 读取当前归属下的反馈，也用于查看重识别移出的事项。 */
     FeedbackState feedbackState(@Param("id") long id);
+
+    record ResultFeedback(long findingId, String judgement, String explanation, String handlerFeedback) {}
+    List<ResultFeedback> resultFeedback(@Param("id") long versionId, @Param("findingIds") Set<Long> findingIds);
+
+    /** 分栏数据；旧记录未分栏时返回汇总说明。 */
+    record FeedbackLayoutRow(long findingId, String handlerFeedback, String explanation) {}
+    /** 批量读取版本内当前事项的最新分栏布局。 */
+    List<FeedbackLayoutRow> feedbackLayouts(@Param("id") long versionId);
+    /** 只写入分栏布局，保留原反馈内容、提交时间和作者。 */
+    int saveFeedbackLayout(@Param("id") long feedbackId, @Param("layout") String layout);
 
     List<FeedbackRevision> feedbackRevisions(@Param("id") long id);
 
@@ -453,9 +485,13 @@ public interface PptAnomalyMapper {
     Long previousAnalyzed(@Param("id") long id);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
-    /** 匹配历史版本同标题与部门的明确对应事项并继承反馈。 */
-    int carryFeedback(@Param("id") long id);
-    /** 依据继承的反馈判断更新当前事项处理状态。 */
+    /** 记录可以继承的来源事项、版本和反馈分栏。 */
+    record FeedbackCarrySource(long findingId, long sourceFindingId, long sourceVersionId, long feedbackId,
+                               String handlerFeedback, String explanation) {}
+    /** 查询同标题和责任部门可唯一对应的上一已识别版本反馈。 */
+    List<FeedbackCarrySource> feedbackCarrySources(@Param("id") long versionId);
+    /** 复制来源反馈，按传入布局保存旧栏位和新增栏位。 */
+    int carryFeedback(@Param("id") long findingId, @Param("source") long feedbackId, @Param("layout") String layout);
     /** 统计指定类别及筛选条件下的配置数量。 */
     List<Entry> scopedConfigs(@Param("kind") String kind, @Param("typeId") long typeId);
     int createScopedConfig(@Param("kind") String kind, @Param("entry") Entry entry, @Param("typeId") long typeId);
