@@ -426,6 +426,14 @@ export async function retrySkillFlowNode(executionId: number, nodeId: number): P
   });
   if (!res.ok) throw await requestError(res, '重跑任务失败');
 }
+export async function rerunUnsentSkillFlowExecution(executionId: number): Promise<void> {
+  const res = await fetch(`${EXECUTION_BASE}/${executionId}/rerun-unsent`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw await requestError(res, '重跑任务失败');
+}
+
 export async function retrySkillFlowFailedNodes(executionId: number): Promise<void> {
   const res = await fetch(`${EXECUTION_BASE}/${executionId}/nodes/retry-failed`, {
     method: 'POST',

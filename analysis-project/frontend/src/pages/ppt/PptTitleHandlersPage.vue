@@ -10,6 +10,8 @@ import { searchSkillUsers, type SkillUserSearchItem } from '../../api/skill';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
 
 const router = useRouter();
+const materialType = computed(() => router.currentRoute.value.path === '/ppt-anomaly/keyword-config/title-handlers'
+  ? String(window.history.state?.pptMaterialType ?? '') : '');
 const title = computed(() => router.currentRoute.value.path === '/ppt-anomaly/keyword-config/title-handlers'
   ? String(window.history.state?.pptHandlerTitle ?? '') : '');
 const fromFeedback = computed(() => !!title.value && window.history.state?.pptHandlerFromFeedback === true);
@@ -45,7 +47,7 @@ async function applyReuse(sourceTitle: string) {
   saving.value = true;
   reuseError.value = '';
   try {
-    const updated = await reusePptTitleHandlers(target, sourceTitle);
+    const updated = await reusePptTitleHandlers(target, sourceTitle, materialType.value);
     if (title.value !== target) return;
     handlers.value = updated;
     reuseOpen.value = false;
@@ -67,7 +69,7 @@ watch(title, async (name, _, onCleanup) => {
   error.value = '';
   if (!name) return;
   try {
-    const current = await listPptTitleHandlers(name);
+    const current = await listPptTitleHandlers(name, materialType.value);
     if (!active) return;
     handlers.value = current;
     ready.value = true;
@@ -89,7 +91,7 @@ function openAdd() {
   addOpen.value = true;
 }
 
-/** 按关键词搜索可添加到当前标题的经办人。 */
+/** 按关键字搜索可添加到当前标题的经办人。 */
 async function search() {
   const term = keyword.value.trim();
   if (!term || searching.value) return;
@@ -131,7 +133,7 @@ async function updateHandler(userId: string, method: 'POST' | 'DELETE') {
   const message = adding ? searchError : error;
   message.value = '';
   try {
-    const updated = await updatePptTitleHandler(name, userId, method);
+    const updated = await updatePptTitleHandler(name, userId, method, materialType.value);
     if (title.value !== name) return;
     handlers.value = updated;
     if (adding) addOpen.value = false;
@@ -172,7 +174,7 @@ async function updateHandler(userId: string, method: 'POST' | 'DELETE') {
       </el-table-column>
     </el-table>
     <el-empty v-else description="请从标题配置选择一个标题" />
-    <PptTitleHandlerReuseDialog v-model="reuseOpen" :title="title" :existing-ids="handlerIds"
+    <PptTitleHandlerReuseDialog v-model="reuseOpen" :title="title" :material-type="materialType" :existing-ids="handlerIds"
       :saving="saving" :error="reuseError" note="将来源标题的经办人追加到当前标题，已有人员自动去重。仅影响后续导入。"
       @apply="applyReuse" @select="reuseError = ''" />
     <el-dialog v-model="addOpen" title="新增经办人" width="min(600px, 94vw)" destroy-on-close

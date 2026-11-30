@@ -12,13 +12,15 @@ const props = defineProps<{
   title?: string;
   fixedPage?: { page: number; title: string | null };
   fixedDepartment?: string;
+  newFindingDepartment?: string;
   availableDepartments?: string[];
 }>();
 const emit = defineEmits<{ close: []; saved: []; reload: [] }>();
 
 const page = ref(props.fixedPage?.page ?? props.finding?.pageNo ?? 0);
 const originalDepartment = props.finding?.departments.length === 1 ? props.finding.departments[0] : '';
-const department = ref(props.fixedDepartment ?? originalDepartment);
+const department = ref(props.newFindingDepartment ?? props.fixedDepartment ?? originalDepartment);
+const requiresHandlers = computed(() => !props.newFindingDepartment);
 const handlers = ref(originalDepartment ? props.handlers.map(person => person.userId) : []);
 const options = ref<Awaited<ReturnType<typeof assignmentOptions>>>();
 const matchedPeople = ref<PptPerson[]>([]);
@@ -87,7 +89,7 @@ async function searchPeople(keyword: string) {
 }
 
 async function save() {
-  if (!page.value || !department.value || !handlers.value.length || busy.value) return;
+  if (!page.value || !department.value || (requiresHandlers.value && !handlers.value.length) || busy.value) return;
   busy.value = true;
   error.value = '';
   try {
@@ -124,16 +126,17 @@ async function save() {
             :label="`P${entry.page} ${entry.title || '未命名页面'}`" />
         </el-select>
       </el-form-item>
-      <el-form-item v-if="!fixedDepartment" label="反馈部门">
+      <el-form-item v-if="newFindingDepartment" label="反馈部门">{{ newFindingDepartment }}</el-form-item>
+      <el-form-item v-else-if="!fixedDepartment" label="反馈部门">
         <el-select v-model="department" filterable :allow-create="availableDepartments === undefined"
           default-first-option :placeholder="availableDepartments ? '选择反馈部门' : '选择或输入部门全称'"
           style="width: 100%" @change="changeDepartment">
           <el-option v-for="name in departments" :key="name" :value="name" :label="name" />
         </el-select>
       </el-form-item>
-      <el-form-item label="经办人" required>
+      <el-form-item label="经办人" :required="requiresHandlers">
         <el-select v-model="handlers" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople" :loading="searching"
-          :disabled="!department" :placeholder="fixedDepartment ? '搜索姓名或认证号，可跨部门选择' : '请搜索并选择至少一位经办人'" style="width: 100%">
+          :disabled="!department" :placeholder="fixedDepartment ? '搜索姓名或认证号，可跨部门选择' : newFindingDepartment ? '可搜索并选择经办人' : '请搜索并选择至少一位经办人'" style="width: 100%">
           <el-option v-for="person in people" :key="person.id" :value="person.id" :label="person.label" />
         </el-select>
         <span v-if="searchError">{{ searchError }}</span>
@@ -145,7 +148,7 @@ async function save() {
     <template #footer>
       <el-button :disabled="busy" @click="emit('close')">取消</el-button>
       <el-button v-if="conflict" type="primary" @click="emit('reload')">重新加载分派</el-button>
-      <el-button v-else type="primary" :loading="busy" :disabled="!page || !department || !handlers.length"
+      <el-button v-else type="primary" :loading="busy" :disabled="!page || !department || (requiresHandlers && !handlers.length)"
         @click="save">保存</el-button>
     </template>
   </el-dialog>

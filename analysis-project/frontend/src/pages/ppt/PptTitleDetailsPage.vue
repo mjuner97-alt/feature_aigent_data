@@ -7,6 +7,8 @@ import { ElMessage } from 'element-plus';
 import { listPptTitleDetails, savePptTitleDetails, type PptTitleDetail } from '../../api/pptAnomaly';
 
 const route = useRoute();
+const materialType = computed(() => route.path === '/ppt-anomaly/keyword-config/title-details'
+  ? String(window.history.state?.pptMaterialType ?? '') : '');
 const title = computed(() => route.path === '/ppt-anomaly/keyword-config/title-details'
   ? String(window.history.state?.pptDetailTitle ?? '') : '');
 const details = ref<PptTitleDetail[]>([]);
@@ -25,7 +27,7 @@ watch(title, async (name, _, onCleanup) => {
   loading.value = !!name;
   if (!name) return;
   try {
-    const result = await listPptTitleDetails(name);
+    const result = await listPptTitleDetails(name, materialType.value);
     if (active) {
       details.value = result;
       ready.value = true;
@@ -50,7 +52,7 @@ async function save() {
   saving.value = true;
   const name = title.value;
   try {
-    await savePptTitleDetails(name, details.value);
+    await savePptTitleDetails(name, details.value, materialType.value);
     if (title.value === name) ElMessage.success('明细已保存');
   } catch (failure) {
     if (title.value === name) error.value = failure instanceof Error ? failure.message : '明细保存失败。';

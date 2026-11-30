@@ -176,9 +176,10 @@ public class PptAnomalyController {
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
     @GetMapping("/findings/{findingId}/feedback-history")
     public PptAnomalyService.FeedbackHistory feedbackHistory(@PathVariable long findingId,
+            @RequestParam(required = false) String handler,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackHistory(findingId, userId, canViewAllFeedback(userId));
+        return service.feedbackHistory(findingId, userId, canViewAllFeedback(userId), handler);
     }
 
     @GetMapping("/findings/{findingId}/feedback-reuse")
@@ -522,6 +523,16 @@ public class PptAnomalyController {
         return Map.of("status", "SAVED", "findingStatus", findingStatus);
     }
 
+    public record CompleteFeedbackRequest(String baseRevision) {}
+
+    @PutMapping("/findings/{findingId}/feedback-completion")
+    public Map<String, String> completeFeedback(@PathVariable long findingId, @RequestBody CompleteFeedbackRequest request,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        String status = service.completeFeedback(findingId, request.baseRevision(), userId, canViewAllFeedback(userId));
+        return Map.of("findingStatus", status);
+    }
+
     /** 返回权限范围内的 PPT 页面预览图片。 */
     @GetMapping(value = "/versions/{versionId}/slides/{pageNo}/preview", produces = MediaType.IMAGE_PNG_VALUE)
     public ResponseEntity<Resource> preview(@PathVariable long versionId, @PathVariable int pageNo,
@@ -537,10 +548,11 @@ public class PptAnomalyController {
     public Map<String, String> feedbackWithFiles(@PathVariable long findingId,
             @RequestParam String judgement, @RequestParam String explanation,
             @RequestParam(required = false) String baseRevision,
+            @RequestParam(required = false) String handler,
             @RequestPart("attachments") List<MultipartFile> attachments,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        String findingStatus = service.saveFeedback(findingId, new FeedbackRequest(judgement, explanation, baseRevision),
+        String findingStatus = service.saveFeedback(findingId, new FeedbackRequest(judgement, explanation, baseRevision, handler),
                 attachments, userId);
         return Map.of("status", "SAVED", "findingStatus", findingStatus);
     }
@@ -605,9 +617,10 @@ public class PptAnomalyController {
             @RequestPart(value = "file", required = false) MultipartFile file,
             @RequestParam(value = "versionId", required = false) Long versionId,
             @RequestParam("pageNo") int pageNo, @RequestParam("title") String title,
+            @RequestParam(value = "materialType", required = false) String materialType,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
-        return service.previewImportRecognition(file, versionId, pageNo, title, userId);
+        return service.previewImportRecognition(file, versionId, pageNo, title, userId, materialType);
     }
 
     /** 导入确认时按需生成高清原页，不保存版本或触发通知。 */

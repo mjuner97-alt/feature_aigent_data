@@ -332,7 +332,7 @@ public class PptAnomalyService {
         return directoryPerson(userId.strip(), people.selectByUserId(userId.strip()));
     }
 
-    private Map<String, DirectoryPerson> ledgerPeople(List<String> userIds) {
+    Map<String, DirectoryPerson> ledgerPeople(List<String> userIds) {
         var ids = userIds.stream().filter(Objects::nonNull).map(String::strip)
                 .filter(id -> !id.isEmpty()).distinct().toList();
         var directory = new HashMap<String, DirectoryPerson>();
@@ -519,7 +519,11 @@ public class PptAnomalyService {
         if (!configDirectoryDepartments().containsAll(scopes)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "督办部门必须是人员台账中的部门");
         }
-        requireSupervisorAccounts(selectedIds);
+        replaceFeedbackSupervisors(selectedIds, scopes, editor);
+    }
+
+    void replaceFeedbackSupervisors(List<String> selectedIds, List<String> scopes, String editor) {
+        if (!selectedIds.isEmpty()) requireSupervisorAccounts(selectedIds);
         var config = lockSupervisorConfig();
         var assignments = new LinkedHashMap<>(readSupervisorDepartments(mapper, config.departmentAssignments()));
         var access = configDepartmentAccess(editor, config);
@@ -612,23 +616,47 @@ public class PptAnomalyService {
         }
     }
 
-    /** 读取全部已保存部门的默认收件名单，供报告通知配置页展示。 */
-    Map<String, PptAnomalyController.FeedbackNotification> allReportRecipients() {
-        return persistence.allReportRecipients().stream()
-                .collect(java.util.stream.Collectors.toMap(PptAnomalyMapper.DepartmentReportRecipients::department,
-                        row -> new PptAnomalyController.FeedbackNotification(readList(row.toJson()), readList(row.ccJson()))));
+    List<PptAnomalyMapper.DepartmentReportRecipients> allReportRecipients() {
+        return persistence.allReportRecipients();
     }
 
-    /** 读取单部门的默认收件名单，未配置时返回空名单。 */
-    PptAnomalyController.FeedbackNotification reportRecipients(String department) {
-        var row = persistence.reportRecipients(department);
+    PptAnomalyController.FeedbackNotification reportRecipients(String department, Long versionId) {
+        var row = persistence.reportRecipients(department, versionId);
         return row == null ? new PptAnomalyController.FeedbackNotification(List.of(), List.of())
                 : new PptAnomalyController.FeedbackNotification(readList(row.toJson()), readList(row.ccJson()));
     }
 
-    /** 保存已通过权限校验的部门通知配置。 */
-    void saveReportRecipients(String department, List<String> to, List<String> cc) {
-        persistence.saveReportRecipients(department, write(to), write(cc));
+    PptAnomalyController.FeedbackNotification reportRecipients(PptAnomalyMapper.DepartmentReportRecipients row) {
+        return new PptAnomalyController.FeedbackNotification(readList(row.toJson()), readList(row.ccJson()));
+    }
+
+    private long materialScope(String name) {
+        Long id = name == null || name.isBlank() ? null : persistence.findMaterialTypeConfigId(name.strip());
+        return id == null ? 0 : id;
+    }
+
+    private long versionMaterialScope(long versionId) {
+        Long id = persistence.versionMaterialTypeId(versionId);
+        return id == null ? 0 : id;
+    }
+
+    long requireMaterialTypeId(String materialType) {
+        if (materialType == null || materialType.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择材料类型");
+        }
+        Long id = persistence.findMaterialTypeConfigId(materialType.strip());
+        if (id == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "材料类型不存在");
+        return id;
+    }
+
+    void saveReportRecipients(String department, String materialType, List<String> to, List<String> cc) {
+        persistence.saveReportRecipients(department, requireMaterialTypeId(materialType), write(to), write(cc));
+    }
+
+    void deleteReportRecipients(String department, String materialType) {
+        if (persistence.deleteReportRecipients(department, requireMaterialTypeId(materialType)) == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "报告通知配置不存在");
+        }
     }
 
     public record AssignmentOptions(List<PptAnomalyMapper.PageAssignment> pages, List<String> departments) {}
@@ -656,7 +684,8 @@ public class PptAnomalyService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择反馈部门");
         }
         String target = department.strip();
-        var selected = requireHandlers(handlers);
+        var selected = findingId == null && (handlers == null || handlers.isEmpty())
+                ? List.<String>of() : requireHandlers(handlers);
         var existing = findingId == null ? null : persistence.findingAssignment(versionId, findingId);
         if (findingId != null && existing == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "当前版本中没有该事项");
@@ -690,6 +719,7 @@ public class PptAnomalyService {
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND, "当前版本中没有该页面");
             }
             id = persistence.createManualFinding(versionId, targetPage, target, departments);
+            if (selected.isEmpty()) persistence.findingStatus(id, "UNASSIGNED");
             revision = 0;
         } else {
             id = existing.id();
@@ -775,9 +805,10 @@ public class PptAnomalyService {
         var findings = java.util.stream.Stream.concat(assigned.stream(), departmentFindings.stream())
                 .distinct().toList();
         if (findings.isEmpty()) return Map.of();
-        var contacts = importContacts(persistence.boardOwners(), Map.of(), persistence.importOwners(versionId));
+        long typeId = versionMaterialScope(versionId);
+        var contacts = importContacts(persistence.boardOwners(typeId), Map.of(), persistence.importOwners(versionId));
         var sections = new java.util.HashMap<String, String>();
-        for (var row : persistence.titleSections()) sections.put(row.title(), row.section());
+        for (var row : persistence.titleSections(typeId)) sections.put(row.title(), row.section());
         var result = new java.util.HashMap<Long, BoardContact>();
         for (var finding : findings) {
             String section = finding.chapter();
@@ -897,11 +928,16 @@ public class PptAnomalyService {
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
     @Transactional(GaussConfig.TX_NAME)
     public FeedbackHistory feedbackHistory(long findingId, String userId, boolean admin) {
-        return feedbackHistory(findingId, userId, admin, true);
+        return feedbackHistory(findingId, userId, admin, true, null);
+    }
+
+    @Transactional(GaussConfig.TX_NAME)
+    public FeedbackHistory feedbackHistory(long findingId, String userId, boolean admin, String handler) {
+        return feedbackHistory(findingId, userId, admin, true, handler);
     }
 
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
-    private FeedbackHistory feedbackHistory(long findingId, String userId, boolean admin, boolean includeLinks) {
+    private FeedbackHistory feedbackHistory(long findingId, String userId, boolean admin, boolean includeLinks, String handler) {
         var owner = persistence.owner(findingId);
         if (owner == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
@@ -916,8 +952,18 @@ public class PptAnomalyService {
         var state = persistence.feedbackState(findingId);
         var current = state.id() == null ? null
                 : new PptAnomalyMapper.FeedbackNote(state.judgement(), state.explanation(), state.userId());
+        String revision = feedbackRevision(state);
+        if (handler != null) {
+            var handlers = feedbackHandlerIds(findingId);
+            requireFeedbackSlot(handlers, handler);
+            var slots = feedbackSlots(state, handlers);
+            String value = slots.get(handler);
+            current = value == null ? null : new PptAnomalyMapper.FeedbackNote(state.judgement(), value, state.userId());
+            revision = slotRevision(state, handler, value);
+            canReadPrevious = canReadPrevious && handler.equals(handlers.get(0)) && state.id() == null;
+        }
         return new FeedbackHistory(current, canReadPrevious ? persistence.previousFeedback(findingId) : null,
-                includeLinks ? persistence.findingDetailLinks(findingId) : List.of(), feedbackRevision(state));
+                includeLinks ? persistence.findingDetailLinks(findingId) : List.of(), revision);
     }
 
     @Transactional(GaussConfig.TX_NAME)
@@ -952,6 +998,40 @@ public class PptAnomalyService {
 
     private String feedbackRevision(PptAnomalyMapper.FeedbackState state) {
         return state.assignmentRevision() + ":" + Objects.requireNonNullElse(state.id(), 0L);
+    }
+
+    private List<String> feedbackHandlerIds(long findingId) {
+        var handlers = persistence.assignmentHandlers(findingId);
+        return handlers.isEmpty() ? List.of("") : handlers;
+    }
+
+    private void requireFeedbackSlot(List<String> handlers, String handler) {
+        if (!handlers.contains(handler)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "经办人已调整，请重新打开详情");
+        }
+    }
+
+    private LinkedHashMap<String, String> feedbackSlots(PptAnomalyMapper.FeedbackState state, List<String> handlers) {
+        var slots = new LinkedHashMap<String, String>();
+        if (state.handlerFeedback() != null) {
+            try {
+                slots.putAll(mapper.readValue(state.handlerFeedback(), new TypeReference<Map<String, String>>() {}));
+            } catch (IOException e) {
+                throw new IllegalStateException("无法读取经办人反馈", e);
+            }
+            if (!handlers.get(0).isEmpty() && slots.containsKey("") && !slots.containsKey(handlers.get(0))) {
+                slots.put(handlers.get(0), slots.remove(""));
+            }
+        } else if (state.explanation() != null) {
+            String first = state.userId() != null && handlers.contains(state.userId()) ? state.userId() : handlers.get(0);
+            slots.put(first, state.explanation());
+        }
+        return slots;
+    }
+
+    private String slotRevision(PptAnomalyMapper.FeedbackState state, String handler, String value) {
+        return state.assignmentRevision() + ":" + sha256(write(java.util.Arrays.asList(handler, value))
+                .getBytes(StandardCharsets.UTF_8));
     }
 
     /** PPT 原件的文件名及可下载资源。 */
@@ -1071,18 +1151,19 @@ public class PptAnomalyService {
     public ImportReview previewImport(Long batchId, MultipartFile file, String materialType) {
         pptFileName(file);
         materialType = resolveMaterialType(batchId, materialType);
+        long typeId = materialScope(materialType);
         Long previous = batchId == null ? null : persistence.versions(batchId).stream()
                 .filter(version -> "ANALYZED".equals(version.status()))
                 .findFirst().map(Version::id).orElse(null);
         var previousPages = previousTitlePages(previous);
-        var titles = importTitleSections(previousPages);
+        var titles = importTitleSections(previousPages, typeId);
         var pages = new ArrayList<PptAnomalyMapper.PageAssignment>();
         var originalTitles = new LinkedHashMap<Integer, String>();
         var pageTexts = new LinkedHashMap<Integer, String>();
         var titleMatches = new LinkedHashMap<Integer, ImportTitleMatch>();
         var recognitionByPage = new LinkedHashMap<Integer, ImportRecognition>();
         try (InputStream input = file.getInputStream()) {
-            parseSlides(input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
                 originalTitles.put(page, originalTitle);
                 pageTexts.put(page, pageText);
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
@@ -1096,26 +1177,39 @@ public class PptAnomalyService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无法解析 PPT，请检查文件格式", e);
         }
         if (pages.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PPT 没有页面");
-        return importReview(PptMaterialIgnoreRule.apply(pages, originalTitles, pageTexts, materialIgnoreRules(materialType)), List.of(), List.of(), previous, titleMatches, recognitionByPage);
+        var departments = materialType == null || materialType.isBlank()
+                ? List.<String>of() : persistence.keywordDepartmentsForMaterialType(materialType);
+        Set<Integer> ignored;
+        if (departments.isEmpty()) {
+            ignored = PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, materialIgnoreRules(materialType));
+        } else {
+            ignored = new HashSet<>(originalTitles.keySet());
+            for (var rules : effectiveDepartmentIgnoreRules(materialType, departments).values()) {
+                ignored.retainAll(PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, rules));
+                if (ignored.isEmpty()) break;
+            }
+        }
+        return importReview(typeId, PptMaterialIgnoreRule.markSkipped(pages, ignored), List.of(), List.of(), previous, titleMatches, recognitionByPage);
     }
 
     /** 使用核对页填写的标题和原始页内容，重新计算单页的规则命中。 */
     public ImportRecognitionPreview previewImportRecognition(MultipartFile file, Long versionId,
-                                                              int pageNo, String title, String userId) {
+                                                              int pageNo, String title, String userId, String materialType) {
         if ((file == null) == (versionId == null) || pageNo < 1 || title == null || title.isBlank() || title.strip().length() > 512) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择一个 PPT 来源并提供有效的标题和页码");
         }
         if (file != null) pptFileName(file);
         else requireVersionManager(versionId, userId);
+        long typeId = versionId == null ? materialScope(materialType) : versionMaterialScope(versionId);
         try (InputStream input = file != null ? file.getInputStream() : originalFile(versionId).resource().getInputStream();
              XMLSlideShow show = new XMLSlideShow(input)) {
             if (pageNo > show.getSlides().size()) {
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND, "PPT 页面不存在");
             }
             var configuredTitles = new HashSet<String>();
-            var dictionary = new PageDictionary(PageMode.OUT_OF_SCOPE, configuredPageRules(configuredTitles));
+            var dictionary = new PageDictionary(PageMode.OUT_OF_SCOPE, configuredPageRules(configuredTitles, typeId));
             String name = title.strip();
-            var result = resolvePageRule(dictionary, persistence.scanRules(), name, pageNo,
+            var result = resolvePageRule(dictionary, persistence.scanRules(typeId), name, pageNo,
                     pageFeatureText(show.getSlides().get(pageNo - 1)), configuredTitles.contains(name));
             return new ImportRecognitionPreview(result.defaultRule().mode().name(), result.recognition());
         } catch (IOException | org.apache.poi.ooxml.POIXMLException e) {
@@ -1123,17 +1217,17 @@ public class PptAnomalyService {
         }
     }
 
-    private Map<String, String> importTitleSections(List<PptAnomalyMapper.PageAssignment> previousPages) {
+    private Map<String, String> importTitleSections(List<PptAnomalyMapper.PageAssignment> previousPages, long typeId) {
         var titles = new java.util.HashMap<String, String>();
         previousPages.forEach(page -> titles.putIfAbsent(page.title(), page.section()));
-        for (var mapping : persistence.titleSections()) titles.put(mapping.title(), mapping.section());
+        for (var mapping : persistence.titleSections(typeId)) titles.put(mapping.title(), mapping.section());
         return titles;
     }
 
-    private Set<String> configuredTitleNames() {
+    private Set<String> configuredTitleNames(long typeId) {
         var names = new HashSet<String>();
-        persistence.scopes().forEach(scope -> names.add(scope.name()));
-        persistence.titleSections().forEach(mapping -> names.add(mapping.title()));
+        persistence.scopes(typeId).forEach(scope -> names.add(scope.name()));
+        persistence.titleSections(typeId).forEach(mapping -> names.add(mapping.title()));
         return names;
     }
 
@@ -1155,6 +1249,7 @@ public class PptAnomalyService {
     @Transactional(GaussConfig.TX_NAME)
     public ImportReview reviewImport(long versionId, String userId) {
         lockImport(versionId, userId);
+        long typeId = versionMaterialScope(versionId);
         prepareSlides(versionId);
         persistence.snapshotSections(versionId);
         Long previous = persistence.previousAnalyzed(versionId);
@@ -1170,9 +1265,9 @@ public class PptAnomalyService {
         var recognitionByPage = new LinkedHashMap<Integer, ImportRecognition>();
         var savedTitles = new HashMap<Integer, String>();
         pages.forEach(page -> savedTitles.put(page.page(), page.title()));
-        var titles = importTitleSections(previousPages);
+        var titles = importTitleSections(previousPages, typeId);
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
-            parseSlides(input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null && title.equals(savedTitles.get(page))) recognitionByPage.put(page, recognition);
             });
@@ -1181,15 +1276,15 @@ public class PptAnomalyService {
         } catch (IOException e) {
             throw new IllegalStateException("读取 PPT 标题候选失败", e);
         }
-        return importReview(pages, persistence.importSections(versionId),
+        return importReview(typeId, pages, persistence.importSections(versionId),
                 persistence.importOwners(versionId), previous, titleMatches, recognitionByPage);
     }
 
     /** 组合页面、板块和联系人信息，生成导入确认数据。 */
-    private ImportReview importReview(List<PptAnomalyMapper.PageAssignment> pages, List<String> sections,
+    private ImportReview importReview(long typeId, List<PptAnomalyMapper.PageAssignment> pages, List<String> sections,
                                       List<PptAnomalyMapper.SectionWork> versionOwners, Long previousId,
                                       Map<Integer, ImportTitleMatch> titleMatches, Map<Integer, ImportRecognition> recognitionByPage) {
-        var boardOwners = persistence.boardOwners();
+        var boardOwners = persistence.boardOwners(typeId);
         var priorOwners = previousOwners(persistence, previousId);
         Map<String, String> contacts = new LinkedHashMap<>();
         Map<String, String> contactNames = new LinkedHashMap<>();
@@ -1197,16 +1292,16 @@ public class PptAnomalyService {
             contacts.put(section, person.userId());
             contactNames.put(person.userId(), person.name());
         });
-        return new ImportReview(pages, sections, persistence.sections(), boardOwners, versionOwners, priorOwners,
-                contacts, contactNames, Map.of(), configuredTitleHandlers(), titleMatches, recognitionByPage);
+        return new ImportReview(pages, sections, persistence.sections(typeId), boardOwners, versionOwners, priorOwners,
+                contacts, contactNames, Map.of(), configuredTitleHandlers(typeId), titleMatches, recognitionByPage);
     }
 
-    Map<String, List<DirectoryPerson>> configuredTitleHandlers() {
+    Map<String, List<DirectoryPerson>> configuredTitleHandlers(long typeId) {
         var byTitle = new LinkedHashMap<String, Map<String, DirectoryPerson>>();
         // 即使没有经办人也保留配置标题，避免去序号后混用其他标题的经办人。
-        for (String title : configuredTitleNames()) byTitle.put(title, new LinkedHashMap<>());
+        for (String title : configuredTitleNames(typeId)) byTitle.put(title, new LinkedHashMap<>());
         var directory = new java.util.HashMap<String, java.util.Optional<DirectoryPerson>>();
-        for (var handler : persistence.titleHandlers()) {
+        for (var handler : persistence.titleHandlers(typeId)) {
             var person = directory.computeIfAbsent(handler.userId(), id -> java.util.Optional.ofNullable(ledgerPerson(id)));
             if (person.isEmpty() || !person.get().depts().contains(handler.department())) continue;
             String title = byTitle.containsKey(handler.title()) ? handler.title() : unnumberedTitle(handler.title());
@@ -1267,8 +1362,12 @@ public class PptAnomalyService {
     /** 校验导入权限并保存本次页面归属、人员快照及可维护的全局默认配置。 */
     private void confirmImport(long versionId, String userId, List<ImportAssignment> assignments, boolean configuredImport) {
         lockImport(versionId, userId);
+        long typeId = versionMaterialScope(versionId);
         // 导入与配置页对全局默认板块和标题使用同一权限。
         boolean maintainDefaults = canManageBoardsAndTitles(userId);
+        if (maintainDefaults && typeId != 0 && persistence.lockMaterialTypeName(typeId) == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "材料类型配置已变更，请重试");
+        }
         if (!maintainDefaults && assignments.stream().filter(Objects::nonNull)
                 .anyMatch(a -> a.createBoard() || a.remember() || a.rememberOwner())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有权限保存默认板块和标题配置");
@@ -1295,19 +1394,19 @@ public class PptAnomalyService {
         }
         var corrections = new LinkedHashMap<Integer, ImportAssignment>();
         var owners = new java.util.HashMap<String, String>();
-        var boardOwners = configuredImport ? persistence.boardOwners() : List.<PptAnomalyMapper.BoardOwner>of();
+        var boardOwners = configuredImport ? persistence.boardOwners(typeId) : List.<PptAnomalyMapper.BoardOwner>of();
         Map<String, DirectoryPerson> contacts = configuredImport
                 ? importContacts(boardOwners, previousOwners(persistence, persistence.previousAnalyzed(versionId)),
                         persistence.importOwners(versionId))
                 : Map.of();
-        var boards = new java.util.HashSet<>(persistence.sections());
+        var boards = new java.util.HashSet<>(persistence.sections(typeId));
         var newBoards = new java.util.HashSet<String>();
         var defaultOwners = new java.util.HashSet<String>();
         Map<String, ConfirmedTitleRule> confirmedTitles = new LinkedHashMap<>();
         Set<String> conflictingTitles = new HashSet<>();
         Map<String, Set<String>> handlerUpdates = new java.util.TreeMap<>();
         Set<String> usedTitles = new java.util.TreeSet<>();
-        var configuredTitles = configuredImport ? configuredTitleNames() : Set.<String>of();
+        var configuredTitles = configuredImport ? configuredTitleNames(typeId) : Set.<String>of();
         Set<String> usedSections = new HashSet<>();
         for (var assignment : assignments) {
             if (assignment != null && !assignment.skip() && assignment.createBoard() && assignment.section() != null) {
@@ -1417,15 +1516,15 @@ public class PptAnomalyService {
                 if (title.isBlank()) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "无标题页面不能设为默认映射");
                 }
-                persistence.rememberSection(title, section);
-                if (!section.equals(persistence.rememberedSection(title))) {
+                persistence.rememberSection(title, section, typeId);
+                if (!section.equals(persistence.rememberedSection(title, typeId))) {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "该标题已有其他默认映射，请刷新后确认");
                 }
             }
         }
         if (!corrections.isEmpty()) {
             try (InputStream input = originalFile(versionId).resource().getInputStream()) {
-                parseSlides(input, previousTitlePages(persistence.previousAnalyzed(versionId)), corrections, true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
+                parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), corrections, true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
                         persistence.updatePageRecognition(versionId, page, title, write(texts), mode.name()));
             } catch (IOException e) {
                 throw new IllegalStateException("重新提取 PPT 页面失败", e);
@@ -1459,21 +1558,21 @@ public class PptAnomalyService {
                 if (!configuredOwners.contains(section)) defaultOwners.add(section);
             }
         }
-        for (String board : newBoards) persistence.ensureBoard(board);
+        for (String board : newBoards) persistence.ensureBoard(board, typeId);
         for (String board : defaultOwners) {
-            persistence.rememberBoardOwner(board, owners.get(board));
+            persistence.rememberBoardOwner(board, owners.get(board), typeId);
         }
         for (var entry : confirmedTitles.entrySet()) {
             String title = entry.getKey();
             if (conflictingTitles.contains(title)) continue;
-            persistence.rememberSection(title, entry.getValue().section());
-            if (persistence.scanRules().stream().noneMatch(r -> importTitleKey(r.title(), configuredTitles).equals(title))) {
-                persistence.rememberScope(title, entry.getValue().mode());
+            persistence.rememberSection(title, entry.getValue().section(), typeId);
+            if (persistence.scanRules(typeId).stream().noneMatch(r -> importTitleKey(r.title(), configuredTitles).equals(title))) {
+                persistence.rememberScope(title, entry.getValue().mode(), typeId);
             }
         }
         for (var entry : handlerUpdates.entrySet()) {
             // 写入默认经办人时与配置页共用标题锁。
-            if (maintainDefaults) persistence.lockConfiguredTitle(entry.getKey());
+            if (maintainDefaults) persistence.lockConfiguredTitle(entry.getKey(), typeId);
             for (String id : entry.getValue()) {
                 var person = ledgerPerson(id);
                 if (person == null || person.depts().isEmpty()) {
@@ -1482,19 +1581,106 @@ public class PptAnomalyService {
                 if (maintainDefaults) {
                     // 即使本次没有命中该部门，也记住上传时确认的标题经办人。
                     for (String department : person.depts()) {
-                        persistence.insertTitleHandler(entry.getKey(), department, person.userId());
+                        persistence.insertTitleHandler(entry.getKey(), department, person.userId(), typeId);
                     }
                 }
             }
         }
         if (configuredImport) {
-            // 请求中的经办人为用户在导入页确认的完整名单，不能再由全局配置追加人员。
-            var effectiveHandlers = new LinkedHashMap<>(configuredTitleHandlers());
+            // 导入页提交的标题经办人是该标题的完整兜底名单。
+            var effectiveHandlers = new LinkedHashMap<>(configuredTitleHandlers(typeId));
             for (var entry : handlerUpdates.entrySet()) {
                 effectiveHandlers.put(entry.getKey(), entry.getValue().stream().map(this::ledgerPerson).toList());
             }
-            new PptImportSnapshotWriter(persistence, mapper).save(versionId, effectiveHandlers);
+            var keywordHandlers = configuredDepartmentKeywordHandlers(versionId);
+            var departments = keywordHandlers.keySet().stream().map(PptAnomalyMapper.DepartmentMapping::department)
+                    .distinct().toList();
+            new PptImportSnapshotWriter(persistence, mapper).save(versionId, effectiveHandlers, keywordHandlers,
+                    departmentIgnoredPages(versionId, departments));
         }
+    }
+
+    private Map<String, Set<Integer>> departmentIgnoredPages(long versionId, List<String> departments) {
+        if (departments.isEmpty()) return Map.of();
+        var materialType = resolveMaterialType(persistence.versionBatchId(versionId), null);
+        long typeId = materialScope(materialType);
+        var rulesByDepartment = effectiveDepartmentIgnoreRules(materialType, departments);
+        if (rulesByDepartment.values().stream().noneMatch(rules -> rules.stream().anyMatch(PptAnomalyMapper.IgnoreRule::enabled))) {
+            return Map.of();
+        }
+
+        var originalTitles = new HashMap<Integer, String>();
+        var pageTexts = new HashMap<Integer, String>();
+        // 使用原始 PPT 的全页文本及全部页码，跳过的章节首页仍参与判断章节边界。
+        try (InputStream input = originalFile(versionId).resource().getInputStream()) {
+            parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), false,
+                    (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+                        originalTitles.put(page, originalTitle);
+                        pageTexts.put(page, pageText);
+                    });
+        } catch (IOException e) {
+            throw new IllegalStateException("读取部门忽略规则所需的 PPT 原始内容失败", e);
+        }
+        var pages = persistence.pageAssignments(versionId);
+        Map<String, Set<Integer>> ignored = new HashMap<>();
+        rulesByDepartment.forEach((department, rules) -> ignored.put(department,
+                PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, rules)));
+        return ignored;
+    }
+
+    List<PptKeywordConfigController.ScopedDepartmentSettings> scopedDepartmentSettings() {
+        var rows = persistence.scopedDepartmentSettings(null);
+        var people = ledgerPeople(rows.stream().flatMap(row -> readList(row.supervisorIds()).stream()).toList());
+        return rows.stream().map(row -> new PptKeywordConfigController.ScopedDepartmentSettings(
+                row.materialType(), row.department(), readList(row.supervisorIds()).stream()
+                        .map(id -> people.getOrDefault(id, new DirectoryPerson(id, id, List.of()))).toList(),
+                new PptKeywordConfigController.DepartmentIgnoreSettings(row.customRules(), readDepartmentRules(row)),
+                row.keywordHandlers())).toList();
+    }
+
+    private List<PptAnomalyMapper.DepartmentIgnoreRule> readDepartmentRules(PptAnomalyMapper.ScopedDepartmentSettings row) {
+        if (!row.customRules()) return List.of();
+        try {
+            return mapper.readValue(row.ignoreRules(), new TypeReference<>() {});
+        } catch (IOException e) {
+            throw new IllegalStateException("读取部门忽略规则失败", e);
+        }
+    }
+
+    void saveScopedDepartmentSettings(long typeId, String name, List<String> ids, boolean custom,
+            List<PptAnomalyMapper.DepartmentIgnoreRule> rules, boolean keywordHandlers) {
+        persistence.saveScopedDepartmentSettings(typeId, new PptAnomalyMapper.ScopedDepartmentSettings(
+                null, name, write(ids), custom, write(rules), keywordHandlers));
+    }
+
+    Map<String, List<? extends PptAnomalyMapper.IgnoreRule>> effectiveDepartmentIgnoreRules(String materialType,
+                                                                                          List<String> departments) {
+        var defaults = materialIgnoreRules(materialType);
+        long typeId = materialScope(materialType);
+        var scoped = typeId == 0 ? Map.<String, PptAnomalyMapper.ScopedDepartmentSettings>of()
+                : persistence.scopedDepartmentSettings(typeId).stream().collect(java.util.stream.Collectors.toMap(
+                    PptAnomalyMapper.ScopedDepartmentSettings::department, row -> row));
+        Map<String, List<? extends PptAnomalyMapper.IgnoreRule>> effective = new LinkedHashMap<>();
+        for (String department : departments) {
+            var settings = scoped.get(department);
+            effective.put(department, settings != null && settings.customRules() ? readDepartmentRules(settings) : defaults);
+        }
+        return effective;
+    }
+
+    private Map<PptAnomalyMapper.DepartmentMapping, List<String>> configuredDepartmentKeywordHandlers(long versionId) {
+        var assignments = persistence.analysisDepartmentKeywords(versionId);
+        var directory = ledgerPeople(assignments.stream().map(PptAnomalyMapper.DepartmentKeywordHandler::userId)
+                .filter(Objects::nonNull).toList());
+        Map<PptAnomalyMapper.DepartmentMapping, List<String>> result = new LinkedHashMap<>();
+        for (var assignment : assignments) {
+            var mapping = new PptAnomalyMapper.DepartmentMapping(assignment.keyword(), assignment.department());
+            var handlers = result.computeIfAbsent(mapping, key -> new ArrayList<>());
+            if (assignment.userId() != null && directory.containsKey(assignment.userId())) {
+                handlers.add(assignment.userId());
+            }
+        }
+        return result;
     }
 
     private static String importTitleKey(String title, Set<String> configuredTitles) {
@@ -1898,7 +2084,7 @@ public class PptAnomalyService {
         return result;
     }
 
-    /** 校验经办权限和反馈内容，保存说明、图片关联及事项处理状态。 */
+    /** 校验经办权限和反馈内容，保存说明及图片关联。 */
     @Transactional(GaussConfig.TX_NAME)
     public String saveFeedback(long findingId, FeedbackRequest request, String userId) {
         return saveFeedback(findingId, request, List.of(), userId);
@@ -1910,7 +2096,7 @@ public class PptAnomalyService {
         }
     }
 
-    /** 校验经办权限和反馈内容，保存说明、图片关联及事项处理状态。 */
+    /** 保存当前经办人分栏的反馈，使用同一事项的版本锁串行写入。 */
     @Transactional(GaussConfig.TX_NAME)
     public String saveFeedback(long findingId, FeedbackRequest request, List<MultipartFile> attachments, String userId) {
         Long versionId = persistence.findingVersionId(findingId);
@@ -1920,7 +2106,13 @@ public class PptAnomalyService {
         var departments = readList(finding.departments());
         requireFeedbackEditor(findingId, departments, userId);
         var state = persistence.feedbackState(findingId);
-        if (request.baseRevision() != null && !feedbackRevision(state).equals(request.baseRevision())) {
+        var handlers = feedbackHandlerIds(findingId);
+        String handler = request.handler() == null ? handlers.get(0) : request.handler();
+        requireFeedbackSlot(handlers, handler);
+        var slots = feedbackSlots(state, handlers);
+        String previousValue = slots.get(handler);
+        String revision = request.handler() == null ? feedbackRevision(state) : slotRevision(state, handler, previousValue);
+        if (request.baseRevision() != null && !revision.equals(request.baseRevision())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "反馈已被更新，请核对最新内容后重新提交");
         }
         boolean confirmed = "CONFIRMED".equalsIgnoreCase(request.judgement());
@@ -1939,18 +2131,86 @@ public class PptAnomalyService {
             explanation = storeAttachments(explanation, attachments, reusable);
         }
         String judgement = confirmed ? "CONFIRMED" : "NON_ANOMALY";
-        boolean empty = attachments.isEmpty() && isEmptyFeedbackExplanation(explanation);
-        if (empty) explanation = "";
-        String nextStatus = empty ? "PENDING_FEEDBACK" : confirmed ? "CONFIRMED" : "ADJUSTED";
-        if (nextStatus.equals(finding.status())
-                && (empty || (judgement.equals(state.judgement()) && explanation.equals(state.explanation())))) return nextStatus;
-        // 保存反馈说明与附件索引后更新事项状态，两次数据库写入属于同一事务。
-        persistence.feedback(findingId, judgement, "[]", explanation, userId);
-        persistence.findingStatus(findingId, nextStatus);
-        if (!empty && "ANALYZED".equals(versionStatus) && !PptFeedbackMailTable.isAnalyzed(finding.status())) {
-            notifier.enqueueCompletedDepartments(versionId, departments);
+        if (attachments.isEmpty() && isEmptyFeedbackExplanation(explanation)) explanation = "";
+        if (!explanation.equals(previousValue) || !judgement.equals(state.judgement())) {
+            slots.put(handler, explanation);
+            persistence.feedback(findingId, judgement, "[]", combinedFeedback(slots, handlers), userId, write(slots));
         }
+        return finding.status();
+    }
+
+    @Transactional(GaussConfig.TX_NAME)
+    public String completeFeedback(long findingId, String baseRevision, String userId, boolean admin) {
+        Long versionId = persistence.findingVersionId(findingId);
+        String versionStatus = versionId == null ? null : persistence.lockVersion(versionId);
+        var finding = versionStatus == null ? null : persistence.findingAssignment(versionId, findingId);
+        if (finding == null || (!admin && !canReadFeedback(findingId, userId))) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "事项不存在");
+        }
+        if (!"ANALYZED".equals(versionStatus)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成材料识别");
+        }
+        if (PptFeedbackMailTable.isAnalyzed(finding.status())) return finding.status();
+        var state = persistence.feedbackState(findingId);
+        if (!feedbackRevision(state).equals(baseRevision)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "反馈内容已更新，请重新确认");
+        }
+        String nextStatus = "NON_ANOMALY".equals(state.judgement()) ? "ADJUSTED" : "CONFIRMED";
+        persistence.findingStatus(findingId, nextStatus);
+        notifier.enqueueCompletedDepartments(versionId, readList(finding.departments()));
         return nextStatus;
+    }
+
+    private List<String> orderedFeedback(Map<String, String> slots, List<String> handlers) {
+        var order = new LinkedHashSet<>(handlers);
+        order.addAll(slots.keySet());
+        return order.stream().map(slots::get).filter(value -> value != null && !value.isEmpty()).toList();
+    }
+
+    List<String> feedbackExplanations(PptAnomalyMapper.FeedbackState state, List<String> handlers) {
+        if (state == null) return List.of();
+        var order = handlers.isEmpty() ? List.of("") : handlers.stream().sorted().toList();
+        return orderedFeedback(feedbackSlots(state, order), order);
+    }
+
+    /** 保留汇总、通知和旧客户端使用的说明格式，并重排各分栏的截图索引。 */
+    private String combinedFeedback(Map<String, String> slots, List<String> handlers) {
+        var explanations = orderedFeedback(slots, handlers);
+        if (explanations.size() < 2) return explanations.isEmpty() ? "" : explanations.get(0);
+        var files = new ArrayList<String>();
+        var body = org.jsoup.Jsoup.parseBodyFragment("").body();
+        for (int i = 0; i < explanations.size(); i++) {
+            String value = explanations.get(i);
+            var section = body.appendElement("div");
+            section.appendElement("p").text((i + 1) + ".");
+            List<String> images = List.of();
+            if (value.startsWith(ATTACHMENT_PREFIX)) {
+                try {
+                    var content = mapper.readValue(value.substring(ATTACHMENT_PREFIX.length()), FeedbackFiles.class);
+                    value = content.explanation();
+                    images = content.files();
+                } catch (IOException e) {
+                    throw new IllegalStateException("无法读取反馈截图索引", e);
+                }
+            }
+            if (value.startsWith(FEEDBACK_HTML_PREFIX)) {
+                var content = org.jsoup.Jsoup.parseBodyFragment(value.substring(FEEDBACK_HTML_PREFIX.length())).body();
+                for (var image : content.select("img[data-feedback-image]")) {
+                    String slot = image.attr("data-feedback-image");
+                    if (slot.matches("[0-9]{1,2}") && Integer.parseInt(slot) < images.size()) {
+                        image.attr("data-feedback-image", String.valueOf(files.size() + Integer.parseInt(slot)));
+                    } else {
+                        image.remove();
+                    }
+                }
+                section.appendChildren(content.childNodesCopy());
+            } else if (!value.isEmpty()) {
+                section.appendElement("p").text(value).attr("style", "white-space: pre-wrap");
+            }
+            files.addAll(images);
+        }
+        String explanation = FEEDBACK_HTML_PREFIX + body.html();
+        return files.isEmpty() ? explanation : ATTACHMENT_PREFIX + write(new FeedbackFiles(explanation, files));
     }
 
     private static boolean isEmptyFeedbackExplanation(String explanation) {
@@ -2048,7 +2308,7 @@ public class PptAnomalyService {
         var revisions = visibleFeedbackRevisions(findingId, userId, admin);
         boolean referenced = revisions.stream().anyMatch(row -> feedbackFiles(row.explanation()).contains(name));
         if (!referenced) {
-            var history = feedbackHistory(findingId, userId, admin, false);
+            var history = feedbackHistory(findingId, userId, admin, false, null);
             referenced = history.previous() != null && feedbackFiles(history.previous().explanation()).contains(name);
         }
         return referencedFeedbackFile(name, referenced);
@@ -2085,7 +2345,8 @@ public class PptAnomalyService {
 
     /** 按数据库配置提取页面正文及指定表格内容。 */
     private void parseSlides(long versionId, InputStream input) throws IOException {
-        parseSlides(input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
+        long typeId = versionMaterialScope(versionId);
+        parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
                 persistence.createSlide(versionId, page, title, write(texts), "UNAVAILABLE", mode.name()));
     }
 
@@ -2097,14 +2358,14 @@ public class PptAnomalyService {
                     ImportRecognition recognition, String originalTitle, String pageText);
     }
 
-    private List<PageRule> configuredPageRules(Set<String> configuredTitles) {
+    private List<PageRule> configuredPageRules(Set<String> configuredTitles, long typeId) {
         List<PageRule> configuredRules = new ArrayList<>();
-        for (var entry : persistence.scopes()) {
+        for (var entry : persistence.scopes(typeId)) {
             configuredTitles.add(entry.name());
             configuredRules.add(new PageRule(entry.name(), null, PageMode.fromConfig(entry.target()),
                     entry.upperLimitRatio(), entry.firstRow(), entry.lastRow()));
         }
-        for (var mapping : persistence.titleSections()) {
+        for (var mapping : persistence.titleSections(typeId)) {
             if (configuredTitles.add(mapping.title())) {
                 configuredRules.add(new PageRule(mapping.title(), null, PageMode.FULL, null, null, null));
             }
@@ -2119,12 +2380,12 @@ public class PptAnomalyService {
     }
 
     /** 按数据库配置提取页面正文及指定表格内容。 */
-    private void parseSlides(InputStream input, List<PptAnomalyMapper.PageAssignment> previousPages,
+    private void parseSlides(long typeId, InputStream input, List<PptAnomalyMapper.PageAssignment> previousPages,
                              Map<Integer, ImportAssignment> corrections, boolean extractTexts,
                              ParsedPageConsumer consumer) throws IOException {
-        var scanRules = persistence.scanRules();
+        var scanRules = persistence.scanRules(typeId);
         var configuredTitles = new HashSet<String>();
-        var configuredRules = configuredPageRules(configuredTitles);
+        var configuredRules = configuredPageRules(configuredTitles, typeId);
         var titlesForContainment = Set.copyOf(configuredTitles);
         for (var page : previousPages) {
             if (matchingTitle(page.title(), configuredTitles) == null) {

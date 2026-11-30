@@ -5,15 +5,17 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, savePptMaterialIgnoreRules, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
-import { updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
-import { Clock, Document, Download, Plus, Search, UploadFilled } from '@element-plus/icons-vue';
+import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
+import { Clock, Document, Download, Plus, Search, UploadFilled, User } from '@element-plus/icons-vue';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
+import PptPeoplePreview from '../../components/ppt/PptPeoplePreview.vue';
 import PptFeedbackSupervisorConfig from '../../components/ppt/PptFeedbackSupervisorConfig.vue';
+import PptInlineIgnoreRules from '../../components/ppt/PptInlineIgnoreRules.vue';
 import PptRecognitionSettings from '../../components/ppt/PptRecognitionSettings.vue';
 import PptReportNotificationConfig from '../../components/ppt/PptReportNotificationConfig.vue';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
 
-/** 关键词或解析范围配置的编辑数据。 */
+/** 关键字或解析范围配置的编辑数据。 */
 interface Entry {
   id?: number;
   name: string;
@@ -23,13 +25,15 @@ interface Entry {
   lastRow?: number;
   createdAt?: string;
   updatedAt?: string;
+  handlers?: PptPerson[];
+  materialTypes?: string[];
 }
 
 /** 标题归属、解析范围及联系人组合数据。 */
-type TitleRow = { name: string; section?: Entry; scope?: Entry; contact?: Entry; ownerName?: string };
+type TitleRow = { name: string; materialType: string; section?: Entry; scope?: Entry; contact?: Entry; ownerName?: string };
 
 /** 板块默认联系人及关联标题数量。 */
-type BoardRow = { name: string; owner: string | null; ownerName: string | null; titleCount: number };
+type BoardRow = { name: string; materialType: string; owner: string | null; ownerName: string | null; titleCount: number };
 
 // 标签顺序对所有登录用户一致。
 const tabs = [
@@ -38,9 +42,10 @@ const tabs = [
   { key: 'section', label: '标题配置' },
   { key: 'department', label: '部门关键字配置' },
   { key: 'report-notification', label: '报告通知配置' },
-  { key: 'feedback-supervisors', label: '组织督办人配置' },
+  { key: 'feedback-supervisors', label: '部门配置' },
 ] as const;
 const visibleTabs = tabs;
+const configRowKey = (row: TitleRow | BoardRow) => JSON.stringify([row.materialType, row.name]);
 function titleScopeLabel(scope?: Entry) {
   return scope && isPptRecognitionMode(scope.target) ? modes[scope.target] : modes.FULL;
 }
@@ -171,7 +176,7 @@ const knownBoardContacts = ref(new Map<string, string>());
 const peopleLoading = ref(false);
 const sections = ref<BoardRow[]>([]);
 const boardRows = ref<BoardRow[]>([]);
-const boardForm = ref({ originalName: '', name: '', owner: '', create: true });
+const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '', create: true });
 const boardOwnerIds = ref<string[]>([]);
 const sectionsLoading = ref(false);
 const sectionsReady = ref(false);
@@ -214,7 +219,77 @@ async function searchPeople(keyword: string) {
 const saving = ref(false);
 const editorOpen = ref(false);
 const form = ref<Entry>({ name: '', target: '' });
-const applied = reactive({ keyword: '', target: '' });
+const keywordMaterialTypes = ref<string[]>([]);
+const keywordMaterialTypesLoading = ref(false);
+const keywordMaterialTypesError = ref(false);
+
+async function loadKeywordMaterialTypes() {
+  if (keywordMaterialTypesLoading.value) return;
+  keywordMaterialTypesLoading.value = true;
+  keywordMaterialTypesError.value = false;
+  try {
+    keywordMaterialTypes.value = (await listPptMaterialTypes()).map(type => type.name);
+  } catch {
+    keywordMaterialTypesError.value = true;
+  } finally {
+    keywordMaterialTypesLoading.value = false;
+  }
+}
+const departmentHandlerPeople = ref<PptPerson[]>([]);
+const departmentHandlerIds = computed(() => new Set(departmentHandlerPeople.value.map(person => person.userId)));
+const departmentHandlerQuery = ref('');
+const departmentHandlerMatches = ref<PptPerson[]>([]);
+const departmentHandlerLoading = ref(false);
+const departmentHandlerError = ref(false);
+let departmentHandlerSearchId = 0;
+let departmentHandlerSearchTimer: ReturnType<typeof setTimeout> | undefined;
+
+function resetDepartmentHandlerSearch() {
+  clearTimeout(departmentHandlerSearchTimer);
+  departmentHandlerSearchId++;
+  departmentHandlerMatches.value = [];
+  departmentHandlerLoading.value = false;
+  departmentHandlerError.value = false;
+}
+
+function selectDepartmentHandler(person: PptPerson, selected: boolean) {
+  if (selected && !departmentHandlerIds.value.has(person.userId)) {
+    departmentHandlerPeople.value.push(person);
+  } else if (!selected) {
+    departmentHandlerPeople.value = departmentHandlerPeople.value.filter(item => item.userId !== person.userId);
+  }
+}
+
+function searchDepartmentHandlers(value: string) {
+  resetDepartmentHandlerSearch();
+  const requestId = departmentHandlerSearchId;
+  const term = value.trim();
+  if (!term) return;
+  departmentHandlerLoading.value = true;
+  departmentHandlerSearchTimer = setTimeout(async () => {
+    try {
+      const result = await searchPptPeople(term);
+      if (requestId === departmentHandlerSearchId && editorOpen.value) departmentHandlerMatches.value = result;
+    } catch {
+      if (requestId === departmentHandlerSearchId && editorOpen.value) departmentHandlerError.value = true;
+    } finally {
+      if (requestId === departmentHandlerSearchId) departmentHandlerLoading.value = false;
+    }
+  }, 200);
+}
+
+function preventDepartmentHandlerSearchSubmit(event: KeyboardEvent) {
+  if (!event.isComposing) event.preventDefault();
+}
+
+watch(editorOpen, open => {
+  if (open) return;
+  resetDepartmentHandlerSearch();
+  departmentHandlerQuery.value = '';
+});
+onUnmounted(resetDepartmentHandlerSearch);
+const materialTypeFilter = ref('');
+const applied = reactive({ keyword: '', target: '', materialType: '' });
 let requestId = 0;
 let titleSearchTimer: ReturnType<typeof setTimeout> | undefined;
 const base = '/api/ppt-anomaly/keyword-config';
@@ -229,7 +304,6 @@ const newRule = ref<PptMaterialIgnoreRule>({ ruleType: 'KEYWORD', ruleValue: '',
 const materialEditorRules = ref<PptMaterialIgnoreRule[]>([]);
 const materialEditorRulesState = ref<'ready' | 'loading' | 'failed'>('ready');
 let materialEditorRulesRequest = 0;
-const materialEditorNewRule = ref<PptMaterialIgnoreRule>({ ruleType: 'KEYWORD', ruleValue: '', ruleScope: 'PAGE', enabled: true });
 const materialEditorReminder = reactive({ ...defaultReminderSettings, notificationEnabled: true });
 const materialEditorWeekly = ref(false);
 type ReminderWindowForm = { id: number; startDay: number; startTime: string; endDay: number; endTime: string };
@@ -263,11 +337,6 @@ async function saveIgnoreRules() {
   ElMessage.success('忽略规则已保存');
   ruleOpen.value = false;
 }
-function addMaterialEditorRule() {
-  if (!materialEditorNewRule.value.ruleValue.trim()) return;
-  materialEditorRules.value.push({ ...materialEditorNewRule.value, ruleValue: materialEditorNewRule.value.ruleValue.trim(), ruleScope: materialEditorNewRule.value.ruleType === 'CHAPTER' ? 'SECTION' : 'PAGE' });
-  materialEditorNewRule.value = { ruleType: 'KEYWORD', ruleValue: '', ruleScope: 'PAGE', enabled: true };
-}
 
 function resetMaterialEditorReminder() {
   Object.assign(materialEditorReminder, defaultReminderSettings);
@@ -296,7 +365,7 @@ async function request(path: string, init?: RequestInit) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.message || `请求失败（${response.status}）`);
+    throw Object.assign(new Error(error.message || `请求失败（${response.status}）`), { status: response.status });
   }
   return response;
 }
@@ -330,7 +399,7 @@ async function importDepartmentKeywords() {
     const response = await request('/department/import', { method: 'POST', body });
     const result: { imported: number } = await response.json();
     importOpen.value = false;
-    ElMessage.success(`成功导入 ${result.imported} 条部门关键词`);
+    ElMessage.success(`成功导入 ${result.imported} 条部门关键字`);
     if (page.value === 1) await load();
     else page.value = 1;
   } catch (error) {
@@ -352,7 +421,7 @@ async function load() {
   if (active.value === 'department' && !departmentFilterReady.value) return;
   try {
     if (active.value === 'board') {
-      const boards: BoardRow[] = await (await request('/section-options')).json();
+      const boards: BoardRow[] = await (await request('/section-options?' + new URLSearchParams({ materialType: applied.materialType }))).json();
       if (id !== requestId) return;
       const term = applied.keyword.toLowerCase();
       const matches = boards.filter(row => [row.name, row.owner, row.ownerName].some(value => value?.toLowerCase().includes(term)));
@@ -366,7 +435,9 @@ async function load() {
     if (id !== requestId) return;
     if (active.value === 'section') titleRows.value = result.items;
     else {
-      rows.value = result.items;
+      rows.value = active.value === 'department'
+        ? (result.items as Entry[]).map(item => ({ ...item, handlers: result.departmentHandlers?.[item.id!] ?? [] }))
+        : result.items;
       if (active.value === 'material-type') {
         const settings: (PptFeedbackReminderSettings & { id: number })[] = result.reminderSettings ?? [];
         reminderSettings.value = Object.fromEntries(settings.map(({ id, ...values }) => [
@@ -391,6 +462,7 @@ async function load() {
 function search() {
   clearTimeout(titleSearchTimer);
   applied.keyword = keyword.value.trim();
+  applied.materialType = materialTypeFilter.value || '';
   applied.target = (active.value === 'department' ? departmentFilter.value : mode.value) || '';
   if (page.value === 1) void load();
   else page.value = 1;
@@ -407,6 +479,7 @@ onUnmounted(() => clearTimeout(titleSearchTimer));
 watch(active, () => {
   keyword.value = '';
   mode.value = '';
+  if (active.value !== 'material-type') void loadKeywordMaterialTypes();
   rows.value = [];
   titleRows.value = [];
   boardRows.value = [];
@@ -420,7 +493,7 @@ watch(active, () => {
 }, { immediate: true });
 watch([page, size], () => void load());
 
-const titleForm = ref({ originalName: undefined as string | undefined, name: '', section: '',
+const titleForm = ref({ originalName: undefined as string | undefined, name: '', section: '', materialType: '',
   handlerUserIds: [] as string[] });
 const recognitionScope = ref<PptRecognitionScope>({ scope: 'FULL' });
 const recognitionEditor = ref<InstanceType<typeof PptRecognitionSettings>>();
@@ -472,10 +545,15 @@ function edit(entry?: Entry) {
   if (!canMaintain(active.value, active.value === 'department' ? entry?.target : undefined)) return;
   editKind.value = active.value;
   form.value = entry ? { ...entry } : { name: '', target: '' };
+  if (editKind.value === 'department') {
+    form.value.materialTypes = [...(entry?.materialTypes ?? (materialTypeFilter.value ? [materialTypeFilter.value] : []))];
+    void loadKeywordMaterialTypes();
+    resetDepartmentHandlerSearch();
+    departmentHandlerPeople.value = [...(entry?.handlers ?? [])];
+  }
   materialEditorRules.value = [];
   materialEditorRulesState.value = 'ready';
   const rulesRequest = ++materialEditorRulesRequest;
-  materialEditorNewRule.value = { ruleType: 'KEYWORD', ruleValue: '', ruleScope: 'PAGE', enabled: true };
   resetMaterialEditorReminder();
   if (active.value === 'material-type' && entry?.id != null) {
     const settings = reminderSettings.value[entry.id];
@@ -508,6 +586,7 @@ async function editTitle(row?: TitleRow) {
   editKind.value = 'section';
   titleForm.value = {
     originalName: row?.name, name: row?.name ?? '', section: row?.section?.target ?? '',
+    materialType: row?.materialType ?? (materialTypeFilter.value || ''),
     handlerUserIds: [],
   };
   titleHandlerReuseOpen.value = false;
@@ -528,7 +607,7 @@ async function editTitle(row?: TitleRow) {
 /** 打开正式板块及默认联系人的编辑窗口。 */
 function editBoard(row?: BoardRow) {
   editKind.value = 'board';
-  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', create: !row };
+  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? (materialTypeFilter.value || ''), create: !row };
   const ids = row?.owner?.split(',') ?? [];
   boardOwnerIds.value = ids;
   const names = row?.ownerName?.split('、') ?? [];
@@ -538,30 +617,52 @@ function editBoard(row?: BoardRow) {
 }
 
 /** 打开指定标题的经办人列表，列表页根据权限提供维护操作。 */
-function openHandlers(title: string) {
-  void router.push({ path: '/ppt-anomaly/keyword-config/title-handlers', state: { pptHandlerTitle: title } });
+function openHandlers(row: TitleRow) {
+  void router.push({ path: '/ppt-anomaly/keyword-config/title-handlers', state: { pptHandlerTitle: row.name, pptMaterialType: row.materialType } });
 }
 
 /** 刷新正式板块及默认联系人选项。 */
+let sectionRequestId = 0;
 async function loadSections() {
+  const id = ++sectionRequestId;
+  const { materialType, originalName } = titleForm.value;
+  sectionsReady.value = false;
+  sections.value = [];
+  if (!materialType && originalName === undefined) {
+    sectionsLoading.value = false;
+    return;
+  }
   sectionsLoading.value = true;
   try {
-    sections.value = await (await request('/section-options')).json();
+    const query = new URLSearchParams({ materialType, legacy: String(!materialType) });
+    const boards = await (await request('/section-options?' + query)).json();
+    if (id !== sectionRequestId) return;
+    sections.value = boards;
     sectionsReady.value = true;
   } catch (error) {
     ElMessage.error(String(error));
   } finally {
-    sectionsLoading.value = false;
+    if (id === sectionRequestId) sectionsLoading.value = false;
   }
 }
 
 /** 提交当前材料类型、关键字、标题或板块的表单，并刷新对应列表。 */
 async function save() {
   if (saving.value || !canMaintainEditor.value) return;
+  if (editKind.value === 'department' && (keywordMaterialTypesLoading.value || keywordMaterialTypesError.value)) return;
+  if (editKind.value === 'department' && !form.value.materialTypes?.length) {
+    ElMessage.warning('请选择至少一种材料类型');
+    return;
+  }
   const entry = form.value;
   const isTitle = editKind.value === 'section';
   const isBoard = editKind.value === 'board';
   const isMaterialType = editKind.value === 'material-type';
+  if ((isBoard && boardForm.value.create && !boardForm.value.materialType)
+    || (isTitle && titleForm.value.originalName === undefined && !titleForm.value.materialType)) {
+    ElMessage.warning('请选择材料类型');
+    return;
+  }
   if (isBoard && !boardForm.value.owner?.trim()) {
     ElMessage.warning('请选择板块联系人');
     return;
@@ -594,7 +695,7 @@ async function save() {
   const payload = isTitle ? { ...titleForm.value, ...recognitionScope.value, scanRules: recognition?.changedRules }
     : isBoard ? boardForm.value : isMaterialType
       ? { name: entry.name, reminder, ignoreRules: materialEditorRulesState.value === 'ready' ? materialEditorRules.value : undefined }
-      : entry;
+      : { ...entry, handlerUserIds: [...departmentHandlerIds.value] };
   saving.value = true;
   try {
     const path = isTitle ? '/titles' : isBoard ? '/boards'
@@ -617,21 +718,43 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
   const kind = active.value;
   // 部门关键字使用被删除记录的归属部门校验操作入口。
   if (!canMaintain(kind, kind === 'department' ? (entry as Entry).target : undefined)) return;
+  if (kind === 'material-type') {
+    try {
+      const response = await request(`/material-types/${(entry as Entry).id}/department-keyword-references`);
+      const { referenced } = await response.json() as { referenced: boolean };
+      if (active.value !== kind) return;
+      if (referenced) {
+        await showMaterialTypeInUse(entry.name);
+        return;
+      }
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : String(error));
+      return;
+    }
+  }
   try {
     await ElMessageBox.confirm(`删除「${entry.name}」？`, '删除配置', { type: 'warning', customClass: 'ppt-confirm-box' });
   } catch {
     return;
   }
   try {
-    await request(kind === 'board' ? '/boards?' + new URLSearchParams({ name: entry.name })
-      : kind === 'section' ? '/titles?' + new URLSearchParams({ name: entry.name })
+    await request(kind === 'board' ? '/boards?' + new URLSearchParams({ name: entry.name, materialType: (entry as BoardRow).materialType })
+      : kind === 'section' ? '/titles?' + new URLSearchParams({ name: entry.name, materialType: (entry as TitleRow).materialType })
       : `/${kind}/${(entry as Entry).id}`, { method: 'DELETE' });
     if (active.value !== kind) return;
     if ((kind === 'board' ? boardRows.value.length : kind === 'section' ? titleRows.value.length : rows.value.length) === 1 && page.value > 1) page.value--;
     else await load();
   } catch (error) {
-    ElMessage.error(String(error));
+    ElMessage.error(error instanceof Error ? error.message : String(error));
   }
+}
+
+async function showMaterialTypeInUse(name: string) {
+  await ElMessageBox.alert(
+    `「${name}」正在被部门关键字使用。请到「部门关键字配置」调整相关关键字的材料类型后，再删除此类型。`,
+    '材料类型无法删除',
+    { type: 'warning', customClass: 'ppt-confirm-box ppt-material-type-in-use', confirmButtonText: '知道了' },
+  ).catch(() => undefined);
 }
 </script>
 
@@ -643,16 +766,27 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
         <el-tab-pane v-for="item in visibleTabs" :key="item.key" :name="item.key" :label="item.label" />
       </el-tabs>
       <!-- 督办关系增减可能改变当前账号的可维护部门。 -->
-      <PptReportNotificationConfig v-if="active === 'report-notification'" />
-      <PptFeedbackSupervisorConfig v-else-if="active === 'feedback-supervisors'"
+      <PptReportNotificationConfig v-if="active === 'report-notification'" v-model:material-type="materialTypeFilter" />
+      <PptFeedbackSupervisorConfig v-else-if="active === 'feedback-supervisors'" v-model:material-type="materialTypeFilter"
         :can-manage-all-configurations="canManageAllConfigurations" @changed="loadPermissions" />
       <el-config-provider v-else size="small">
+        <div v-if="active === 'department'" class="department-routing-note">
+          <el-icon aria-hidden="true"><User /></el-icon>
+          <p>在「部门配置」启用关键字经办人后，识别会合并命中关键字的指定经办人。开关关闭或命中词没有可用经办人时，使用标题下该部门的默认经办人。</p>
+        </div>
         <form class="config-filters" @submit.prevent="search">
           <PptListFilterBar>
             <el-input v-model="keyword" class="ppt-filter-search" :prefix-icon="Search" clearable aria-label="搜索配置"
               @input="scheduleTitleSearch"
               :placeholder="active === 'section' ? '搜索页面标题或所属板块' : active === 'board' ? '搜索板块或负责人'
-                : active === 'material-type' ? '搜索材料类型' : '搜索匹配关键词'" />
+                : active === 'material-type' ? '搜索材料类型' : '搜索匹配关键字'" />
+            <el-select v-if="active !== 'material-type'" v-model="materialTypeFilter" class="ppt-filter-select"
+              filterable clearable placeholder="全部材料类型" aria-label="筛选材料类型"
+              :loading="keywordMaterialTypesLoading" @change="search">
+              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
+            </el-select>
+            <el-button v-if="active !== 'material-type' && keywordMaterialTypesError" link type="primary"
+              @click="loadKeywordMaterialTypes">重新加载材料类型</el-button>
             <el-select v-if="active === 'department'" v-model="departmentFilter" class="ppt-filter-select"
               filterable clearable :disabled="!departmentFilterReady" placeholder="全部部门" aria-label="筛选部门" @change="search">
               <el-option v-for="name in departmentOptions" :key="name" :label="name" :value="name" />
@@ -666,7 +800,10 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
             <el-button v-if="canMaintainActive" type="primary" @click="active === 'section' ? editTitle() : active === 'board' ? editBoard() : edit()">新增</el-button>
           </PptListFilterBar>
         </form>
-        <el-table v-if="active === 'section'" v-loading="loading" :data="titleRows" row-key="name">
+        <el-table v-if="active === 'section'" v-loading="loading" :data="titleRows" :row-key="configRowKey">
+          <el-table-column label="材料类型" min-width="130">
+            <template #default="{ row }">{{ row.materialType || '历史默认' }}</template>
+          </el-table-column>
           <el-table-column prop="name" label="页面标题" min-width="124" show-overflow-tooltip />
           <el-table-column label="识别范围" min-width="140">
             <template #default="{ row }">{{ titleScopeLabel(row.scope) }}</template>
@@ -684,13 +821,16 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
             <template #default="{ row }">
               <div class="row-actions">
                 <el-button link type="primary" @click="editTitle(row)">{{ canMaintainActive ? '编辑' : '查看' }}</el-button>
-                <el-button link type="primary" @click="openHandlers(row.name)">{{ canMaintainActive ? '设置经办人' : '查看经办人' }}</el-button>
+                <el-button link type="primary" @click="openHandlers(row)">{{ canMaintainActive ? '设置经办人' : '查看经办人' }}</el-button>
                 <el-button v-if="canMaintainActive" link type="danger" @click="remove(row)">删除</el-button>
               </div>
             </template>
           </el-table-column>
         </el-table>
-        <el-table v-else-if="active === 'board'" v-loading="loading" :data="boardRows" row-key="name">
+        <el-table v-else-if="active === 'board'" v-loading="loading" :data="boardRows" :row-key="configRowKey">
+          <el-table-column label="材料类型" min-width="130">
+            <template #default="{ row }">{{ row.materialType || '历史默认' }}</template>
+          </el-table-column>
           <el-table-column prop="name" label="板块名称" min-width="180" />
           <el-table-column label="板块联系人" min-width="180">
             <template #default="{ row }">{{ row.owner ? contactLabel(row.owner, row.ownerName) : '—' }}</template>
@@ -706,7 +846,10 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
           </el-table-column>
         </el-table>
         <el-table v-else v-loading="loading" :data="rows" row-key="id">
-          <el-table-column prop="name" :label="active === 'material-type' ? '材料类型' : '匹配关键词'" min-width="180" />
+          <el-table-column v-if="active === 'department'" label="材料类型" min-width="180">
+            <template #default="{ row }">{{ row.materialTypes?.length ? row.materialTypes.join('、') : '未配置' }}</template>
+          </el-table-column>
+          <el-table-column prop="name" :label="active === 'material-type' ? '材料类型' : '匹配关键字'" min-width="180" />
           <el-table-column v-if="active === 'material-type'" label="通知时段" min-width="286">
             <template #default="{ row }">
               <div v-if="reminderSettings[row.id]">
@@ -741,6 +884,11 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
             </template>
           </el-table-column>
           <el-table-column v-if="active === 'department'" prop="target" label="部门" min-width="160" />
+          <el-table-column v-if="active === 'department'" label="关键字经办人" min-width="230">
+            <template #default="{ row }">
+              <PptPeoplePreview :people="row.handlers ?? []" :title="`${row.name} · 关键字经办人`" empty-text="标题兜底" />
+            </template>
+          </el-table-column>
           <el-table-column label="更新时间" width="168" class-name="config-date">
             <template #default="{ row }">{{ dateText(row.updatedAt) }}</template>
           </el-table-column>
@@ -758,19 +906,21 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
           :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next" />
       </el-config-provider>
     </el-card>
-    <el-dialog v-model="importOpen" title="导入部门关键词" width="min(540px, 94vw)"
+    <el-dialog v-model="importOpen" title="导入部门关键字" width="min(540px, 94vw)"
       class="ppt-dialog department-import-dialog"
       align-center append-to-body destroy-on-close :close-on-click-modal="false"
       :show-close="!importing" :close-on-press-escape="!importing">
       <div class="department-import-content">
         <div class="department-import-template">
           <el-link :href="`${base}/department/template`" :icon="Download" type="primary">下载 Excel 模板</el-link>
-          <p>在第一个工作表填写「匹配关键词」和「部门」，每行一条。已有关键词会提示冲突。</p>
+          <p>在第一个工作表填写「匹配关键字」和「部门」，每行一条。已有关键字会提示冲突。</p>
+          <p>「经办人统一认证号」可留空，支持跨部门填写。多人用逗号分隔，留空时使用标题经办人兜底。</p>
+          <p>「材料类型」必填。多个已配置的类型用逗号或单元格内换行分隔。旧模板若无此列，按导入时已有的材料类型填写。</p>
         </div>
         <label class="department-file-picker"
           :class="{ 'is-selected': importFile, 'is-importing': importing }">
           <input type="file" accept=".xlsx,.xls"
-            :aria-label="importFile ? '更换部门关键词 Excel 文件' : '选择部门关键词 Excel 文件'"
+            :aria-label="importFile ? '更换部门关键字 Excel 文件' : '选择部门关键字 Excel 文件'"
             aria-describedby="department-import-file-detail" :disabled="importing" @change="selectDepartmentFile" />
           <el-icon class="department-file-icon" aria-hidden="true">
             <Document v-if="importFile" />
@@ -791,18 +941,18 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
     <el-dialog v-model="ruleOpen" title="材料忽略规则" class="ignore-rule-dialog" width="min(760px, 94vw)" append-to-body destroy-on-close>
       <div class="rule-dialog-intro">
         <div class="rule-dialog-title">{{ ruleMaterialType }}</div>
-        <p>章节规则从匹配到的章节标题开始，持续忽略到下一章节。关键词规则只忽略命中的页面。</p>
+        <p>章节规则从匹配到的章节标题开始，持续忽略到下一章节。关键字规则只忽略命中的页面。</p>
       </div>
       <div class="rule-add-row">
         <el-select v-model="newRule.ruleType" style="width: 150px">
-          <el-option label="关键词" value="KEYWORD" />
+          <el-option label="关键字" value="KEYWORD" />
           <el-option label="章节编号" value="CHAPTER" />
         </el-select>
         <el-input v-model="newRule.ruleValue" :placeholder="newRule.ruleType === 'CHAPTER' ? '例如 2 或 3' : '例如 目录'" />
         <el-button type="primary" @click="addIgnoreRule">添加</el-button>
       </div>
       <el-table class="ignore-rule-table" :data="ignoreRules" row-key="id" empty-text="暂无忽略规则">
-        <el-table-column label="规则类型" width="120"><template #default="{ row }">{{ row.ruleType === 'CHAPTER' ? '章节编号' : '关键词' }}</template></el-table-column>
+        <el-table-column label="规则类型" width="120"><template #default="{ row }">{{ row.ruleType === 'CHAPTER' ? '章节编号' : '关键字' }}</template></el-table-column>
         <el-table-column prop="ruleValue" label="匹配内容" />
         <el-table-column label="忽略范围" width="150"><template #default="{ row }">{{ row.ruleScope === 'SECTION' ? '整个章节' : '当前页' }}</template></el-table-column>
         <el-table-column label="操作" width="88"><template #default="{ $index }"><el-button class="ignore-rule-delete" link type="danger" @click="ignoreRules.splice($index, 1)">删除</el-button></template></el-table-column>
@@ -821,15 +971,23 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
       <el-form :id="editKind === 'material-type' ? 'material-type-form' : undefined"
         label-position="top" :disabled="saving || !canMaintainEditor" @submit.prevent="save">
         <template v-if="editKind === 'section'">
+          <el-form-item label="材料类型" required>
+            <el-select v-model="titleForm.materialType" filterable placeholder="请选择材料类型"
+              :disabled="titleForm.originalName !== undefined" @change="titleForm.section = ''; loadSections()">
+              <el-option v-if="titleForm.originalName !== undefined && !titleForm.materialType" label="历史默认" value="" />
+              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="页面标题" required><el-input v-model="titleForm.name" maxlength="512" /></el-form-item>
           <PptRecognitionSettings v-if="editorOpen" ref="recognitionEditor" v-model="recognitionScope"
-            :original-title="titleForm.originalName" :editable="canMaintainEditor" />
+            :original-title="titleForm.originalName" :material-type="titleForm.materialType" :editable="canMaintainEditor" />
           <el-form-item label="所属板块" required>
             <el-select v-if="sectionsReady || sectionsLoading" v-model="titleForm.section" filterable
               :disabled="sectionsLoading" :loading="sectionsLoading" placeholder="搜索或选择已有板块">
               <el-option v-for="section in sections" :key="section.name" :value="section.name" :label="section.name" />
             </el-select>
-            <el-button v-else @click="loadSections">重新加载板块</el-button>
+            <el-button v-else-if="titleForm.materialType || titleForm.originalName !== undefined" @click="loadSections">重新加载板块</el-button>
+            <span v-else>请先选择材料类型</span>
           </el-form-item>
           <el-form-item v-if="sectionsReady && titleForm.section" label="板块联系人">
             <span aria-live="polite">{{ selectedBoard?.owner ? contactLabel(selectedBoard.owner, selectedBoard.ownerName ?? undefined) : '—' }}</span>
@@ -847,6 +1005,12 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
           <el-button v-if="canMaintainEditor && sectionsReady && !sections.length" link type="primary" @click="editorOpen = false; active = 'board'">前往板块配置</el-button>
         </template>
         <template v-else-if="editKind === 'board'">
+          <el-form-item label="材料类型" required>
+            <el-select v-model="boardForm.materialType" filterable placeholder="请选择材料类型" :disabled="!boardForm.create">
+              <el-option v-if="!boardForm.create && !boardForm.materialType" label="历史默认" value="" />
+              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="板块名称" required><el-input v-model="boardForm.name" maxlength="512" /></el-form-item>
           <el-form-item label="板块联系人" required>
             <el-select :model-value="boardOwnerIds" multiple filterable remote clearable :reserve-keyword="false"
@@ -858,37 +1022,14 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
           </el-form-item>
         </template>
         <template v-else>
-          <el-form-item :label="editKind === 'material-type' ? '材料类型名称' : '匹配关键词'" required>
+          <el-form-item :label="editKind === 'material-type' ? '材料类型名称' : '匹配关键字'" required>
             <el-input v-model="form.name" maxlength="512" />
           </el-form-item>
           <template v-if="editKind === 'material-type'">
-            <div class="inline-rule-header">
-              <div>
-                <strong>忽略规则</strong>
-                <span>可选，创建后也可以单独维护</span>
-              </div>
-              <el-tag size="small" type="info">{{ materialEditorRules.length }} 条</el-tag>
-            </div>
-            <div v-if="materialEditorRulesState === 'ready'" class="inline-rule-add">
-              <el-select v-model="materialEditorNewRule.ruleType" aria-label="规则类型">
-                <el-option label="关键词" value="KEYWORD" />
-                <el-option label="章节编号" value="CHAPTER" />
-              </el-select>
-              <el-input v-model="materialEditorNewRule.ruleValue"
-                :placeholder="materialEditorNewRule.ruleType === 'CHAPTER' ? '例如 2 或 3' : '例如 目录'"
-                @keyup.enter="addMaterialEditorRule" />
-              <el-button type="primary" plain @click="addMaterialEditorRule">添加</el-button>
-            </div>
-            <div v-if="materialEditorRules.length" class="inline-rule-list">
-              <div v-for="(rule, index) in materialEditorRules" :key="`${rule.ruleType}-${rule.ruleValue}-${index}`" class="inline-rule-item">
-                <el-tag size="small" effect="plain">{{ rule.ruleType === 'CHAPTER' ? '章节' : '关键词' }}</el-tag>
-                <span class="inline-rule-value">{{ rule.ruleValue }}</span>
-                <span class="inline-rule-scope">{{ rule.ruleScope === 'SECTION' ? '整个章节' : '当前页' }}</span>
-                <el-button link type="danger" @click="materialEditorRules.splice(index, 1)">删除</el-button>
-              </div>
-            </div>
-            <div v-else class="inline-rule-empty">{{ materialEditorRulesState === 'ready' ? '暂未设置忽略规则，上传时会完整识别。'
-              : materialEditorRulesState === 'loading' ? '正在加载忽略规则…' : '忽略规则加载失败，可重新打开编辑窗口。' }}</div>
+            <PptInlineIgnoreRules :key="materialEditorRulesRequest" v-model="materialEditorRules" :state="materialEditorRulesState"
+              empty-text="暂未设置忽略规则，上传时会完整识别。">
+              <template #description><small>可选，创建后也可以单独维护</small></template>
+            </PptInlineIgnoreRules>
             <div class="material-reminder-editor">
               <div class="notification-heading">
                 <div>
@@ -948,10 +1089,52 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
               <el-option v-for="name in keywordDepartmentOptions" :key="name" :label="name" :value="name" />
             </el-select>
           </el-form-item>
+          <el-form-item v-if="editKind === 'department'" label="材料类型" required>
+            <el-select v-model="form.materialTypes" multiple filterable clearable
+              :loading="keywordMaterialTypesLoading" :disabled="keywordMaterialTypesLoading || keywordMaterialTypesError"
+              placeholder="请选择材料类型">
+              <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
+            </el-select>
+            <el-button v-if="keywordMaterialTypesError" link type="primary" @click="loadKeywordMaterialTypes">加载失败，重试</el-button>
+          </el-form-item>
+          <div v-if="editKind === 'department'" class="keyword-handler-editor">
+            <div class="keyword-handler-picker-heading">
+              <label for="keyword-handler-search">关键字经办人</label>
+              <span aria-live="polite">已选 {{ departmentHandlerPeople.length }} 人</span>
+            </div>
+            <el-input id="keyword-handler-search" v-model="departmentHandlerQuery" :prefix-icon="Search" clearable
+              placeholder="搜索姓名或认证号" @input="searchDepartmentHandlers" @keydown.enter="preventDepartmentHandlerSearchSubmit" />
+            <div v-if="departmentHandlerQuery.trim()" class="keyword-handler-search-results">
+              <p v-if="departmentHandlerLoading" class="keyword-handler-status" role="status">正在搜索人员…</p>
+              <p v-else-if="departmentHandlerError" class="keyword-handler-status" role="status">
+                人员搜索失败
+                <el-button link type="primary" @click="searchDepartmentHandlers(departmentHandlerQuery)">重试</el-button>
+              </p>
+              <p v-else-if="!departmentHandlerMatches.length" class="keyword-handler-status" role="status">没有匹配的人员</p>
+              <ul v-else class="keyword-handler-search-list" aria-label="人员搜索结果">
+                <li v-for="person in departmentHandlerMatches" :key="person.userId">
+                  <el-checkbox :model-value="departmentHandlerIds.has(person.userId)"
+                    @change="selectDepartmentHandler(person, $event === true)">
+                    {{ contactLabel(person.userId, person.name) }}
+                  </el-checkbox>
+                  <span v-if="person.department" class="keyword-handler-person-department">{{ person.department }}</span>
+                </li>
+              </ul>
+            </div>
+            <ul v-if="departmentHandlerPeople.length" class="keyword-handler-selected" aria-label="已选经办人">
+              <li v-for="person in departmentHandlerPeople" :key="person.userId">
+                <span>{{ contactLabel(person.userId, person.name) }}</span>
+                <el-button link :aria-label="`移除 ${contactLabel(person.userId, person.name)}`"
+                  @click="selectDepartmentHandler(person, false)">移除</el-button>
+              </li>
+            </ul>
+            <p class="keyword-handler-hint">可跨部门选择多人。留空时使用标题下该部门的经办人。</p>
+          </div>
         </template>
         <div v-if="editKind !== 'material-type'" class="editor-actions" :class="{ 'title-editor-actions': isTitleEditor }">
           <el-button :disabled="saving" @click="editorOpen = false">{{ canMaintainEditor ? '取消' : '关闭' }}</el-button>
-          <el-button v-if="canMaintainEditor" native-type="submit" type="primary" :loading="saving" :disabled="isTitleEditor && recognitionEditor?.loading">保存</el-button>
+          <el-button v-if="canMaintainEditor" native-type="submit" type="primary" :loading="saving"
+            :disabled="(isTitleEditor && recognitionEditor?.loading) || (editKind === 'department' && (keywordMaterialTypesLoading || keywordMaterialTypesError))">保存</el-button>
         </div>
       </el-form>
       <template v-if="editKind === 'material-type'" #footer>
@@ -959,7 +1142,7 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
         <el-button v-if="canMaintainEditor" form="material-type-form" native-type="submit" type="primary" :loading="saving">保存</el-button>
       </template>
     </el-dialog>
-    <PptTitleHandlerReuseDialog v-model="titleHandlerReuseOpen" title="" :existing-ids="new Set(titleForm.handlerUserIds)"
+    <PptTitleHandlerReuseDialog v-model="titleHandlerReuseOpen" title="" :material-type="titleForm.materialType" :existing-ids="new Set(titleForm.handlerUserIds)"
       :saving="saving" :error="titleHandlerReuseError"
       note="选择一个已配置经办人的标题，将其人员追加到当前新标题。已有人员会自动去重。"
       @apply="applyTitleHandlerReuse" @select="titleHandlerReuseError = ''" />
@@ -978,21 +1161,70 @@ h2 { margin: 0 0 14px; font-size: 22px; color: #142441; }
 .config-page :deep(.el-table .cell) { padding-inline: 12px; }
 .config-page :deep(.config-date .cell) { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .config-filters { --ppt-filter-width: 186px; margin-bottom: 14px; }
+.department-routing-note {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid #dce8f7;
+  border-radius: 8px;
+  color: #35547c;
+  background: #f3f8ff;
+}
+.department-routing-note .el-icon { flex-shrink: 0; align-self: center; }
+.department-routing-note p { margin: 0; font-size: 13px; line-height: 1.55; }
+.keyword-handler-picker-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.keyword-handler-picker-heading span { color: #596980; font-size: 12px; white-space: nowrap; }
+.keyword-handler-search-list,
+.keyword-handler-selected {
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+.keyword-handler-editor {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border: 1px solid #e0e5ed;
+  border-radius: 10px;
+  background: #fff;
+}
+.keyword-handler-picker-heading label { color: #26354c; font-size: 14px; font-weight: 600; }
+.keyword-handler-search-results { border: 1px solid #e0e5ed; border-radius: 8px; }
+.keyword-handler-search-list { max-height: 152px; }
+.keyword-handler-search-list li,
+.keyword-handler-selected li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 9px;
+}
+.keyword-handler-search-list li + li,
+.keyword-handler-selected li + li { border-top: 1px solid #eef1f5; }
+.keyword-handler-search-list :deep(.el-checkbox) { flex: 1; min-width: 0; height: auto; min-height: 28px; }
+.keyword-handler-search-list :deep(.el-checkbox__label) { white-space: normal; overflow-wrap: anywhere; }
+.keyword-handler-person-department { max-width: 32%; color: #596980; font-size: 12px; text-align: right; }
+.keyword-handler-selected { max-height: 136px; border: 1px solid #e8ecf2; border-radius: 8px; }
+.keyword-handler-selected .el-button { flex-shrink: 0; }
+.keyword-handler-status,
+.keyword-handler-hint { margin: 0; color: #52647d; font-size: 12px; line-height: 1.5; }
+.keyword-handler-status { min-height: 36px; padding: 8px 10px; }
 .row-actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .row-actions .el-button { flex-shrink: 0; margin: 0; }
 .title-handler-editor { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; width: 100%; }
 .title-handler-reuse-button { min-height: 40px; }
 .title-handler-hint { display: block; margin-top: 6px; color: #7b8799; font-size: 12px; line-height: 1.5; }
 @media (max-width: 640px) { .title-handler-editor { grid-template-columns: 1fr; } .title-handler-reuse-button { justify-self: start; } }
-.inline-rule-header { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 10px; padding-top: 14px; border-top: 1px solid #edf1f7; color: #253858; }
-.inline-rule-header > div { display: flex; flex-direction: column; gap: 3px; }
-.inline-rule-header span { color: #64748b; font-size: 12px; font-weight: 400; }
-.inline-rule-add { display: grid; grid-template-columns: 118px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
-.inline-rule-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-height: 150px; overflow-y: auto; }
-.inline-rule-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 8px; align-items: center; min-height: 34px; padding: 5px 8px; border: 1px solid #e7ecf4; border-radius: 7px; background: #f8faff; }
-.inline-rule-value { overflow: hidden; color: #2f405e; text-overflow: ellipsis; white-space: nowrap; }
-.inline-rule-scope { color: #7b8799; font-size: 12px; }
-.inline-rule-empty { margin-top: 10px; padding: 8px 12px; border: 1px dashed #d8e0ed; border-radius: 8px; color: #64748b; font-size: 12px; text-align: center; background: #fbfcfe; }
 :global(.material-type-editor.el-dialog .el-dialog__footer) {
   flex-shrink: 0;
   padding: 12px var(--ppt-dialog-gutter);
@@ -1060,8 +1292,7 @@ h2 { margin: 0 0 14px; font-size: 22px; color: #142441; }
 .ignore-rule-table :deep(.el-table__header th) { background: #f7f9fc; color: #52627a; font-weight: 700; }
 .ignore-rule-table :deep(.el-table__row:hover > td) { background: #f8fbff; }
 .ignore-rule-delete { font-weight: 600; }
-@media (max-width: 560px) { .rule-add-row { grid-template-columns: 1fr; } .inline-rule-item { grid-template-columns: auto minmax(0, 1fr) auto; } .inline-rule-item .el-button { grid-column: 3; } }
-@media (max-width: 400px) { .inline-rule-add { grid-template-columns: minmax(0, 1fr) auto; } .inline-rule-add :deep(.el-select) { grid-column: 1 / -1; } }
+@media (max-width: 560px) { .rule-add-row { grid-template-columns: 1fr; } }
 .el-pagination { margin-top: 10px; justify-content: flex-end; flex-wrap: wrap; }
 .editor-actions { display: flex; justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e3eaf4; }
 .title-editor-actions { position: sticky; bottom: -20px; z-index: 1; padding-bottom: 10px; background: var(--el-dialog-bg-color, #fff); }

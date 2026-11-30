@@ -34,7 +34,6 @@ public class PptRuleEngine {
         Long previous = persistence.previous(versionId);
         if (previous != null) persistence.reconcile(versionId, previous);
         persistence.carryFeedback(versionId);
-        persistence.markCarriedFeedbackComplete(versionId);
         persistence.markAnalyzed(versionId);
         notifier.notifyVersionAfterCommit(versionId);
         return persistence.findingCount(versionId);

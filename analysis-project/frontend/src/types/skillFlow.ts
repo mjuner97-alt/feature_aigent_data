@@ -237,6 +237,7 @@ export interface SkillFlowExecution {
   metrics?: FlowMetricReadiness[];
   nodes?: SkillFlowNodeExecution[];
   notifications?: SkillFlowNotification[];
+  canRerunUnsent?: boolean;
 }
 
 /** 流程定义级指标就绪预检(手动执行前查,同 FlowMetricReadiness 但含受影响节点)。 */

@@ -599,6 +599,12 @@ public class SkillFlowController {
         return java.util.Map.of("executionId", id, "status", "QUEUED", "message", "失败通知已加入发送队列");
     }
 
+    @PostMapping("/api/skill-flow-executions/{id}/rerun-unsent")
+    public void rerunUnsent(@PathVariable Long id, @RequestHeader(name = "X-User-Id") String userId) {
+        queryService.requireOwner(id, userId);
+        coordinator.rerunUnsentAutomaticExecution(id);
+    }
+
     @PostMapping("/api/skill-flow-executions/{id}/summary/retry")
     public void retrySummary(@PathVariable Long id, @RequestHeader(name = "X-User-Id") String userId) {
         queryService.requireOwner(id, userId);

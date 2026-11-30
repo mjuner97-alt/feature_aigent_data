@@ -60,6 +60,7 @@ public class FlowCompletionService {
 
     /** 是否在未配置自定义大纲的兼容报告中显示节点名称；当前产品要求隐藏。 */
     private static final boolean SHOW_NODE_NAMES_IN_LEGACY_REPORT = false;
+    private static final String FAILURE_NOTIFICATION_HEADING = "<h3>长任务执行失败：";
 
     private static final Logger log = LoggerFactory.getLogger(FlowCompletionService.class);
 
@@ -301,16 +302,59 @@ public class FlowCompletionService {
      * （三类场景的接收人均已在 triggerUserId 中快照）。自动执行的成功报告与失败告警使用独立的幂等键，
      * 失败后重跑成功可发送一次正式报告。
      */
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
     public void sendInitial(SkillFlowExecution execution) {
         if (execution.getStatus() == FlowExecutionStatus.CANCELLED) return;
         if (Boolean.FALSE.equals(execution.getNotifyEnabledSnapshot())) return;
         boolean automatic = execution.getTriggerType() == FlowTriggerType.AUTO_METRIC;
         boolean automaticSuccess = automatic && execution.getStatus() == FlowExecutionStatus.SUCCESS;
+        if (automaticSuccess) {
+            SkillFlowExecution current = mapper.selectFlowExecutionForUpdate(execution.getId());
+            if (current == null || current.getStatus() != FlowExecutionStatus.SUCCESS) return;
+            execution = current;
+        }
         String key = "flow:" + execution.getId() + (automaticSuccess ? ":INITIAL:SUCCESS" : ":INITIAL");
-        if (automatic && mapper.selectNotifications(execution.getId()).stream().anyMatch(n -> key.equals(n.getDeliveryKey()))) {
-            return;
+        if (automatic) {
+            List<SkillFlowNotification> history = mapper.selectNotifications(execution.getId());
+            if (automaticSuccess) key = successNotificationKey(execution, history, key);
+            for (SkillFlowNotification notification : history) {
+                if (key.equals(notification.getDeliveryKey())) return;
+            }
         }
         send(execution, key);
+    }
+
+    private static String successNotificationKey(
+        SkillFlowExecution execution,
+        List<SkillFlowNotification> history,
+        String initialKey
+    ) {
+        if (execution.getStartedAt() == null) return initialKey;
+        for (SkillFlowNotification notification : history) {
+            if (initialKey.equals(notification.getDeliveryKey()) &&
+                (notification.getStatus() == FlowNotificationStatus.FAILED ||
+                    notification.getStatus() == FlowNotificationStatus.SIMULATED) &&
+                notification.getCreatedAt() != null && notification.getCreatedAt().isBefore(execution.getStartedAt())) {
+                return initialKey + ":" + execution.getStartedAt();
+            }
+        }
+        return initialKey;
+    }
+
+    /** 正式报告正在投递或已交给邮件网关时，锁定成功的自动执行。 */
+    static boolean canRerunUnsentAutomaticExecution(SkillFlowExecution execution, SkillFlowMapper mapper) {
+        return execution.getTriggerType() == FlowTriggerType.AUTO_METRIC &&
+            execution.getStatus() == FlowExecutionStatus.SUCCESS &&
+            mapper.selectNotifications(execution.getId()).stream().noneMatch(FlowCompletionService::locksReportRerun);
+    }
+
+    private static boolean locksReportRerun(SkillFlowNotification notification) {
+        var status = notification.getStatus();
+        if (status != FlowNotificationStatus.PENDING && status != FlowNotificationStatus.SENDING &&
+            status != FlowNotificationStatus.ACCEPTED && status != FlowNotificationStatus.SENT) return false;
+        String content = notification.getRequestJson();
+        // 旧首告和手动补发共用键格式，按失败告警正文识别历史记录。
+        return content == null || !content.contains(FAILURE_NOTIFICATION_HEADING);
     }
 
     /** 手动重发通知:仅终态(且非取消)的执行可用。 */
@@ -331,6 +375,7 @@ public class FlowCompletionService {
     }
 
     /** Null preserves the execution snapshot; an explicit blank selects the system default. */
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
     public void resend(
         SkillFlowExecution execution,
         List<String> confirmedReceivers,
@@ -339,6 +384,13 @@ public class FlowCompletionService {
     ) {
         if (notifyBodyTemplate != null && notifyBodyTemplate.length() > 2000) {
             throw new IllegalArgumentException("通知邮件正文模板超长（上限 2000 字符）");
+        }
+        if (execution.getTriggerType() == FlowTriggerType.AUTO_METRIC && execution.getStatus() == FlowExecutionStatus.SUCCESS) {
+            SkillFlowExecution current = mapper.selectFlowExecutionForUpdate(execution.getId());
+            if (current == null || current.getStatus() != FlowExecutionStatus.SUCCESS) {
+                throw new IllegalStateException("执行状态已变化，请刷新后再发送报告");
+            }
+            execution = current;
         }
         if (!execution.getStatus().terminal() || execution.getStatus() == FlowExecutionStatus.CANCELLED) {
             throw new IllegalStateException("FlowNotificationResendUnavailable: " + execution.getId());
@@ -611,7 +663,7 @@ public class FlowCompletionService {
     ) {
         String title = escapeHtml(Objects.toString(FlowReportNaming.baseTitle(execution), "长任务"));
         StringBuilder html = new StringBuilder("<html><body>")
-            .append("<h3>长任务执行失败：")
+            .append(FAILURE_NOTIFICATION_HEADING)
             .append(title)
             .append("</h3>")
             .append("<p>执行 ID：")

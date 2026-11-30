@@ -1,43 +1,66 @@
 <script setup lang="ts">
-/** 组织督办人配置，支持查看全部关系和维护有权限的部门。 */
-
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import PptListFilterBar from './PptListFilterBar.vue';
-import { addPptFeedbackSupervisors, deletePptFeedbackSupervisor, getPptFeedbackSupervisors, listPptReportDepartments,
-  searchPptDirectoryPeople,
-  updatePptFeedbackSupervisor, type PptFeedbackSupervisor, type PptPerson } from '../../api/pptAnomaly';
+import PptInlineIgnoreRules from './PptInlineIgnoreRules.vue';
+import {
+  listPptMaterialIgnoreRules, listPptMaterialTypes, listPptReportDepartments, listPptScopedDepartmentSettings,
+  searchPptDirectoryPeople, updatePptScopedDepartmentSettings,
+  type PptMaterialIgnoreRule, type PptPerson, type PptScopedDepartmentSettings,
+} from '../../api/pptAnomaly';
 
-const saved = ref<PptFeedbackSupervisor[]>([]);
-const departments = ref<string[]>([]);
-const editableDepartments = ref<string[]>([]);
 const props = defineProps<{ canManageAllConfigurations: boolean }>();
 const emit = defineEmits<{ changed: [] }>();
+const departments = ref<string[]>([]);
+const editableDepartments = ref<string[]>([]);
+const switchingDepartments = ref(new Set<string>());
 const department = ref('');
-const visibleAssignments = computed(() => saved.value.flatMap(person => {
-  const names = person.supervisorDepartments.length ? person.supervisorDepartments : [''];
-  return [...new Set(names)]
-    .filter(name => !department.value || department.value === name)
-    .map(name => ({ name, person, key: JSON.stringify([name, person.userId]) }));
-}));
-const showActions = computed(() => visibleAssignments.value.some(row => canMaintain(row.name)));
+const typeFilter = defineModel<string>('materialType', { default: '' });
+const typeOptions = ref<string[]>([]);
+const scopedSettings = ref<PptScopedDepartmentSettings[]>([]);
+type DepartmentRow = {
+  name: string;
+  materialType: string;
+  people: Pick<PptPerson, 'userId' | 'name'>[];
+  keywordHandlers: boolean;
+};
+const rowKey = (row: DepartmentRow) => JSON.stringify([row.name, row.materialType]);
+const loading = ref(true);
+const loadError = ref('');
+const deleting = ref(false);
+const visibleDepartments = computed(() => {
+  return scopedSettings.value.map(row => ({
+    name: row.department, materialType: row.materialType, people: row.supervisors,
+    keywordHandlers: row.keywordHandlers,
+  })).filter(row =>
+    (!department.value || department.value === row.name) && (!typeFilter.value || typeFilter.value === row.materialType));
+});
 
-const addOpen = ref(false);
+const editorOpen = ref(false);
 const editing = ref(false);
-const selected = ref<string[]>([]);
 const selectedDepartment = ref('');
+const selectedType = ref('');
+const selected = ref<string[]>([]);
 const choices = ref(new Map<string, PptPerson>());
 const results = ref<PptPerson[]>([]);
-const loading = ref(true);
 const searching = ref(false);
-const saving = ref(false);
-const changingId = ref<string>();
-const loadError = ref('');
 const searchError = ref('');
+const saving = ref(false);
 const saveError = ref('');
 let searchId = 0;
 
-const options = computed(() => {
+const custom = ref(false);
+const initialRules = ref('[]');
+const draftRules = ref<PptMaterialIgnoreRule[]>([]);
+const hasDepartmentRules = computed(() => custom.value || JSON.stringify(draftRules.value) !== initialRules.value);
+const ruleState = ref<'ready' | 'loading' | 'failed'>('ready');
+const editorLoading = ref(false);
+let editorRequest = 0;
+let sourceRequest = 0;
+const rulesEditable = computed(() => !!selectedDepartment.value && !!selectedType.value
+  && canMaintain(selectedDepartment.value) && !saving.value);
+
+const personOptions = computed(() => {
   const people = new Map(results.value.map(person => [person.userId, person]));
   for (const id of selected.value) {
     const person = choices.value.get(id);
@@ -46,61 +69,85 @@ const options = computed(() => {
   return [...people.values()];
 });
 
-/** 加载督办人、全部部门筛选项和可维护部门。 */
+function personLabel(person: Pick<PptPerson, 'userId' | 'name'>) {
+  return person.name && person.name !== person.userId ? `${person.name}（${person.userId}）` : person.userId;
+}
+
+function canMaintain(name: string) {
+  return props.canManageAllConfigurations || editableDepartments.value.includes(name);
+}
+
 async function load() {
   loading.value = true;
   loadError.value = '';
   try {
-    const [people, options] = await Promise.all([getPptFeedbackSupervisors(), listPptReportDepartments()]);
-    // 历史督办关系中的部门也可作为筛选项。
-    const listedDepartments = options.map(item => item.name);
-    const assignedDepartments = people.flatMap(person => person.supervisorDepartments);
-    departments.value = [...new Set([...listedDepartments, ...assignedDepartments])].sort();
-    // 部门筛选显示全部选项，新增和移除使用有维护权限的部门。
+    const [options, types, scoped] = await Promise.all([
+      listPptReportDepartments(),
+      listPptMaterialTypes(), listPptScopedDepartmentSettings(),
+    ]);
+    typeOptions.value = types.map(item => item.name);
+    scopedSettings.value = scoped;
+    departments.value = [...new Set([
+      ...options.map(item => item.name), ...scoped.map(row => row.department),
+    ])].sort();
     editableDepartments.value = options.filter(item => item.editable).map(item => item.name);
-    saved.value = people;
   } catch (cause) {
-    loadError.value = cause instanceof Error ? cause.message : '督办人配置加载失败';
+    loadError.value = cause instanceof Error ? cause.message : '部门配置加载失败';
   } finally {
     loading.value = false;
   }
 }
 
-/** 重置人员搜索和部门选项，打开新增督办关系弹窗。 */
-function openAdd() {
+function openEditor(row?: DepartmentRow) {
+  editing.value = !!row;
+  selectedDepartment.value = row?.name ?? (editableDepartments.value.includes(department.value) ? department.value : '');
+  selectedType.value = row?.materialType ?? (typeFilter.value || '');
+  editorOpen.value = true;
+  void loadEditor();
+}
+
+async function loadEditor() {
+  const request = ++editorRequest;
+  sourceRequest++;
   searchId++;
   selected.value = [];
-  selectedDepartment.value = '';
   choices.value.clear();
   results.value = [];
   searching.value = false;
   searchError.value = '';
   saveError.value = '';
-  editing.value = false;
-  addOpen.value = true;
-}
-
-/** 使用该部门的全部督办人打开编辑弹窗。 */
-function openEdit(name: string) {
-  searchId++;
-  editing.value = true;
-  const people = saved.value.filter(person => person.supervisorDepartments.includes(name));
+  initialRules.value = '[]';
+  draftRules.value = [];
+  custom.value = false;
+  ruleState.value = 'ready';
+  const name = selectedDepartment.value;
+  const type = selectedType.value;
+  editorLoading.value = !!name && !!type;
+  if (!editorLoading.value) return;
+  const scoped = scopedSettings.value.find(row => row.department === name && row.materialType === type);
+  const people = scoped?.supervisors.map(person => ({ ...person, department: person.depts[0] || '' })) ?? [];
   selected.value = people.map(person => person.userId);
-  selectedDepartment.value = name;
-  choices.value.clear();
-  for (const person of people) choices.value.set(person.userId, {
-    userId: person.userId,
-    name: person.name,
-    department: person.departments[0] || '',
-  });
-  results.value = [];
-  searching.value = false;
-  searchError.value = '';
-  saveError.value = '';
-  addOpen.value = true;
+  for (const person of people) choices.value.set(person.userId, person);
+  custom.value = scoped?.ignoreSettings.custom ?? false;
+  draftRules.value = scoped?.ignoreSettings.rules.map(rule => ({ ...rule })) ?? [];
+  if (!custom.value) await loadMaterialRules();
+  if (request === editorRequest) editorLoading.value = false;
 }
 
-/** 按姓名或认证号搜索督办人候选，保留当前选中人员。 */
+async function loadMaterialRules() {
+  const request = ++sourceRequest;
+  ruleState.value = 'loading';
+  try {
+    const rules = await listPptMaterialIgnoreRules(selectedType.value);
+    if (request !== sourceRequest) return;
+    draftRules.value = rules.map(rule => ({ ...rule }));
+    initialRules.value = JSON.stringify(draftRules.value);
+    ruleState.value = 'ready';
+  } catch {
+    if (request === sourceRequest) ruleState.value = 'failed';
+  }
+}
+
 async function search(keyword: string) {
   const id = ++searchId;
   const term = keyword.trim();
@@ -120,73 +167,62 @@ async function search(keyword: string) {
   }
 }
 
-/** 追加所选部门的督办关系，并刷新列表和维护权限。 */
-async function add() {
-  if (!selected.value.length || !selectedDepartment.value || saving.value) return;
+async function save() {
+  const name = selectedDepartment.value;
+  const type = selectedType.value;
+  if (!name || !type || !rulesEditable.value || editorLoading.value || ruleState.value === 'loading') return;
+  const customRules = hasDepartmentRules.value;
   saving.value = true;
   saveError.value = '';
   try {
-    saved.value = await addPptFeedbackSupervisors(selected.value, [selectedDepartment.value]);
-    addOpen.value = false;
-    // 操作人如果新增了自己的督办关系，父页面也需要更新授权范围。
+    const ignoreSettings = { custom: customRules, rules: customRules ? draftRules.value : [] };
+    await updatePptScopedDepartmentSettings(name, type, { supervisorIds: selected.value, ignoreSettings });
+    editorOpen.value = false;
     emit('changed');
     await load();
-    ElMessage.success('反馈督办部门已保存');
+    ElMessage.success('部门配置已保存');
   } catch (cause) {
-    saveError.value = cause instanceof Error ? cause.message : '督办人新增失败';
+    saveError.value = cause instanceof Error ? cause.message : '部门配置保存失败';
   } finally {
     saving.value = false;
   }
 }
 
-/** 保存督办人部门编辑。 */
-async function saveEdit() {
-  if (!editing.value || !selectedDepartment.value || !selected.value.length || saving.value) return;
-  saving.value = true;
-  saveError.value = '';
+async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
+  const { name, materialType } = row;
+  const key = rowKey(row);
+  if (switchingDepartments.value.has(key)) return;
+  switchingDepartments.value.add(key);
   try {
-    saved.value = await updatePptFeedbackSupervisor(selected.value, [selectedDepartment.value]);
-    addOpen.value = false;
-    editing.value = false;
-    emit('changed');
-    await load();
-    ElMessage.success('编辑成功');
+    await updatePptScopedDepartmentSettings(name, materialType, { enabled });
+    const saved = scopedSettings.value.find(item => item.department === name && item.materialType === materialType);
+    if (saved) saved.keywordHandlers = enabled;
   } catch (cause) {
-    saveError.value = cause instanceof Error ? cause.message : '督办人编辑失败';
+    ElMessage.error(cause instanceof Error ? cause.message : '关键字经办人开关保存失败');
   } finally {
-    saving.value = false;
+    switchingDepartments.value.delete(key);
   }
 }
 
-/** 统一显示人员姓名和认证号。 */
-function personLabel(person: Pick<PptPerson, 'userId' | 'name'>) {
-  return person.name && person.name !== person.userId ? `${person.name}（${person.userId}）` : person.userId;
-}
-
-function canMaintain(name: string) {
-  return props.canManageAllConfigurations || editableDepartments.value.includes(name);
-}
-
-/** 确认后移除该人员在当前部门的督办关系。 */
-async function remove(person: PptFeedbackSupervisor, name: string) {
-  if (changingId.value) return;
-  changingId.value = name || person.userId;
+async function remove({ name, materialType }: DepartmentRow) {
+  if (deleting.value) return;
+  deleting.value = true;
   try {
-    const message = `从「${name || '未配置'}」移除督办人「${personLabel(person)}」？`;
-    await ElMessageBox.confirm(message, '移除组织督办人', {
+    const message = `删除「${materialType} · ${name}」的部门配置？`;
+    await ElMessageBox.confirm(message, '删除部门配置', {
       type: 'warning', customClass: 'ppt-confirm-box', confirmButtonText: '删除', cancelButtonText: '取消',
     });
-    saved.value = await deletePptFeedbackSupervisor(person.userId, name || undefined);
-    // 移除自身的督办关系也可能收回相应部门的维护权限。
+    await updatePptScopedDepartmentSettings(name, materialType);
     emit('changed');
     await load();
-    ElMessage.success('删除成功');
+    ElMessage.success('部门配置已删除');
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') {
-      ElMessage.error(cause instanceof Error ? cause.message : '督办人删除失败');
+      ElMessage.error(cause instanceof Error ? cause.message : '部门配置删除失败');
+      await load();
     }
   } finally {
-    changingId.value = undefined;
+    deleting.value = false;
   }
 }
 
@@ -197,62 +233,100 @@ onMounted(load);
   <section v-loading="loading" class="supervisor-settings">
     <PptListFilterBar>
       <template #leading><p class="supervisor-note">待反馈通知和逾期提醒邮件会抄送组织督办人。</p></template>
-      <el-select v-model="department" filterable clearable aria-label="筛选督办部门"
-        placeholder="全部督办部门" class="ppt-filter-select" :disabled="loading || !!loadError">
+      <el-select v-model="typeFilter" filterable clearable aria-label="筛选材料类型"
+        placeholder="全部材料类型" class="ppt-filter-select" :disabled="loading || !!loadError">
+        <el-option v-for="name in typeOptions" :key="name" :label="name" :value="name" />
+      </el-select>
+      <el-select v-model="department" filterable clearable aria-label="筛选部门"
+        placeholder="全部部门" class="ppt-filter-select" :disabled="loading || !!loadError">
         <el-option v-for="name in departments" :key="name" :label="name" :value="name" />
       </el-select>
-      <el-button v-if="editableDepartments.length" type="primary" :disabled="loading || !!loadError || !!changingId" @click="openAdd">新增</el-button>
+      <el-button v-if="editableDepartments.length" type="primary" :disabled="loading || !!loadError || deleting" @click="openEditor()">
+        新增
+      </el-button>
     </PptListFilterBar>
     <el-alert v-if="loadError" :title="loadError" type="error" :closable="false">
       <el-button link type="primary" @click="load">重新加载</el-button>
     </el-alert>
-    <el-table v-else :data="visibleAssignments" row-key="key"
-      :empty-text="department ? '该部门暂无组织督办人' : '暂无组织督办人'">
-      <el-table-column label="督办部门" min-width="160">
+    <el-table v-else :data="visibleDepartments" :row-key="rowKey" empty-text="暂无部门配置">
+      <el-table-column label="材料类型" min-width="140">
+        <template #default="{ row }">{{ row.materialType }}</template>
+      </el-table-column>
+      <el-table-column label="部门" min-width="150">
         <template #default="{ row }">{{ row.name || '未配置' }}</template>
       </el-table-column>
-      <el-table-column label="姓名（统一认证号）" min-width="230">
-        <template #default="{ row }">{{ personLabel(row.person) }}</template>
+      <el-table-column label="组织督办人（统一认证号）" min-width="260">
+        <template #default="{ row }">
+          <div v-if="row.people.length" class="supervisor-people">
+            <el-tag v-for="person in row.people" :key="person.userId">{{ personLabel(person) }}</el-tag>
+          </div>
+          <span v-else class="unavailable-action">—</span>
+        </template>
       </el-table-column>
-      <el-table-column label="人员所属部门" min-width="160">
-        <template #default="{ row }">{{ row.person.departments.join('、') || '—' }}</template>
+      <el-table-column label="关键字经办人" width="145">
+        <template #default="{ row }">
+          <el-switch v-if="row.name" :model-value="row.keywordHandlers"
+            :aria-label="`${row.name}关键字经办人`" :loading="switchingDepartments.has(rowKey(row))"
+            :disabled="!canMaintain(row.name) || deleting"
+            @change="toggleKeywordHandlers(row, $event === true)" />
+          <span v-else class="unavailable-action">—</span>
+        </template>
       </el-table-column>
-      <el-table-column v-if="showActions" label="操作" width="140" fixed="right">
+      <el-table-column label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <div v-if="canMaintain(row.name)" class="supervisor-actions">
-            <el-button v-if="row.name && editableDepartments.includes(row.name)" link type="primary" :disabled="!!changingId || saving"
-              @click="openEdit(row.name)">编辑</el-button>
-            <el-button link type="danger" :disabled="!!changingId || saving"
-              @click="remove(row.person, row.name)">删除</el-button>
+            <el-button v-if="row.name" link type="primary" :disabled="deleting || switchingDepartments.has(rowKey(row))"
+              @click="openEditor(row)">编辑</el-button>
+            <el-button link type="danger" :disabled="deleting || switchingDepartments.has(rowKey(row))"
+              @click="remove(row)">删除</el-button>
           </div>
           <span v-else class="unavailable-action">—</span>
         </template>
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="addOpen" :title="editing ? '编辑组织督办人' : '新增组织督办人'" width="min(520px, 94vw)" append-to-body
-      :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving">
-      <el-alert v-if="saveError" :title="saveError" type="error" :closable="false" />
-      <el-form label-position="top" @submit.prevent="editing ? saveEdit() : add()">
-        <el-form-item label="督办部门" required>
-          <el-select v-model="selectedDepartment" filterable :disabled="saving || editing"
-            placeholder="选择被督办的部门" style="width: 100%">
+    <el-dialog v-model="editorOpen" class="ppt-dialog department-settings-dialog"
+      :title="editing ? '编辑部门配置' : '新增部门配置'" width="min(760px, 94vw)" append-to-body destroy-on-close
+      :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving"
+      @closed="editorRequest++; sourceRequest++; searchId++">
+      <el-form id="ppt-department-settings-form" label-position="top" :disabled="saving" @submit.prevent="save">
+        <el-alert v-if="saveError" :title="saveError" type="error" :closable="false" />
+        <el-form-item label="材料类型" required>
+          <el-select v-model="selectedType" filterable :disabled="editing" placeholder="请选择材料类型" @change="loadEditor">
+            <el-option v-for="name in typeOptions" :key="name" :label="name" :value="name" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="部门" required>
+          <el-select v-model="selectedDepartment" filterable :disabled="editing" placeholder="选择部门" @change="loadEditor">
+            <el-option v-if="editing && !editableDepartments.includes(selectedDepartment)" :value="selectedDepartment" :label="selectedDepartment" />
             <el-option v-for="name in editableDepartments" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
-        <el-form-item label="组织督办人" required :error="searchError">
+        <el-form-item label="组织督办人" :error="searchError">
           <el-select v-model="selected" multiple filterable remote :reserve-keyword="false" :remote-method="search"
-            :loading="searching" :disabled="saving"
-            placeholder="输入姓名或统一认证号搜索" style="width: 100%">
-            <el-option v-for="person in options" :key="person.userId" :value="person.userId"
-              :label="personLabel(person)" />
+            :loading="searching" :disabled="!selectedType || !selectedDepartment || editorLoading || !editableDepartments.includes(selectedDepartment)"
+            placeholder="输入姓名或统一认证号搜索">
+            <el-option v-for="person in personOptions" :key="person.userId" :value="person.userId" :label="personLabel(person)" />
           </el-select>
         </el-form-item>
+        <PptInlineIgnoreRules v-model="draftRules" :key="JSON.stringify([selectedType, selectedDepartment])"
+          @update:model-value="custom = true"
+          :state="ruleState" :readonly="!rulesEditable" editable-values
+          :empty-text="!selectedDepartment || !selectedType ? '选择材料类型和部门后可配置忽略规则。'
+            : hasDepartmentRules ? '当前部门的忽略规则为空。' : '当前材料类型暂无忽略规则。'">
+          <template #description>
+            <small v-if="selectedDepartment && selectedType && ruleState === 'ready'">
+              {{ hasDepartmentRules ? '保存后，这组规则只用于当前部门和材料类型。' : '当前沿用材料类型的规则，修改后可保存为部门规则。' }}
+            </small>
+          </template>
+          <el-button v-if="ruleState === 'failed'" link type="primary" native-type="button"
+            :disabled="!rulesEditable" @click="loadMaterialRules">重新加载</el-button>
+        </PptInlineIgnoreRules>
       </el-form>
       <template #footer>
-        <el-button :disabled="saving" @click="addOpen = false">取消</el-button>
-        <el-button type="primary" :loading="saving" :disabled="!selected.length || !selectedDepartment"
-          @click="editing ? saveEdit() : add()">保存</el-button>
+        <el-button :disabled="saving" @click="editorOpen = false">取消</el-button>
+        <el-button type="primary" form="ppt-department-settings-form" native-type="submit" :loading="saving"
+          :disabled="!rulesEditable || editorLoading || ruleState === 'loading'">保存</el-button>
       </template>
     </el-dialog>
   </section>
@@ -262,6 +336,11 @@ onMounted(load);
 .supervisor-settings { display: grid; gap: 14px; }
 .supervisor-note { margin: 0; }
 .unavailable-action { color: #64748b; }
-.supervisor-actions { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-.supervisor-actions :deep(.el-button) { margin: 0; flex-shrink: 0; }
+.supervisor-actions, .supervisor-people { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.supervisor-actions :deep(.el-button) { margin: 0; }
+:global(.department-settings-dialog.el-dialog .el-dialog__footer) {
+  padding: 12px var(--ppt-dialog-gutter);
+  border-top: 1px solid #e3eaf4;
+  background: #f5f8fd;
+}
 </style>

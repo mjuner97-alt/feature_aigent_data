@@ -10,6 +10,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -23,11 +24,13 @@ final class PptImportSnapshotWriter {
         this.mapper = mapper;
     }
 
-    int save(long versionId, Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers) {
+    int save(long versionId, Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
+             Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
+             Map<String, Set<Integer>> ignoredPagesByDepartment) {
         persistence.deleteFindings(versionId);
         var slides = persistence.analysisSlides(versionId);
         // 先按关键词长度排序，再将识别来源中的命中按目标部门合并。
-        var departmentMappings = persistence.departments().stream()
+        var departmentMappings = keywordHandlers.keySet().stream()
                 .filter(mapping -> mapping.keyword() != null && !mapping.keyword().isBlank())
                 .sorted(Comparator.comparingInt((PptAnomalyMapper.DepartmentMapping mapping) -> mapping.keyword().length())
                         .reversed().thenComparing(PptAnomalyMapper.DepartmentMapping::keyword))
@@ -45,7 +48,8 @@ final class PptImportSnapshotWriter {
             matchTexts.addAll(read(slide.texts()));
             for (String text : matchTexts) {
                 for (var mapping : departmentMappings) {
-                    if (text.contains(mapping.keyword())) {
+                    if (text.contains(mapping.keyword())
+                            && !ignoredPagesByDepartment.getOrDefault(mapping.department(), Set.of()).contains(slide.pageNo())) {
                         matchesByDepartment.computeIfAbsent(mapping.department(),
                                 ignored -> new Match(text, mapping.keyword(), new LinkedHashSet<>()))
                                 .keywords().add(mapping.keyword());
@@ -55,8 +59,14 @@ final class PptImportSnapshotWriter {
             for (var entry : matchesByDepartment.entrySet()) {
                 String department = entry.getKey();
                 Match match = entry.getValue();
-                var handlers = titleHandlers.stream().filter(handler -> handler.depts().contains(department))
-                        .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
+                var handlers = match.keywords().stream()
+                        .map(keyword -> new PptAnomalyMapper.DepartmentMapping(keyword, department))
+                        .flatMap(mapping -> keywordHandlers.getOrDefault(mapping, List.of()).stream())
+                        .distinct().toList();
+                if (handlers.isEmpty()) {
+                    handlers = titleHandlers.stream().filter(handler -> handler.depts().contains(department))
+                            .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
+                }
                 String fingerprint = fingerprint(slide.title() + "|" + department + "|" + match.keyword() + "|" + match.text());
                 int findingSequence = ++sequence;
                 // 每页每个命中部门生成一条事项，没有匹配经办人的部门保留待分派事项。

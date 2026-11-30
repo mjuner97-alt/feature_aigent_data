@@ -4,7 +4,7 @@ import type { Options } from '@popperjs/core';
 import { listPptTitleHandlerSources, listPptTitleHandlers, type PptPerson } from '../../api/pptAnomaly';
 
 const open = defineModel<boolean>({ required: true });
-const props = defineProps<{ title: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string }>();
+const props = defineProps<{ title: string; materialType?: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string }>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
 const sources = ref<string[]>([]);
 const sourceTitle = ref('');
@@ -31,7 +31,7 @@ const newHandlers = computed(() => [...new Map(sourceHandlers.value
   .filter(person => !props.existingIds.has(person.userId))
   .map(person => [person.userId, person])).values()]);
 
-watch([open, () => props.title], async ([active, target], _, onCleanup) => {
+watch([open, () => props.title, () => props.materialType], async ([active, target], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
   sources.value = [];
@@ -41,7 +41,7 @@ watch([open, () => props.title], async ([active, target], _, onCleanup) => {
   loadingSources.value = active;
   if (!loadingSources.value) return;
   try {
-    const names = await listPptTitleHandlerSources();
+    const names = await listPptTitleHandlerSources(props.materialType);
     if (current) sources.value = names.filter(name => name !== target);
   } catch {
     if (current) loadError.value = '来源标题加载失败，请重新打开重试。';
@@ -59,7 +59,7 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
   loadError.value = '';
   emit('select');
   try {
-    const people = await listPptTitleHandlers(name);
+    const people = await listPptTitleHandlers(name, props.materialType);
     if (current) sourceHandlers.value = people;
   } catch {
     if (current) loadError.value = '来源经办人加载失败，请重新选择标题。';

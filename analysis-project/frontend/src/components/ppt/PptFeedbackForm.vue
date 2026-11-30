@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 反馈富文本编辑器，处理草稿、截图、表格、历史反馈及提交事件。 */
 
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import type { PptFinding } from '../../types/pptAnomaly';
 import {
   feedbackEdits, feedbackHistory, feedbackAttachmentUrl, feedbackReuseAttachmentUrl, toPptTitleDetails,
@@ -11,15 +11,17 @@ import { cleanFeedbackHtml, decodeFeedback, encodeFeedback, unpackFeedback, type
 import PptFeedbackReuseDialog from './PptFeedbackReuseDialog.vue';
 const props = defineProps<{
   finding: Pick<PptFinding, 'id' | 'title' | 'editable' | 'ownerUserId' | 'status'>;
+  handler: string;
+  label: string;
   draft?: FeedbackDraft;
   saving: boolean;
-  compact?: boolean;
   readOnly?: boolean;
   conflict?: boolean;
   showDetailLinks?: boolean;
 }>();
 const emit = defineEmits<{ draft: [FeedbackDraft]; save: []; retry: [string] }>();
 const canEdit = computed(() => props.finding.editable && !props.readOnly);
+const fieldId = useId();
 const error = ref('');
 const displayedFeedback = ref<ReturnType<typeof unpackFeedback>>();
 const details = ref<PptTitleDetail[]>([]);
@@ -36,6 +38,7 @@ const historyRows = ref<{
   id: number; changedAt: string; changedBy: string; before: HistoryContent | null; after: HistoryContent;
 }[]>([]);
 const editor = ref<HTMLElement>();
+const editorEmpty = ref(true);
 const reuseOpen = ref(false);
 const reuseHasContent = ref(false);
 const reuseApplying = ref(false);
@@ -66,7 +69,7 @@ onBeforeUnmount(() => {
 watch(() => props.finding.id, closeReuse);
 
 // 切换事项时恢复反馈内容，并取消上一事项尚未完成的图片读取。
-watch([editor, () => props.finding], async ([element, finding], _, onCleanup) => {
+watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanup) => {
   if (canEdit.value && !element) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
@@ -75,6 +78,8 @@ watch([editor, () => props.finding], async ([element, finding], _, onCleanup) =>
   editing.value = false;
   error.value = '';
   displayedFeedback.value = undefined;
+  editorEmpty.value = true;
+  element?.replaceChildren();
   details.value = [];
   hadCurrent.value = false;
   baseRevision.value = '';
@@ -82,25 +87,29 @@ watch([editor, () => props.finding], async ([element, finding], _, onCleanup) =>
   try {
     if (element && props.draft) {
       baseRevision.value = props.draft.baseRevision;
-      hadCurrent.value = finding.status === 'CONFIRMED' || finding.status === 'ADJUSTED';
+      hadCurrent.value = true;
       const ids = props.draft.files.map(registerImage);
       element.innerHTML = decodeFeedback(props.draft.explanation, index => images.get(ids[index])?.url ?? null);
+      editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
       return;
     }
-    const history = await feedbackHistory(finding.id, controller.signal);
+    const history = await feedbackHistory(findingId, controller.signal, props.handler);
     if (controller.signal.aborted) return;
     baseRevision.value = history.baseRevision;
     details.value = toPptTitleDetails(history.detailLinks ?? []);
     hadCurrent.value = !!history.current;
     const note: FeedbackNote | null = history.current ?? history.previous;
     if (!note) return;
-    const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(finding.id, name));
+    const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name));
     if (!element) {
       displayedFeedback.value = feedback;
       return;
     }
-    const content = await editableFeedback(feedback, name => feedbackAttachmentUrl(finding.id, name), controller.signal);
-    if (!controller.signal.aborted) element.replaceChildren(content);
+    const content = await editableFeedback(feedback, name => feedbackAttachmentUrl(findingId, name), controller.signal);
+    if (!controller.signal.aborted) {
+      element.replaceChildren(content);
+      editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
+    }
   } catch {
     if (!controller.signal.aborted) {
       loadFailed.value = true;
@@ -215,7 +224,8 @@ function capture() {
     }
     image.dataset.feedbackImage = String(slots.get(id));
   }
-  const explanation = files.length || snapshot.textContent?.trim() || snapshot.querySelector('table') || hadCurrent.value
+  editorEmpty.value = !files.length && !snapshot.textContent?.trim() && !snapshot.querySelector('table');
+  const explanation = !editorEmpty.value || hadCurrent.value
     ? encodeFeedback(snapshot.innerHTML) : '';
   error.value = new TextEncoder().encode(explanation).length > maxBytes
     ? '补充说明过长，请缩减到 16 KB 以内' : '';
@@ -230,7 +240,7 @@ async function openHistory() {
   retryRevision.value = '';
   historyRows.value = [];
   try {
-    const current = props.conflict ? await feedbackHistory(id) : null;
+    const current = props.conflict ? await feedbackHistory(id, undefined, props.handler) : null;
     const edits = await feedbackEdits(id);
     if (props.finding.id !== id) return;
     const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(id, name));
@@ -450,9 +460,9 @@ function insertTable() {
 }
 </script>
 <template>
-  <section class="feedback" :aria-labelledby="`ppt-feedback-label-${finding.id}`">
+  <section class="feedback" :aria-labelledby="fieldId">
     <div class="feedback-heading">
-      <h4 :id="`ppt-feedback-label-${finding.id}`" class="field-label">补充说明：</h4>
+      <h4 :id="fieldId" class="field-label">{{ label ? label + ' ' : '' }}补充说明</h4>
       <div class="feedback-actions">
         <el-button size="small" :disabled="loadingFeedback" @click="openHistory">
           {{ conflict ? '核对最新反馈' : '修改记录' }}
@@ -468,39 +478,45 @@ function insertTable() {
         </template>
       </div>
     </div>
-    <div v-if="displayedFeedback" class="previous-feedback">
+    <div v-if="displayedFeedback?.html || displayedFeedback?.files.length" class="previous-feedback">
       <div class="rich" v-html="displayedFeedback.html" />
       <div v-for="name in displayedFeedback.files" :key="name" class="rich">
         <img :src="feedbackAttachmentUrl(finding.id, name)" alt="反馈截图" loading="lazy" />
       </div>
     </div>
     <template v-if="canEdit">
-      <p v-if="editing" :id="`ppt-feedback-help-${finding.id}`" class="help">支持粘贴 Excel 单元格和图表截图。图片限 PNG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
+      <p v-if="editing" :id="`${fieldId}-help`" class="help">支持粘贴 Excel 单元格和图表截图。图片限 PNG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
       <div class="composer" :class="{ 'composer-editing': editing }">
         <div v-if="editing" class="tools">
           <label class="tool" :class="{ disabled: editorDisabled }">
             插入图片
             <input type="file" accept="image/png,image/jpeg" multiple :disabled="editorDisabled" @change="chooseFiles" />
           </label>
-          <button class="tool" type="button" :disabled="editorDisabled" :aria-expanded="tablePicker" :aria-controls="`ppt-table-size-${finding.id}`" @click="tablePicker = !tablePicker">插入表格</button>
+          <button class="tool" type="button" :disabled="editorDisabled" :aria-expanded="tablePicker" :aria-controls="`${fieldId}-table`" @click="tablePicker = !tablePicker">插入表格</button>
           <template v-if="activeImage">
             <button class="tool" type="button" :disabled="editorDisabled" @click="moveImage">移动图片到光标处</button>
             <button class="tool" type="button" :disabled="editorDisabled" @click="removeImage">移除图片</button>
           </template>
         </div>
-        <div v-if="editing && tablePicker" :id="`ppt-table-size-${finding.id}`" class="tools">
+        <div v-if="editing && tablePicker" :id="`${fieldId}-table`" class="tools">
           <label>行数 <select v-model.number="rows" :disabled="editorDisabled"><option v-for="size in 20" :key="size" :value="size">{{ size }}</option></select></label>
           <label>列数 <select v-model.number="columns" :disabled="editorDisabled"><option v-for="size in 12" :key="size" :value="size">{{ size }}</option></select></label>
           <button class="tool" type="button" :disabled="editorDisabled" @click="insertTable">插入 {{ rows }} × {{ columns }}</button>
         </div>
-        <div ref="editor" class="rich editor" :contenteditable="!editorDisabled" :role="editing ? 'textbox' : undefined" :aria-multiline="editing ? true : undefined" :aria-busy="loadingFeedback" :aria-readonly="editing ? editorDisabled : undefined"
-          :aria-labelledby="`ppt-feedback-label-${finding.id}`" :aria-describedby="editing ? `ppt-feedback-help-${finding.id}` : undefined" :data-placeholder="loadingFeedback ? '正在加载反馈…' : loadFailed ? '' : editing ? '填写处理进展或补充说明' : '暂无补充说明'"
+        <div ref="editor" class="rich editor" :class="{ 'editor-empty': editorEmpty }" :contenteditable="!editorDisabled"
+          role="textbox" aria-multiline="true" :aria-busy="loadingFeedback" :aria-readonly="editorDisabled"
+          :aria-labelledby="fieldId" :aria-describedby="editing ? `${fieldId}-help` : undefined"
+          :data-placeholder="loadingFeedback ? '正在加载反馈…' : loadFailed ? undefined : '待补充说明'"
           @input="rememberCaret(); capture()" @click="selectImage" @keyup="rememberCaret" @mouseup="rememberCaret" @focusout="rememberCaret" @paste="paste" @drop.prevent />
       </div>
       <p v-if="editing && activeImage" class="help">已选中图片。将光标放到目标位置，再点「移动图片到光标处」。</p>
     </template>
-    <span v-else-if="!compact" class="readonly">仅反馈部门成员可以编辑</span>
-    <p v-else-if="!error && !loadingFeedback && !displayedFeedback?.html && !displayedFeedback?.files.length" class="help">暂无补充说明</p>
+    <div v-else-if="!displayedFeedback?.html && !displayedFeedback?.files.length && !error" class="composer">
+      <div class="editor" role="textbox" aria-readonly="true" :aria-labelledby="fieldId" :aria-busy="loadingFeedback">
+        <span v-if="loadingFeedback">正在加载反馈…</span>
+        <span v-else class="feedback-placeholder">待补充说明</span>
+      </div>
+    </div>
     <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :finding-title="finding.title" :has-content="reuseHasContent"
       :applying="reuseApplying" :apply-error="reuseError" @close="closeReuse" @use="usePreviousFeedback" />
     <el-dialog v-model="historyOpen" class="ppt-feedback-history-dialog" title="反馈修改记录"
@@ -559,12 +575,13 @@ function insertTable() {
   gap: 8px;
   font-size: 14px;
 }
-.readonly, .previous-feedback { color: #475467; font-size: 13px; }
+.previous-feedback { color: #475467; font-size: 13px; min-height: 94px; }
 .previous-feedback { border: 1px solid #e3e9f2; border-radius: 6px; background: #f8fafc; }
 .composer { border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; }
 .composer-editing:focus-within { border-color: #2563eb; box-shadow: 0 0 0 2px #dbeafe; }
-.feedback-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.feedback-actions { display: flex; gap: 8px; }
+.feedback-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; }
+.feedback-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.feedback-actions :deep(.el-button + .el-button) { margin-left: 0; }
 :global(.ppt-feedback-history-dialog.el-dialog) {
   --el-dialog-padding-primary: clamp(14px, 2vw, 24px);
   --el-dialog-border-radius: 14px;
@@ -665,9 +682,11 @@ function insertTable() {
 .field-label { margin: 0; font-size: 17px; font-weight: 600; color: #172b49; }
 .feedback-heading .field-label { color: #0000FF; }
 .help { margin: 0 0 4px; font-size: 13px; color: #52627a; }
-.editor { padding: 14px; background: #f8fafc; line-height: 1.65; }
+.editor { position: relative; min-height: 94px; padding: 14px; background: #f8fafc; line-height: 1.65; }
 .composer-editing .editor { min-height: clamp(120px, 24dvh, 200px); background: #fff; }
-.editor:empty::before { content: attr(data-placeholder); color: #667085; pointer-events: none; }
+.editor-empty[data-placeholder]::before { content: attr(data-placeholder); position: absolute; color: #ff0000; pointer-events: none; }
+.editor-empty[aria-busy="true"]::before { color: #667085; }
+.feedback-placeholder { color: #ff0000; }
 .rich :deep(img) { display: block; max-width: 100%; max-height: 320px; object-fit: contain; }
 .composer-editing .editor :deep(img) { cursor: pointer; }
 .editor :deep(img[data-selected]) { outline: 2px solid #2563eb; outline-offset: 2px; }

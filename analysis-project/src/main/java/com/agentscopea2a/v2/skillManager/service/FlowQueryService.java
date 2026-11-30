@@ -400,7 +400,8 @@ public class FlowQueryService {
             FlowReportNaming.value(e, "report_type"),
             FlowReportNaming.value(e, "dev_dept"),
             FlowReportNaming.value(e, "stat_group"),
-            e.getBatchId() == null ? null : e.getFlowName()
+            e.getBatchId() == null ? null : e.getFlowName(),
+            FlowCompletionService.canRerunUnsentAutomaticExecution(e, mapper)
         );
     }
 
@@ -564,7 +565,8 @@ public class FlowQueryService {
         String reportType,
         String departmentName,
         String teamName,
-        String sourceFlowName
+        String sourceFlowName,
+        boolean canRerunUnsent
     ) {
         public ExecutionDto(
             Long id,
@@ -616,7 +618,8 @@ public class FlowQueryService {
                 null,
                 null,
                 null,
-                null
+                null,
+                false
             );
         }
     }

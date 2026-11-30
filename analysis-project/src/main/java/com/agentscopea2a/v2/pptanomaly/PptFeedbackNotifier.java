@@ -168,7 +168,7 @@ public class PptFeedbackNotifier {
         String department = report.department();
         if (!"ANALYZED".equals(persistence.lockVersion(version)) || !persistence.completionReportPending(report.id())) return;
         if (!notificationsAllowed(version)) return;
-        var saved = persistence.reportRecipients(department);
+        var saved = persistence.reportRecipients(department, report.versionId());
         var to = saved == null ? List.<String>of() : configuredRecipients(saved.toJson());
         var analysis = departmentAnalysis(version, department, true);
         if (analysis.findingCount() == 0 || analysis.pendingCount() > 0 || to.isEmpty()) {
@@ -179,7 +179,7 @@ public class PptFeedbackNotifier {
         String label = persistence.noticeMaterial(version).mailLabel();
         String url = link(version, department, baseUrl);
         String subject = reportSubject(label, department, analysis.pendingCount());
-        String body = reportBody(label, department, url, analysis);
+        String body = reportBody(version, label, department, url, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
         if (!notificationsAllowed(version)) return;
@@ -233,7 +233,7 @@ public class PptFeedbackNotifier {
             String body = "<p>您好：</p><p style=\"text-indent:2em;\">您被指定为一条事项的经办人（责任部门："
                     + HtmlUtils.htmlEscape(department == null ? "未归属" : department)
                     + "，原经办人：" + HtmlUtils.htmlEscape(previousLabel) + "）。"
-                    + action + "</p>" + feedbackFooter(department);
+                    + action + "</p>" + feedbackFooter(notice.versionId(), department);
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
                     to, "METRIC", cc);
@@ -337,7 +337,7 @@ public class PptFeedbackNotifier {
                 if (current.isEmpty()) return;
                 var material = persistence.noticeMaterial(first.versionId());
                 boolean firstVersion = material.versionNo() == 1;
-                String subject = automaticSubject(material);
+                String subject = initialNoticeSubject(material);
                 String department = departmentOf(first);
                 String url = link(first.versionId(), department, notificationBaseUrl);
                 var analysis = departmentAnalysis(first.versionId(), department, false);
@@ -348,7 +348,7 @@ public class PptFeedbackNotifier {
                         + "关注事项共" + analysis.findingCount() + "项，请于" + deadline
                         + "内<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>反馈分析结果。"
                         + (firstVersion ? "" : "如已完成分析，请确认本次材料变更是否需要调整反馈内容。")
-                        + "</p>" + analysis.attachedTable() + feedbackFooter(department);
+                        + "</p>" + analysis.attachedTable() + feedbackFooter(first.versionId(), department);
                 List<PptAnomalyMapper.FeedbackNotice> firstTime = new ArrayList<>();
                 for (var notice : current) {
                     if (persistence.recordSimulatedNotice(notice, subject, body, null) > 0) {
@@ -389,7 +389,7 @@ public class PptFeedbackNotifier {
         var first = group.get(0);
         // 同一经办人可能负责多条事项，发送前将接收人认证号去重。
         List<String> recipients = group.stream().map(PptAnomalyMapper.FeedbackNotice::recipient).distinct().toList();
-        List<String> cc = supervisors(departmentOf(first), recipients);
+        List<String> cc = supervisors(first.versionId(), departmentOf(first), recipients);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, first.versionId(), "SUCCESS", sentAt, recipients, "METRIC", cc);
         var request = sender.prepareRendered(payload);
@@ -400,23 +400,22 @@ public class PptFeedbackNotifier {
                 recipientJson(recipients), recipientJson(cc), "SYSTEM");
     }
 
-    private List<String> supervisors(String department, List<String> recipients) {
-        var config = persistence.feedbackSupervisorConfig(false);
-        if (config == null) return List.of();
+    private List<String> supervisors(long versionId, String department, List<String> recipients) {
+        String scoped = persistence.scopedSupervisorIds(versionId, department);
+        if (scoped == null) return List.of();
         try {
-            return PptAnomalyService.readSupervisorDepartments(json, config.departmentAssignments()).entrySet().stream()
-                    .filter(entry -> entry.getValue().contains(department) && !recipients.contains(entry.getKey()))
-                    .map(Map.Entry::getKey).toList();
-        } catch (IllegalStateException e) {
-            log.warn("无法读取反馈督办部门，邮件仅发送给经办人", e);
+            List<String> ids = json.readValue(scoped, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+            return ids.stream().filter(id -> !recipients.contains(id)).toList();
+        } catch (java.io.IOException e) {
+            log.warn("无法读取材料类型督办人名单，邮件仅发送给经办人", e);
             return List.of();
         }
     }
 
-    private String feedbackFooter(String department) {
+    private String feedbackFooter(long versionId, String department) {
         String address = HtmlUtils.htmlEscape(AgentToolConstant.PPT_FEEDBACK_DETAIL_URL);
         String details = "<p>明细地址：<a href=\"" + address + "\">" + address + "</a></p>";
-        var ids = supervisors(department, List.of());
+        var ids = supervisors(versionId, department, List.of());
         if (ids.isEmpty()) return details;
         Map<String, String> names = new LinkedHashMap<>();
         for (var person : people.selectByUserIds(ids)) {
@@ -435,6 +434,15 @@ public class PptFeedbackNotifier {
 
     private static int weekMinute(LocalDateTime time) {
         return (time.getDayOfWeek().getValue() - 1) * 1440 + time.getHour() * 60 + time.getMinute();
+    }
+
+    static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material) {
+        String subject = automaticSubject(material);
+        String stage = material.versionName();
+        if (material.versionNo() >= 2 && ("初稿".equals(stage) || "终稿".equals(stage))) {
+            return "【" + stage + "材料更新】" + subject;
+        }
+        return subject;
     }
 
     private static String automaticSubject(PptAnomalyMapper.NoticeMaterial material) {
@@ -485,7 +493,7 @@ public class PptFeedbackNotifier {
         group.forEach(item -> findings.putIfAbsent(item.findingId(), item));
         List<Long> ids = List.copyOf(findings.keySet());
         var to = group.stream().map(PptAnomalyMapper.FeedbackReminder::recipient).distinct().toList();
-        var cc = supervisors(department, to);
+        var cc = supervisors(version, department, to);
         String url = link(version, department, baseUrl);
         String subject = "【催复，存在" + ids.size() + "项待分析反馈】" + automaticSubject(material);
         var now = LocalDateTime.now(CHINA);
@@ -509,7 +517,7 @@ public class PptFeedbackNotifier {
         String url = link(versionId, department, requestBaseUrl());
         var analysis = departmentAnalysis(versionId, department, true);
         String subject = reportSubject(materialLabel, department, analysis.pendingCount());
-        String body = reportBody(materialLabel, department, url, analysis);
+        String body = reportBody(versionId, materialLabel, department, url, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
         transaction.executeWithoutResult(status -> {
@@ -535,11 +543,11 @@ public class PptFeedbackNotifier {
         return prefix + "《" + materialLabel + "》-" + department;
     }
 
-    private String reportBody(String materialLabel, String department, String url, DepartmentAnalysis analysis) {
+    private String reportBody(long version, String materialLabel, String department, String url, DepartmentAnalysis analysis) {
         return "<p>各位好：</p><p style=\"text-indent:2em;\">《" + HtmlUtils.htmlEscape(materialLabel)
                 + "》材料分析如下，本期材料涉及到部门关注事项共" + analysis.findingCount()
                 + "项，请<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>参阅。</p>"
-                + analysis.attachedTable() + feedbackFooter(department);
+                + analysis.attachedTable() + feedbackFooter(version, department);
     }
 
     String reminderBody(long version, String department, int pending, String url,
@@ -550,7 +558,7 @@ public class PptFeedbackNotifier {
                 + "内<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>反馈分析结果，截至目前"
                 + (now.isAfter(deadline) ? "（已逾期）" : "")
                 + "，仍存在" + pending + "项待分析反馈，请尽快处理。</p>"
-                + analysis.table() + feedbackFooter(department);
+                + analysis.table() + feedbackFooter(version, department);
     }
 
     private DepartmentAnalysis departmentAnalysis(long version, String department, boolean hideCompletedPendingColumn) {

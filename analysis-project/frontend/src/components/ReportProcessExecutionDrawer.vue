@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import SkillFlowExecutionNotificationModal from './SkillFlowExecutionNotificationModal.vue';
 import { useRouter } from 'vue-router';
 import { ElMessageBox } from 'element-plus';
-import { getSkillFlowExecution, getSkillFlowExecutionMetrics, getSkillFlowExecutionNodes, getSkillFlowExecutionNotifications, getSkillFlowExecutionReportUrl, getSkillFlowNodeReportUrl, retrySkillFlowSummary, retrySkillFlowNode, retrySkillFlowFailedNodes, cancelSkillFlowExecution } from '../api/skillFlow';
+import { getSkillFlowExecution, getSkillFlowExecutionMetrics, getSkillFlowExecutionNodes, getSkillFlowExecutionNotifications, getSkillFlowExecutionReportUrl, getSkillFlowNodeReportUrl, retrySkillFlowSummary, retrySkillFlowNode, retrySkillFlowFailedNodes, rerunUnsentSkillFlowExecution, cancelSkillFlowExecution } from '../api/skillFlow';
 import type { SkillFlowExecution, SkillFlowNodeExecution } from '../types/skillFlow';
 import { currentUserId, batchUserNames } from '../api/skill';
 import { formatDuration } from '../utils/flowDuration.js';
@@ -121,6 +121,30 @@ async function load(silent = false) {
 async function notificationSent() { await load(); emit('changed'); }
 async function retrySummary() { if (!props.executionId) return; retrying.value = 'summary'; summaryActionError.value = ''; try { await retrySkillFlowSummary(props.executionId); await load(); emit('changed'); } catch (e) { summaryActionError.value = e instanceof Error ? e.message : '重新生成汇总失败'; } finally { retrying.value = null; } }
 async function retryNode(node: SkillFlowNodeExecution) { if (!props.executionId || !node.id) return; retrying.value = `node-${node.id}`; try { await retrySkillFlowNode(props.executionId, node.id); node.errorMessage = null; node.errorCode = null; await load(); emit('changed'); } catch (e) { error.value = e instanceof Error ? e.message : '重试节点失败'; } finally { retrying.value = null; } }
+async function rerunUnsent() {
+  const executionId = props.executionId;
+  if (!executionId || retrying.value || !execution.value?.canRerunUnsent) return;
+  retrying.value = 'unsent';
+  try {
+    try {
+      await ElMessageBox.confirm('将按原执行参数重跑全部节点并重新生成报告。确定继续吗？', '重跑本次执行', {
+        confirmButtonText: '重跑',
+        cancelButtonText: '返回',
+        type: 'warning',
+      });
+    } catch {
+      return;
+    }
+    if (props.executionId !== executionId) return;
+    await rerunUnsentSkillFlowExecution(executionId);
+    await load();
+    emit('changed');
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '重跑任务失败';
+  } finally {
+    retrying.value = null;
+  }
+}
 async function retryFailedNodes() { if (!props.executionId) return; retrying.value = 'failed-nodes'; try { await retrySkillFlowFailedNodes(props.executionId); await load(); emit('changed'); } catch (e) { error.value = e instanceof Error ? e.message : '重试失败节点失败'; } finally { retrying.value = null; } }
 async function cancelExecution() {
   if (!props.executionId) return;
@@ -157,7 +181,7 @@ onUnmounted(stopPolling);
           <div v-if="loading" class="empty">加载中…</div>
           <div v-else-if="error" class="error">{{ error }}</div>
           <template v-else-if="execution">
-            <section class="summary"><div><span>状态</span><strong class="status" :class="statusClass(execution.status)">{{ statusText(execution.status) }}</strong><button v-if="cancellable" class="btn-link cancel-action" :disabled="cancelling" @click="cancelExecution">{{ cancelling ? '终止中…' : '终止任务' }}</button><button v-if="isOwner && execution.reportPath && ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'].includes(execution.status)" class="btn-link" @click="notificationOpen = true">发送通知</button></div><div v-if="shouldShowMetricReadiness(execution.triggerType)"><span>指标</span><strong>{{ execution.readyMetricCount }} / {{ execution.requiredMetricCount }} 已就绪</strong></div><div><span>节点</span><strong>{{ execution.completedNodeCount ?? 0 }} / {{ execution.totalNodeCount ?? execution.nodes?.length ?? 0 }} 已完成</strong></div></section>
+            <section class="summary"><div><span>状态</span><strong class="status" :class="statusClass(execution.status)">{{ statusText(execution.status) }}</strong><button v-if="cancellable" class="btn-link cancel-action" :disabled="cancelling" @click="cancelExecution">{{ cancelling ? '终止中…' : '终止任务' }}</button><button v-if="isOwner && execution.canRerunUnsent" class="btn-link" :disabled="!!retrying" @click="rerunUnsent">{{ retrying === 'unsent' ? '重跑中…' : '重跑本次执行' }}</button><button v-if="isOwner && execution.reportPath && ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'].includes(execution.status)" class="btn-link" @click="notificationOpen = true">发送通知</button></div><div v-if="shouldShowMetricReadiness(execution.triggerType)"><span>指标</span><strong>{{ execution.readyMetricCount }} / {{ execution.requiredMetricCount }} 已就绪</strong></div><div><span>节点</span><strong>{{ execution.completedNodeCount ?? 0 }} / {{ execution.totalNodeCount ?? execution.nodes?.length ?? 0 }} 已完成</strong></div></section>
             <section class="summary">
               <div><span>触发人</span><strong>{{ execution.triggerUserName && execution.triggerUserId ? `${execution.triggerUserName}(${execution.triggerUserId})` : execution.triggerUserName || execution.triggerUserId || '-' }}</strong></div>
               <div><span>发起时间</span><strong>{{ formatTime(execution.createdAt) }}</strong></div>

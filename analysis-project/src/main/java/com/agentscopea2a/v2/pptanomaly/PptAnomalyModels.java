@@ -25,7 +25,10 @@ public final class PptAnomalyModels {
     public record Slide(long id, int pageNo, String title, String imageUrl, String renderStatus,
                         String recognitionType) {}
     /** 用户提交的反馈判断及说明内容。 */
-    public record FeedbackRequest(String judgement, String explanation, String baseRevision) {
+    public record FeedbackRequest(String judgement, String explanation, String baseRevision, String handler) {
+        public FeedbackRequest(String judgement, String explanation, String baseRevision) {
+            this(judgement, explanation, baseRevision, null);
+        }
         public FeedbackRequest(String judgement, String explanation) {
             this(judgement, explanation, null);
         }

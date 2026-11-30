@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,9 +44,13 @@ import java.util.Set;
 public class PptKeywordConfigController {
     private static final Set<String> KINDS = Set.of("material-type", "department", "scope", "section", "contact");
     private static final Set<String> MODES = PptAnomalyService.CONFIGURABLE_PAGE_MODES;
-    private static final String KEYWORD_HEADER = "匹配关键词";
+    private static final String KEYWORD_HEADER = "匹配关键字";
+    private static final String LEGACY_KEYWORD_HEADER = "匹配关键词";
     private static final String DEPARTMENT_HEADER = "部门";
+    private static final String HANDLER_IDS_HEADER = "经办人统一认证号";
+    private static final int HANDLER_ID_LIMIT = 128;
     private static final int CONFIG_NAME_LIMIT = 512;
+    private static final String MATERIAL_TYPE_IN_USE = "该材料类型仍被部门关键字引用。请到「部门关键字配置」调整关联后再删除。";
     private static final int CONFIG_TARGET_LIMIT = 2048;
     private final PptAnomalyMapper persistence;
     private final DeveloperPlPersonInfoMapper people;
@@ -69,9 +74,13 @@ public class PptKeywordConfigController {
 
     /** 配置记录及其识别范围参数和维护时间。 */
     public record Entry(Long id, String name, String target, Double upperLimitRatio, Integer firstRow, Integer lastRow,
-                        LocalDateTime createdAt, LocalDateTime updatedAt) {
-        /** 构造配置记录，兼容包含或省略维护时间的输入。 */
-        @AutomapConstructor public Entry {}
+                        LocalDateTime createdAt, LocalDateTime updatedAt, List<String> handlerUserIds,
+                        List<String> materialTypes) {
+        @AutomapConstructor
+        public Entry(Long id, String name, String target, Double upperLimitRatio, Integer firstRow, Integer lastRow,
+                     LocalDateTime createdAt, LocalDateTime updatedAt) {
+            this(id, name, target, upperLimitRatio, firstRow, lastRow, createdAt, updatedAt, null, null);
+        }
         /** 构造配置记录，兼容包含或省略维护时间的输入。 */
         public Entry(Long id, String name, String target, Double upperLimitRatio, Integer firstRow, Integer lastRow) {
             this(id, name, target, upperLimitRatio, firstRow, lastRow, null, null);
@@ -79,9 +88,10 @@ public class PptKeywordConfigController {
     }
     /** 配置记录的分页结果。 */
     public record Page(List<Entry> items, long total, List<PptAnomalyMapper.MaterialReminderSettings> reminderSettings,
-                       Map<Long, List<PptAnomalyMapper.ReminderWindow>> reminderWindows) {}
+                       Map<Long, List<PptAnomalyMapper.ReminderWindow>> reminderWindows,
+                       Map<Long, List<Handler>> departmentHandlers) {}
     /** 标题及其板块、解析模式和联系人组合信息。 */
-    public record TitleRow(String name, Entry section, Entry scope, Entry contact, String ownerName) {}
+    public record TitleRow(String name, Entry section, Entry scope, Entry contact, String ownerName, String materialType) {}
     /** 标题配置的分页查询结果。 */
     public record TitlePage(List<TitleRow> items, long total) {}
 
@@ -96,7 +106,7 @@ public class PptKeywordConfigController {
     /** 标题名称、板块、解析规则及联系人维护请求。 */
     public record TitleEdit(String originalName, String name, String section, String scope, String owner,
                             Double upperLimitRatio, Integer firstRow, Integer lastRow, List<String> handlerUserIds,
-                            List<PptScanRule> scanRules) {}
+                            List<PptScanRule> scanRules, String materialType) {}
     public record RecognitionSettings(String scope, Double upperLimitRatio, Integer firstRow, Integer lastRow,
                                       List<PptScanRule> scanRules) {}
     /** 经办人的部门、姓名及认证号展示数据。 */
@@ -108,9 +118,10 @@ public class PptKeywordConfigController {
 
     /** 读取已配置标题的扫描规则，供查看和编辑页面使用。 */
     @GetMapping("/scan-rules")
-    public List<PptScanRule> scanRules(@RequestParam String title) {
-        requireConfiguredTitle(title);
-        return rulesForTitle(title);
+    public List<PptScanRule> scanRules(@RequestParam(defaultValue = "") String materialType, @RequestParam String title) {
+        long typeId = scopeId(materialType);
+        requireConfiguredTitle(title, typeId);
+        return rulesForTitle(title, typeId);
     }
 
     public record ReminderSettings(boolean enabled, String cutoff, int intervalMinutes, Integer weeklyStartMinute,
@@ -242,12 +253,167 @@ public class PptKeywordConfigController {
         service.replaceMaterialIgnoreRules(materialType, rules);
     }
 
+    public record DepartmentIgnoreSettings(boolean custom, List<PptAnomalyMapper.DepartmentIgnoreRule> rules) {}
+    public record DepartmentSettings(List<String> supervisorIds, DepartmentIgnoreSettings ignoreSettings) {}
+    public record DepartmentPreferences(List<String> customRules, List<String> keywordHandlers) {}
+    public record KeywordHandlerSwitch(boolean enabled) {}
+
+    @GetMapping("/departments/preferences")
+    public DepartmentPreferences departmentPreferences() {
+        return new DepartmentPreferences(persistence.departmentIgnoreRuleOverrides(), persistence.keywordHandlerDepartments());
+    }
+
+    @PatchMapping("/departments/keyword-handlers")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void setDepartmentKeywordHandlers(@RequestParam String department, @RequestBody KeywordHandlerSwitch setting,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        if (setting.enabled()) persistence.enableDepartmentKeywordHandlers(name);
+        else persistence.disableDepartmentKeywordHandlers(name);
+    }
+
+    @PutMapping("/departments/settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void saveDepartmentSettings(@RequestParam String department, @RequestBody DepartmentSettings settings,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        var selected = PptAnomalyController.recipientIds(settings.supervisorIds());
+        if (!selected.isEmpty() && !service.configDirectoryDepartments().contains(name)) {
+            throw bad("督办部门必须是人员台账中的部门");
+        }
+        service.replaceFeedbackSupervisors(selected, List.of(name), editor);
+        replaceDepartmentIgnoreRules(name, settings.ignoreSettings());
+    }
+
+    @DeleteMapping("/departments/settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void deleteDepartmentSettings(@RequestParam String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        service.replaceFeedbackSupervisors(List.of(), List.of(name), editor);
+        persistence.deleteDepartmentIgnoreRules(name);
+        persistence.disableDepartmentKeywordHandlers(name);
+    }
+
+    public record ScopedDepartmentSettings(String materialType, String department,
+            List<PptAnomalyService.DirectoryPerson> supervisors, DepartmentIgnoreSettings ignoreSettings, boolean keywordHandlers) {}
+
+    @GetMapping("/departments/material-settings")
+    public List<ScopedDepartmentSettings> scopedDepartmentSettings() {
+        return service.scopedDepartmentSettings();
+    }
+
+    @PutMapping("/departments/material-settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void saveScopedDepartmentSettings(@RequestParam String materialType, @RequestParam String department,
+            @RequestBody DepartmentSettings settings,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        var ids = PptAnomalyController.recipientIds(settings.supervisorIds());
+        if (!ids.isEmpty() && !service.configDirectoryDepartments().contains(name)) {
+            throw bad("督办部门必须是人员台账中的部门");
+        }
+        if (!service.ledgerPeople(ids).keySet().containsAll(ids)) throw bad("请选择人员台账中的督办人");
+        var rules = normalizeDepartmentIgnoreRules(name, settings.ignoreSettings());
+        service.saveScopedDepartmentSettings(typeId, name, ids, settings.ignoreSettings().custom(), rules,
+                false);
+    }
+
+    @PatchMapping("/departments/material-settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void switchScopedDepartmentKeywordHandlers(@RequestParam String materialType, @RequestParam String department,
+            @RequestBody KeywordHandlerSwitch setting,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        requireRow(persistence.switchScopedDepartmentKeywordHandlers(typeId, name, setting.enabled()));
+    }
+
+    @DeleteMapping("/departments/material-settings")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void deleteScopedDepartmentSettings(@RequestParam String materialType, @RequestParam String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        requireRow(persistence.deleteScopedDepartmentSettings(typeId, name));
+    }
+
+    private String lockDepartmentSettings(String department, String editor) {
+        String name = required(department, CONFIG_NAME_LIMIT);
+        // 与督办人编辑共用配置行锁，保证部门权限校验和写入使用同一版本的督办关系。
+        persistence.feedbackSupervisorConfig(true);
+        service.configDepartmentAccess(editor).requireMaintenance(name);
+        return name;
+    }
+
+    @GetMapping("/departments/ignore-rules")
+    public DepartmentIgnoreSettings departmentIgnoreRules(@RequestParam String department) {
+        var configured = persistence.departmentIgnoreRules(List.of(required(department, CONFIG_NAME_LIMIT)));
+        return new DepartmentIgnoreSettings(!configured.isEmpty(), configured.stream()
+                .filter(rule -> !"OVERRIDE".equals(rule.ruleType())).toList());
+    }
+
+    @PutMapping("/departments/ignore-rules")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void saveDepartmentIgnoreRules(@RequestParam String department,
+            @RequestBody DepartmentIgnoreSettings settings,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        replaceDepartmentIgnoreRules(lockDepartmentSettings(department, editor), settings);
+    }
+
+    private void replaceDepartmentIgnoreRules(String name, DepartmentIgnoreSettings settings) {
+        var normalized = normalizeDepartmentIgnoreRules(name, settings);
+        persistence.deleteDepartmentIgnoreRules(name);
+        if (settings.custom() && normalized.isEmpty()) {
+            persistence.insertDepartmentIgnoreRule(new PptAnomalyMapper.DepartmentIgnoreRule(name, "OVERRIDE", "CUSTOM", "PAGE", false));
+        }
+        normalized.forEach(persistence::insertDepartmentIgnoreRule);
+    }
+
+    private List<PptAnomalyMapper.DepartmentIgnoreRule> normalizeDepartmentIgnoreRules(String name, DepartmentIgnoreSettings settings) {
+        if (settings == null) throw bad("请填写部门忽略规则配置");
+        var rules = settings.custom() && settings.rules() != null ? settings.rules() : List.<PptAnomalyMapper.DepartmentIgnoreRule>of();
+        var normalized = rules.stream().map(rule -> {
+            if (rule == null) throw bad("请填写有效的部门忽略规则");
+            String value = required(rule.ruleValue(), CONFIG_NAME_LIMIT);
+            if ("KEYWORD".equals(rule.ruleType()) && "PAGE".equals(rule.ruleScope())) {
+                return new PptAnomalyMapper.DepartmentIgnoreRule(name, "KEYWORD", value, "PAGE", rule.enabled());
+            }
+            if ("CHAPTER".equals(rule.ruleType())
+                    && ("SECTION".equals(rule.ruleScope()) || "PAGE".equals(rule.ruleScope()))) {
+                try {
+                    int chapter = Integer.parseInt(value);
+                    if (chapter > 0) {
+                        return new PptAnomalyMapper.DepartmentIgnoreRule(name, "CHAPTER", String.valueOf(chapter),
+                                rule.ruleScope(), rule.enabled());
+                    }
+                } catch (NumberFormatException ignored) {
+                    // 使用统一的章节编号错误提示。
+                }
+                throw bad("章节编号须为正整数");
+            }
+            throw bad("请选择关键字跳过整页或章节编号跳过整章");
+        }).toList();
+        if (normalized.stream().map(rule -> List.of(rule.ruleType(), rule.ruleValue(), rule.ruleScope())).distinct().count()
+                != normalized.size()) throw bad("部门忽略规则重复");
+        return normalized;
+    }
+
     /** 读取核对页标题的识别设置，未配置的标题从整页识别开始。 */
     @GetMapping("/recognition-settings")
-    public RecognitionSettings recognitionSettings(@RequestParam String title) {
+    public RecognitionSettings recognitionSettings(@RequestParam(defaultValue = "") String materialType, @RequestParam String title) {
+        long typeId = scopeId(materialType);
         String name = required(title, CONFIG_NAME_LIMIT);
-        Entry scope = entriesByName("scope").get(name);
-        var rules = rulesForTitle(name);
+        Entry scope = scopedEntries("scope", typeId).get(name);
+        var rules = rulesForTitle(name, typeId);
         return scope == null || !MODES.contains(scope.target()) ? new RecognitionSettings("FULL", null, null, null, rules)
                 : new RecognitionSettings(scope.target(), scope.upperLimitRatio(), scope.firstRow(), scope.lastRow(), rules);
     }
@@ -256,37 +422,39 @@ public class PptKeywordConfigController {
     @PutMapping("/recognition-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void saveRecognitionSettings(@RequestParam String title, @RequestBody RecognitionSettings body,
+    public void saveRecognitionSettings(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestBody RecognitionSettings body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         service.requireBoardAndTitleMaintenance(editor);
+        long typeId = editScopeId(materialType, false);
         String name = required(title, CONFIG_NAME_LIMIT);
         var rules = validateScanRules(name, body.scanRules());
-        persistence.lockConfiguredTitle(name);
-        Entry scope = entriesByName("scope").get(name);
-        save("scope", scope == null ? null : scope.id(), new Entry(null, name, body.scope(),
+        persistence.lockConfiguredTitle(name, typeId);
+        Entry scope = scopedEntries("scope", typeId).get(name);
+        saveScoped(typeId, "scope", scope == null ? null : scope.id(), new Entry(null, name, body.scope(),
                 body.upperLimitRatio(), body.firstRow(), body.lastRow()));
-        replaceScanRules(name, rules);
+        replaceScanRules(name, rules, typeId);
     }
 
-    private List<PptScanRule> rulesForTitle(String title) {
-        return PptScanRule.forTitle(persistence.scanRules(), title, true);
+    private List<PptScanRule> rulesForTitle(String title, long typeId) {
+        return PptScanRule.forTitle(persistence.scanRules(typeId), title, true);
     }
 
     /** 校验维护权限并整体替换标题的扫描规则。 */
     @PutMapping("/scan-rules")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void saveScanRules(@RequestParam String title, @RequestBody List<PptScanRule> rules,
+    public void saveScanRules(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestBody List<PptScanRule> rules,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
         // 锁住标题后再替换规则，使校验和保存对应同一条标题配置。
-        requireRow(persistence.lockConfiguredTitle(title).size());
-        replaceScanRules(title, validateScanRules(title, rules));
+        requireRow(persistence.lockConfiguredTitle(title, typeId).size());
+        replaceScanRules(title, validateScanRules(title, rules), typeId);
     }
 
-    private void replaceScanRules(String title, List<PptScanRule> rules) {
-        persistence.deleteScanRules(title);
-        rules.forEach(persistence::insertScanRule);
+    private void replaceScanRules(String title, List<PptScanRule> rules, long typeId) {
+        persistence.deleteScanRules(title, typeId);
+        rules.forEach(rule -> persistence.insertScanRule(rule, typeId));
     }
 
     private static List<PptScanRule> validateScanRules(String title, List<PptScanRule> rules) {
@@ -302,7 +470,7 @@ public class PptKeywordConfigController {
             String key = keywords.lines().map(String::strip).filter(v -> !v.isEmpty())
                     .map(v -> v.replaceAll("[\\p{javaWhitespace}\\p{Zs}]+", "").toLowerCase(Locale.ROOT))
                     .distinct().sorted().collect(java.util.stream.Collectors.joining("\n"));
-            if (key.isEmpty() || !conditions.add(key)) throw bad("关键词条件为空或重复");
+            if (key.isEmpty() || !conditions.add(key)) throw bad("关键字条件为空或重复");
             boolean upper = "UPPER_TABLE_ONLY".equals(rule.mode());
             Double ratio = upper ? rule.upperLimitRatio() : null;
             Integer first = upper ? rule.firstRow() : null;
@@ -318,20 +486,22 @@ public class PptKeywordConfigController {
 
     /** 查询指定标题下配置的明细分组及链接。 */
     @GetMapping("/title-details")
-    public List<PptAnomalyMapper.TitleDetailLink> titleDetails(@RequestParam String title) {
-        requireConfiguredTitle(title);
-        return persistence.titleDetailLinks(title);
+    public List<PptAnomalyMapper.TitleDetailLink> titleDetails(@RequestParam(defaultValue = "") String materialType, @RequestParam String title) {
+        long typeId = scopeId(materialType);
+        requireConfiguredTitle(title, typeId);
+        return persistence.titleDetailLinks(title, typeId);
     }
 
     /** 校验维护权限、明细名称和 HTTP 链接后整体保存标题明细配置。 */
     @PutMapping("/title-details")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void saveTitleDetails(@RequestParam String title, @RequestBody List<Detail> details,
+    public void saveTitleDetails(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestBody List<Detail> details,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
-        requireRow(persistence.lockConfiguredTitle(title).size());
-        persistence.deleteTitleDetailLinks(title);
+        requireRow(persistence.lockConfiguredTitle(title, typeId).size());
+        persistence.deleteTitleDetailLinks(title, typeId);
         for (int detailNo = 0; detailNo < details.size(); detailNo++) {
             var detail = details.get(detailNo);
             if (detail == null || detail.links() == null || detail.links().isEmpty()) {
@@ -353,21 +523,22 @@ public class PptKeywordConfigController {
                     throw bad("请填写有效的 HTTP 或 HTTPS 地址");
                 }
                 persistence.insertTitleDetailLink(title, linkNo, new PptAnomalyMapper.TitleDetailLink(
-                        detailNo, detailName, required(link.name(), 255), url));
+                        detailNo, detailName, required(link.name(), 255), url), typeId);
             }
         }
     }
 
     /** 读取标题、部门与经办人的配置关系。 */
     @GetMapping("/title-handlers")
-    public List<Handler> titleHandlers(@RequestParam String title) {
-        requireConfiguredTitle(title);
-        return readTitleHandlers(title);
+    public List<Handler> titleHandlers(@RequestParam(defaultValue = "") String materialType, @RequestParam String title) {
+        long typeId = scopeId(materialType);
+        requireConfiguredTitle(title, typeId);
+        return readTitleHandlers(title, typeId);
     }
 
     /** 读取标题经办配置并补充当前人员姓名。 */
-    private List<Handler> readTitleHandlers(String title) {
-        return persistence.titleHandlers().stream().filter(handler -> title.equals(handler.title()))
+    private List<Handler> readTitleHandlers(String title, long typeId) {
+        return persistence.titleHandlers(typeId).stream().filter(handler -> title.equals(handler.title()))
                 .map(handler -> {
                     var person = service.ledgerPerson(handler.userId());
                     return new Handler(handler.department(), person == null ? handler.userId() : person.name(), handler.userId());
@@ -378,23 +549,24 @@ public class PptKeywordConfigController {
     @PutMapping("/title-handlers")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void saveTitleHandlers(@RequestParam String title, @RequestBody List<String> userIds,
+    public void saveTitleHandlers(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestBody List<String> userIds,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
-        requireRow(persistence.lockConfiguredTitle(title).size());
-        replaceTitleHandlers(title, userIds);
+        requireRow(persistence.lockConfiguredTitle(title, typeId).size());
+        replaceTitleHandlers(title, userIds, typeId);
     }
 
-    private void replaceTitleHandlers(String title, List<String> userIds) {
+    private void replaceTitleHandlers(String title, List<String> userIds, long typeId) {
         var people = userIds.stream().distinct().map(service::ledgerPerson).toList();
         if (people.stream().anyMatch(person -> person == null || person.depts().isEmpty())) {
             throw bad("请选择带有部门的经办人");
         }
         // 默认配置与版本快照隔离，历史事项只能通过版本分派入口调整。
-        persistence.deleteTitleHandlers(title);
+        persistence.deleteTitleHandlers(title, typeId);
         for (var person : people) {
             for (String department : person.depts()) {
-                persistence.insertTitleHandler(title, department, person.userId());
+                persistence.insertTitleHandler(title, department, person.userId(), typeId);
             }
         }
     }
@@ -402,24 +574,26 @@ public class PptKeywordConfigController {
     /** 为标题补充默认经办人，新名单用于后续导入。 */
     @PostMapping("/title-handlers")
     @Transactional(GaussConfig.TX_NAME)
-    public List<Handler> addTitleHandler(@RequestParam String title, @RequestParam String userId,
+    public List<Handler> addTitleHandler(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestParam String userId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
-        requireRow(persistence.lockConfiguredTitle(title).size());
+        requireRow(persistence.lockConfiguredTitle(title, typeId).size());
         var person = service.ledgerPerson(userId);
         if (person == null || person.depts().isEmpty()) throw bad("请选择带有部门的经办人");
-        persistence.deleteTitleHandler(title, person.userId());
+        persistence.deleteTitleHandler(title, person.userId(), typeId);
         for (String department : person.depts()) {
-            persistence.insertTitleHandler(title, department, person.userId());
+            persistence.insertTitleHandler(title, department, person.userId(), typeId);
         }
-        return readTitleHandlers(title);
+        return readTitleHandlers(title, typeId);
     }
 
     @GetMapping("/title-handler-sources")
-    public List<String> titleHandlerSources() {
-        var titles = new java.util.HashSet<>(entriesByName("section").keySet());
-        titles.addAll(entriesByName("scope").keySet());
-        return persistence.titleHandlers().stream().map(PptAnomalyMapper.TitleHandler::title)
+    public List<String> titleHandlerSources(@RequestParam(defaultValue = "") String materialType) {
+        long typeId = scopeId(materialType);
+        var titles = new java.util.HashSet<>(scopedEntries("section", typeId).keySet());
+        titles.addAll(scopedEntries("scope", typeId).keySet());
+        return persistence.titleHandlers(typeId).stream().map(PptAnomalyMapper.TitleHandler::title)
                 .filter(titles::contains).distinct().sorted().toList();
     }
 
@@ -428,37 +602,39 @@ public class PptKeywordConfigController {
     /** 将来源标题的默认经办人追加到当前标题。 */
     @PostMapping("/title-handlers/reuse")
     @Transactional(GaussConfig.TX_NAME)
-    public List<Handler> reuseTitleHandlers(@RequestParam String title, @RequestBody ReuseHandlers body,
+    public List<Handler> reuseTitleHandlers(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestBody ReuseHandlers body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
         String source = required(body.sourceTitle(), 512);
         if (title.equals(source)) throw bad("请选择其他标题");
-        java.util.stream.Stream.of(title, source).sorted().forEach(name -> requireRow(persistence.lockConfiguredTitle(name).size()));
-        var ids = persistence.titleHandlers().stream().filter(handler -> source.equals(handler.title()))
+        java.util.stream.Stream.of(title, source).sorted().forEach(name -> requireRow(persistence.lockConfiguredTitle(name, typeId).size()));
+        var ids = persistence.titleHandlers(typeId).stream().filter(handler -> source.equals(handler.title()))
                 .map(PptAnomalyMapper.TitleHandler::userId).distinct().toList();
         if (ids.isEmpty()) throw bad("来源标题尚未配置经办人");
         for (String id : ids) {
             var person = service.ledgerPerson(id);
             if (person == null || person.depts().isEmpty()) throw bad("来源标题包含无效经办人，请先更新来源配置");
-            for (String department : person.depts()) persistence.insertTitleHandler(title, department, person.userId());
+            for (String department : person.depts()) persistence.insertTitleHandler(title, department, person.userId(), typeId);
         }
-        return readTitleHandlers(title);
+        return readTitleHandlers(title, typeId);
     }
 
     /** 移除指定标题下的默认经办人关系。 */
     @DeleteMapping("/title-handlers")
     @Transactional(GaussConfig.TX_NAME)
-    public List<Handler> removeTitleHandler(@RequestParam String title, @RequestParam String userId,
+    public List<Handler> removeTitleHandler(@RequestParam(defaultValue = "") String materialType, @RequestParam String title, @RequestParam String userId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
-        requireRow(persistence.lockConfiguredTitle(title).size());
-        persistence.deleteTitleHandler(title, required(userId, 255));
-        return readTitleHandlers(title);
+        requireRow(persistence.lockConfiguredTitle(title, typeId).size());
+        persistence.deleteTitleHandler(title, required(userId, 255), typeId);
+        return readTitleHandlers(title, typeId);
     }
 
     /** 校验标题存在于标题归属或解析范围配置中。 */
-    private void requireConfiguredTitle(String title) {
-        if (!entriesByName("section").containsKey(title) && !entriesByName("scope").containsKey(title)) requireRow(0);
+    private void requireConfiguredTitle(String title, long typeId) {
+        if (!scopedEntries("section", typeId).containsKey(title) && !scopedEntries("scope", typeId).containsKey(title)) requireRow(0);
     }
 
     /** 整体维护标题名称、板块、解析范围及关联配置。 */
@@ -468,48 +644,50 @@ public class PptKeywordConfigController {
     public void saveTitle(@RequestBody TitleEdit body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         service.requireBoardAndTitleMaintenance(editor);
+        long typeId = editScopeId(body.materialType(), body.originalName() == null);
         String name = required(body.name(), 512);
         String section = required(body.section(), 512);
         var rules = body.scanRules() == null ? null : validateScanRules(name, body.scanRules());
-        if (!sections().contains(section)) throw bad("请选择已配置的板块");
+        if (!persistence.sections(typeId).contains(section)) throw bad("请选择已配置的板块");
         String original = body.originalName();
-        if (original != null) requireRow(persistence.lockConfiguredTitle(original).size());
-        Entry oldSection = entriesByName("section").get(original == null ? name : original);
-        Entry oldScope = entriesByName("scope").get(original == null ? name : original);
-        if (!name.equals(original) && (entriesByName("section").containsKey(name) || entriesByName("scope").containsKey(name))) {
+        if (original != null) requireRow(persistence.lockConfiguredTitle(original, typeId).size());
+        Entry oldSection = scopedEntries("section", typeId).get(original == null ? name : original);
+        Entry oldScope = scopedEntries("scope", typeId).get(original == null ? name : original);
+        if (!name.equals(original) && (scopedEntries("section", typeId).containsKey(name) || scopedEntries("scope", typeId).containsKey(name))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "已有相同的页面标题");
         }
         if (original != null && oldSection == null && oldScope == null) requireRow(0);
-        save("section", oldSection == null ? null : oldSection.id(), new Entry(null, name, section, null, null, null));
-        save("scope", oldScope == null ? null : oldScope.id(),
+        saveScoped(typeId, "section", oldSection == null ? null : oldSection.id(), new Entry(null, name, section, null, null, null));
+        saveScoped(typeId, "scope", oldScope == null ? null : oldScope.id(),
                 new Entry(null, name, body.scope(), body.upperLimitRatio(), body.firstRow(), body.lastRow()));
         if (original == null) {
-            replaceTitleHandlers(name, body.handlerUserIds() == null ? List.of() : body.handlerUserIds());
+            replaceTitleHandlers(name, body.handlerUserIds() == null ? List.of() : body.handlerUserIds(), typeId);
         } else if (!name.equals(original)) {
-            persistence.renameTitleHandlers(original, name);
-            persistence.renameTitleDetailLinks(original, name);
-            if (rules == null) persistence.renameScanRules(original, name);
-            else persistence.deleteScanRules(original);
+            persistence.renameTitleHandlers(original, name, typeId);
+            persistence.renameTitleDetailLinks(original, name, typeId);
+            if (rules == null) persistence.renameScanRules(original, name, typeId);
+            else persistence.deleteScanRules(original, typeId);
         }
-        if (rules != null) replaceScanRules(name, rules);
+        if (rules != null) replaceScanRules(name, rules, typeId);
     }
 
     /** 删除标题及其解析、经办人和明细链接配置。 */
     @DeleteMapping("/titles")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void deleteTitle(@RequestParam String name,
+    public void deleteTitle(@RequestParam(defaultValue = "") String materialType, @RequestParam String name,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        long typeId = scopeId(materialType);
         service.requireBoardAndTitleMaintenance(editor);
-        requireRow(persistence.lockConfiguredTitle(name).size());
-        Entry section = entriesByName("section").get(name);
-        Entry scope = entriesByName("scope").get(name);
+        requireRow(persistence.lockConfiguredTitle(name, typeId).size());
+        Entry section = scopedEntries("section", typeId).get(name);
+        Entry scope = scopedEntries("scope", typeId).get(name);
         if (section == null && scope == null) requireRow(0);
         if (section != null) requireRow(persistence.deleteConfig("section", section.id()));
         if (scope != null) requireRow(persistence.deleteConfig("scope", scope.id()));
-        persistence.deleteTitleHandlers(name);
-        persistence.deleteTitleDetailLinks(name);
-        persistence.deleteScanRules(name);
+        persistence.deleteTitleHandlers(name, typeId);
+        persistence.deleteTitleDetailLinks(name, typeId);
+        persistence.deleteScanRules(name, typeId);
     }
 
     /** 分页组合标题归属、解析规则及联系人信息。 */
@@ -517,30 +695,61 @@ public class PptKeywordConfigController {
     public TitlePage titles(@RequestParam(defaultValue = "") String keyword,
                             @RequestParam(defaultValue = "") String target,
                             @RequestParam(defaultValue = "1") int page,
-                            @RequestParam(defaultValue = "20") int size) {
+                            @RequestParam(defaultValue = "20") int size,
+                            @RequestParam(defaultValue = "") String materialType) {
         if (page < 1 || size < 1 || size > 100) throw bad("分页参数无效");
-        var sections = entriesByName("section");
-        var scopes = entriesByName("scope");
-        var contacts = entriesByName("contact");
+        String term = keyword.trim().toLowerCase(Locale.ROOT);
+        var matches = configScopes(materialType).entrySet().stream()
+                .flatMap(scope -> titleRows(scope.getValue(), scope.getKey()).stream())
+                .filter(row -> row.name().toLowerCase(Locale.ROOT).contains(term)
+                        || row.section() != null && row.section().target().toLowerCase(Locale.ROOT).contains(term))
+                .filter(row -> target.isEmpty() || target.equals(row.scope() == null || !MODES.contains(row.scope().target())
+                        ? "FULL" : row.scope().target()))
+                .sorted(Comparator.comparing(PptKeywordConfigController::titleUpdatedAt,
+                        Comparator.nullsLast(Comparator.reverseOrder())).thenComparing(TitleRow::name))
+                .toList();
+        return new TitlePage(matches.stream().skip(((long) page - 1) * size).limit(size).toList(), matches.size());
+    }
+
+    private List<TitleRow> titleRows(long typeId, String materialType) {
+        var sections = scopedEntries("section", typeId);
+        var scopes = scopedEntries("scope", typeId);
+        var contacts = scopedEntries("contact", typeId);
         var names = new java.util.LinkedHashSet<>(sections.keySet());
         names.addAll(scopes.keySet());
-        String term = keyword.trim().toLowerCase(Locale.ROOT);
-        var matches = names.stream().map(name -> {
+        return names.stream().map(name -> {
             Entry section = sections.get(name);
             Entry contact = section == null ? null : contacts.get(section.target());
             var owner = contact == null ? null : service.contactGroup(contact.target());
-            return new TitleRow(name, section, scopes.get(name), contact, owner == null ? null : owner.name());
-        }).filter(row -> row.name().toLowerCase(Locale.ROOT).contains(term)
-                || row.section() != null && row.section().target().toLowerCase(Locale.ROOT).contains(term))
-          .filter(row -> target.isEmpty() || target.equals(row.scope() == null || !MODES.contains(row.scope().target())
-                  ? "FULL" : row.scope().target()))
-          .toList();
-        matches = matches.stream()
-                .sorted(Comparator.comparing(PptKeywordConfigController::titleUpdatedAt,
-                        Comparator.nullsLast(Comparator.reverseOrder()))
-                        .thenComparing(TitleRow::name))
-                .toList();
-        return new TitlePage(matches.stream().skip(((long) page - 1) * size).limit(size).toList(), matches.size());
+            return new TitleRow(name, section, scopes.get(name), contact, owner == null ? null : owner.name(), materialType);
+        }).toList();
+    }
+
+    private Map<String, Long> configScopes(String materialType) {
+        if (materialType != null && !materialType.isBlank()) {
+            return Map.of(materialType, scopeId(materialType));
+        }
+        Map<String, Long> scopes = new LinkedHashMap<>();
+        entriesByName("material-type").forEach((name, entry) -> scopes.put(name, entry.id()));
+        if (scopes.isEmpty() || persistence.hasUntypedMaterialBatches()) scopes.put("", 0L);
+        return scopes;
+    }
+
+    private long scopeId(String materialType) {
+        return materialType == null || materialType.isBlank() ? 0 : service.requireMaterialTypeId(materialType);
+    }
+
+    private long editScopeId(String materialType, boolean create) {
+        long typeId = create ? service.requireMaterialTypeId(materialType) : scopeId(materialType);
+        if (typeId != 0 && persistence.lockMaterialTypeName(typeId) == null) throw bad("材料类型不存在");
+        return typeId;
+    }
+
+    private Map<String, Entry> scopedEntries(String kind, long typeId) {
+        if (typeId == 0) return entriesByName(kind);
+        Map<String, Entry> entries = new LinkedHashMap<>();
+        persistence.scopedConfigs(kind, typeId).forEach(entry -> entries.put(entry.name(), entry));
+        return entries;
     }
 
     /** 按名称索引指定类别的配置记录。 */
@@ -554,40 +763,71 @@ public class PptKeywordConfigController {
     @GetMapping("/{kind}")
     public Page list(@PathVariable String kind, @RequestParam(defaultValue = "") String keyword,
                      @RequestParam(defaultValue = "") String target, @RequestParam(defaultValue = "1") int page,
-                     @RequestParam(defaultValue = "20") int size) {
+                     @RequestParam(defaultValue = "20") int size,
+                     @RequestParam(defaultValue = "") String materialType) {
         checkKind(kind);
         if (page < 1 || size < 1 || size > 100) throw bad("分页参数无效");
-        long total = persistence.configCount(kind, keyword, target);
-        var items = persistence.configs(kind, keyword, target, size, ((long) page - 1) * size);
+        String typeFilter = "department".equals(kind) ? materialType.strip() : "";
+        long total = persistence.filteredConfigCount(kind, keyword, target, typeFilter);
+        var items = persistence.filteredConfigs(kind, keyword, target, typeFilter, size, ((long) page - 1) * size);
+        if ("department".equals(kind) && !items.isEmpty()) {
+            var typesByKeyword = new HashMap<Long, List<String>>();
+            for (var type : persistence.departmentKeywordMaterialTypes(items.stream().map(Entry::id).toList())) {
+                typesByKeyword.computeIfAbsent(type.configId(), key -> new ArrayList<>()).add(type.name());
+            }
+            items = items.stream().map(item -> new Entry(item.id(), item.name(), item.target(),
+                    item.upperLimitRatio(), item.firstRow(), item.lastRow(), item.createdAt(), item.updatedAt(),
+                    null, typesByKeyword.getOrDefault(item.id(), List.of()))).toList();
+        }
         var reminderSettings = "material-type".equals(kind) && !items.isEmpty()
                 ? persistence.materialReminderSettings(items.stream().map(Entry::id).toList())
                 : List.<PptAnomalyMapper.MaterialReminderSettings>of();
         return new Page(items, total, reminderSettings,
-                reminderWindows(reminderSettings.stream().map(PptAnomalyMapper.MaterialReminderSettings::id).toList()));
+                reminderWindows(reminderSettings.stream().map(PptAnomalyMapper.MaterialReminderSettings::id).toList()),
+                "department".equals(kind) && !items.isEmpty() ? departmentHandlers(items) : Map.of());
+    }
+
+    private Map<Long, List<Handler>> departmentHandlers(List<Entry> items) {
+        var assignments = persistence.departmentKeywordHandlers(items.stream().map(Entry::id).toList());
+        var directory = service.ledgerPeople(assignments.stream().map(PptAnomalyMapper.DepartmentKeywordHandler::userId).toList());
+        Map<Long, List<Handler>> result = new HashMap<>();
+        for (var assignment : assignments) {
+            var person = directory.get(assignment.userId());
+            result.computeIfAbsent(assignment.configId(), key -> new ArrayList<>()).add(new Handler(
+                    assignment.department(), person == null ? assignment.userId() : person.name(), assignment.userId()));
+        }
+        return result;
     }
 
     /** 查询可选择的正式板块名称。 */
     @GetMapping("/sections")
     public List<String> sections() {
-        return persistence.sections();
+        return persistence.sections(0);
     }
 
     /** 可选板块、默认联系人及关联标题数量。 */
-    public record SectionOption(String name, String owner, String ownerName, long titleCount) {}
+    public record SectionOption(String name, String owner, String ownerName, long titleCount, String materialType) {}
     /** 板块名称、联系人及新增标记。 */
-    public record BoardEdit(String name, String owner, boolean create, String originalName) {}
+    public record BoardEdit(String name, String owner, boolean create, String originalName, String materialType) {}
 
     /** 汇总板块联系人及关联标题数量，供板块配置页面使用。 */
     @GetMapping("/section-options")
-    public List<SectionOption> sectionOptions() {
-        var contacts = entriesByName("contact");
-        var titleCounts = entriesByName("section").values().stream().collect(
+    public List<SectionOption> sectionOptions(@RequestParam(defaultValue = "") String materialType,
+                                               @RequestParam(defaultValue = "false") boolean legacy) {
+        if (legacy) return boardRows(0, "");
+        return configScopes(materialType).entrySet().stream()
+                .flatMap(scope -> boardRows(scope.getValue(), scope.getKey()).stream()).toList();
+    }
+
+    private List<SectionOption> boardRows(long typeId, String materialType) {
+        var contacts = scopedEntries("contact", typeId);
+        var titleCounts = scopedEntries("section", typeId).values().stream().collect(
                 java.util.stream.Collectors.groupingBy(Entry::target, java.util.stream.Collectors.counting()));
-        return sections().stream().map(name -> {
+        return persistence.sections(typeId).stream().map(name -> {
             var contact = contacts.get(name);
             String owner = contact == null ? null : contact.target();
             var person = owner == null ? null : service.contactGroup(owner);
-            return new SectionOption(name, owner, person == null ? null : person.name(), titleCounts.getOrDefault(name, 0L));
+            return new SectionOption(name, owner, person == null ? null : person.name(), titleCounts.getOrDefault(name, 0L), materialType);
         }).toList();
     }
 
@@ -598,28 +838,29 @@ public class PptKeywordConfigController {
     public void saveBoard(@RequestBody BoardEdit body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         service.requireBoardAndTitleMaintenance(editor);
+        long typeId = editScopeId(body.materialType(), body.create());
         String name = required(body.name(), 512);
         if (body.owner() == null || body.owner().isBlank()) throw bad("请选择板块联系人");
         String original = body.create() || body.originalName() == null ? name : required(body.originalName(), 512);
-        var names = sections();
+        var names = persistence.sections(typeId);
         if ((body.create() || !original.equals(name)) && names.contains(name)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已存在");
         }
         if (!body.create() && !names.contains(original)) requireRow(0);
         String owners = service.requireContactGroup(body.owner());
-        var contact = entriesByName("contact").get(original);
+        var contact = scopedEntries("contact", typeId).get(original);
         if (body.create()) {
             try {
-                persistence.createConfig("board", new Entry(null, name, name, null, null, null));
+                persistence.createScopedConfig("board", new Entry(null, name, name, null, null, null), typeId);
             } catch (DuplicateKeyException e) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已存在");
             }
         } else {
-            persistence.ensureBoard(original);
+            persistence.ensureBoard(original, typeId);
             if (!original.equals(name)) {
-                var board = entriesByName("board").get(original);
+                var board = scopedEntries("board", typeId).get(original);
                 requireRow(persistence.updateConfig("board", new Entry(board.id(), name, name, null, null, null)));
-                for (var entry : entriesByName("section").values()) {
+                for (var entry : scopedEntries("section", typeId).values()) {
                     if (original.equals(entry.target())) {
                         requireRow(persistence.updateConfig("section", new Entry(entry.id(), entry.name(), name,
                                 entry.upperLimitRatio(), entry.firstRow(), entry.lastRow())));
@@ -630,23 +871,24 @@ public class PptKeywordConfigController {
                 }
             }
         }
-        save("contact", contact == null ? null : contact.id(), new Entry(null, name, owners, null, null, null));
+        saveScoped(typeId, "contact", contact == null ? null : contact.id(), new Entry(null, name, owners, null, null, null));
     }
 
     /** 删除未关联标题的板块及其默认联系人配置。 */
     @DeleteMapping("/boards")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
-    public void deleteBoard(@RequestParam String name,
+    public void deleteBoard(@RequestParam(defaultValue = "") String materialType, @RequestParam String name,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         service.requireBoardAndTitleMaintenance(editor);
+        long typeId = editScopeId(materialType, false);
         String boardName = required(name, 512);
-        if (!sections().contains(boardName)) requireRow(0);
-        if (entriesByName("section").values().stream().anyMatch(entry -> boardName.equals(entry.target()))) {
+        if (!persistence.sections(typeId).contains(boardName)) requireRow(0);
+        if (scopedEntries("section", typeId).values().stream().anyMatch(entry -> boardName.equals(entry.target()))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "该板块仍有关联标题，请先调整标题所属板块后再删除");
         }
-        var board = entriesByName("board").get(boardName);
-        var contact = entriesByName("contact").get(boardName);
+        var board = scopedEntries("board", typeId).get(boardName);
+        var contact = scopedEntries("contact", typeId).get(boardName);
         if (board != null) requireRow(persistence.deleteConfig("board", board.id()));
         if (contact != null) requireRow(persistence.deleteConfig("contact", contact.id()));
     }
@@ -670,26 +912,28 @@ public class PptKeywordConfigController {
     @GetMapping("/department/template")
     public ResponseEntity<byte[]> departmentTemplate() throws IOException {
         try (var workbook = new XSSFWorkbook(); var output = new ByteArrayOutputStream()) {
-            var sheet = workbook.createSheet("部门关键词");
+            var sheet = workbook.createSheet("部门关键字");
             var textStyle = workbook.createCellStyle();
             textStyle.setDataFormat(workbook.createDataFormat().getFormat("@"));
-            for (int column = 0; column < 2; column++) {
+            for (int column = 0; column < 4; column++) {
                 sheet.setDefaultColumnStyle(column, textStyle);
-                sheet.setColumnWidth(column, 28 * 256);
+                sheet.setColumnWidth(column, (column >= 2 ? 44 : 28) * 256);
             }
             var header = sheet.createRow(0);
             header.createCell(0).setCellValue(KEYWORD_HEADER);
             header.createCell(1).setCellValue(DEPARTMENT_HEADER);
+            header.createCell(2).setCellValue(HANDLER_IDS_HEADER);
+            header.createCell(3).setCellValue("材料类型");
             workbook.write(output);
             return ResponseEntity.ok()
                     .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
                     .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                            .filename("部门关键词导入模板.xlsx", StandardCharsets.UTF_8).build().toString())
+                            .filename("部门关键字导入模板.xlsx", StandardCharsets.UTF_8).build().toString())
                     .body(output.toByteArray());
         }
     }
 
-    /** 整表校验关键字及各行部门权限后批量新增，关键词冲突时回滚本次导入。 */
+    /** 整表校验关键字、经办人及各行部门权限后，在同一事务内新增配置和人员关系。 */
     @PostMapping(value = "/department/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Transactional(GaussConfig.TX_NAME)
     public Map<String, Integer> importDepartmentKeywords(@RequestParam(value = "file", required = false) MultipartFile file,
@@ -698,58 +942,103 @@ public class PptKeywordConfigController {
         var access = service.configDepartmentAccess(editor);
         // 任一行越权时拒绝整批导入，确保后续插入只涉及授权部门。
         entries.values().forEach(entry -> access.requireMaintenance(entry.target()));
-        for (var row : entries.entrySet()) {
-            try {
-                persistence.createConfig("department", row.getValue());
-            } catch (DuplicateKeyException e) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, "第 " + row.getKey() + " 行：匹配关键词已存在");
+        var handlerIds = entries.values().stream().flatMap(entry -> entry.handlerUserIds().stream()).distinct().toList();
+        var directory = service.ledgerPeople(handlerIds);
+        entries.forEach((rowNumber, entry) -> {
+            for (String userId : entry.handlerUserIds()) {
+                if (!directory.containsKey(userId)) {
+                    throw bad("第 " + rowNumber + " 行：人员台账中未找到经办人统一认证号「" + userId + "」");
+                }
             }
+        });
+        Map<String, Entry> materialTypes = entriesByName("material-type");
+        Map<Integer, List<Long>> typeIdsByRow = new HashMap<>();
+        entries.forEach((rowNumber, entry) -> {
+            var names = entry.materialTypes() == null ? List.copyOf(materialTypes.keySet()) : entry.materialTypes().stream()
+                    .flatMap(line -> materialTypes.containsKey(line) ? java.util.stream.Stream.of(line)
+                            : Arrays.stream(line.split("[,，]", -1)).map(String::strip))
+                    .toList();
+            typeIdsByRow.put(rowNumber, resolveKeywordMaterialTypes(names, materialTypes, "第 " + rowNumber + " 行："));
+        });
+        lockMaterialTypes(typeIdsByRow.values().stream().flatMap(List::stream).distinct().toList());
+        for (var row : entries.entrySet()) {
+            var entry = row.getValue();
+            var typeIds = typeIdsByRow.get(row.getKey());
+            requireUniqueKeyword(null, entry.name(), typeIds, "第 " + row.getKey() + " 行：");
+            long id = createDepartmentKeyword(entry.name(), entry.target());
+            saveDepartmentKeywordHandlers(id, entry.handlerUserIds());
+            saveDepartmentKeywordMaterialTypes(id, typeIds);
         }
         return Map.of("imported", entries.size());
     }
 
     private static Map<Integer, Entry> readDepartmentKeywords(MultipartFile file) {
-        if (file == null || file.isEmpty()) throw bad("请选择包含部门关键词的 Excel 文件");
+        if (file == null || file.isEmpty()) throw bad("请选择包含部门关键字的 Excel 文件");
         String filename = file.getOriginalFilename();
         if (filename == null || !filename.toLowerCase(Locale.ROOT).matches(".*\\.xlsx?")) {
             throw bad("请选择 .xlsx 或 .xls 文件");
         }
         Map<Integer, Entry> entries = new LinkedHashMap<>();
-        Map<String, Integer> keywordRows = new HashMap<>();
         var formatter = new DataFormatter(Locale.ROOT);
         try (var input = file.getInputStream(); var workbook = WorkbookFactory.create(input)) {
             if (workbook.getNumberOfSheets() == 0) throw bad("Excel 中没有工作表");
             var sheet = workbook.getSheetAt(0);
             var header = sheet.getRow(0);
-            if (header == null || !KEYWORD_HEADER.equals(importCell(header, 0, formatter))
+            String keywordHeader = header == null ? "" : importCell(header, 0, formatter);
+            if ((!KEYWORD_HEADER.equals(keywordHeader) && !LEGACY_KEYWORD_HEADER.equals(keywordHeader))
                     || !DEPARTMENT_HEADER.equals(importCell(header, 1, formatter))) {
-                throw bad("第 1 行：请使用模板表头「匹配关键词」「部门」");
+                throw bad("第 1 行：请使用模板表头「匹配关键字」「部门」");
+            }
+            String handlerHeader = importCell(header, 2, formatter);
+            if (!handlerHeader.isBlank() && !HANDLER_IDS_HEADER.equals(handlerHeader)) {
+                throw bad("第 1 行：第三列表头应为「" + HANDLER_IDS_HEADER + "」");
+            }
+            String materialTypeHeader = importCell(header, 3, formatter);
+            if (!materialTypeHeader.isBlank() && !"材料类型".equals(materialTypeHeader)) {
+                throw bad("第 1 行：第四列表头应为「材料类型」");
             }
             for (Row row : sheet) {
                 int rowNumber = row.getRowNum() + 1;
                 if (rowNumber == 1) continue;
                 String keyword = importCell(row, 0, formatter);
                 String department = importCell(row, 1, formatter);
-                if (keyword.isBlank() && department.isBlank()) continue;
+                String handlers = importCell(row, 2, formatter);
+                String types = importCell(row, 3, formatter);
+                if (keyword.isBlank() && department.isBlank() && handlers.isBlank() && types.isBlank()) continue;
+                if (handlerHeader.isBlank() && !handlers.isBlank()) {
+                    throw bad("第 " + rowNumber + " 行：填写经办人时，请在第三列添加表头「" + HANDLER_IDS_HEADER + "」");
+                }
+                if (materialTypeHeader.isBlank() && !types.isBlank()) {
+                    throw bad("第 " + rowNumber + " 行：填写材料类型时，请在第四列添加表头「材料类型」");
+                }
                 requireImportValue(keyword, KEYWORD_HEADER, CONFIG_NAME_LIMIT, rowNumber);
                 requireImportValue(department, DEPARTMENT_HEADER, CONFIG_TARGET_LIMIT, rowNumber);
-                Integer firstRow = keywordRows.putIfAbsent(keyword, rowNumber);
-                if (firstRow != null) throw bad("第 " + rowNumber + " 行：匹配关键词与第 " + firstRow + " 行重复");
-                entries.put(rowNumber, new Entry(null, keyword, department, null, null, null));
+                var handlerIds = Arrays.stream(handlers.split("[,，]")).map(String::strip)
+                        .filter(userId -> !userId.isEmpty()).distinct().toList();
+                for (String userId : handlerIds) requireImportValue(userId, HANDLER_IDS_HEADER, HANDLER_ID_LIMIT, rowNumber);
+                var materialTypes = materialTypeHeader.isBlank() ? null
+                        : types.lines().map(String::strip).filter(type -> !type.isEmpty()).toList();
+                entries.put(rowNumber, new Entry(null, keyword, department, null, null, null, null, null,
+                        handlerIds, materialTypes));
             }
         } catch (ResponseStatusException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
             throw bad("无法读取 Excel，请检查文件格式、文件是否损坏或加密");
         }
-        if (entries.isEmpty()) throw bad("Excel 中没有可导入的部门关键词");
+        if (entries.isEmpty()) throw bad("Excel 中没有可导入的部门关键字");
         return entries;
     }
 
     private static String importCell(Row row, int column, DataFormatter formatter) {
         var cell = row.getCell(column);
         if (cell != null && (cell.getCellType() == CellType.FORMULA || cell.getCellType() == CellType.ERROR)) {
-            String label = column == 0 ? KEYWORD_HEADER : DEPARTMENT_HEADER;
+            String label = switch (column) {
+                case 0 -> KEYWORD_HEADER;
+                case 1 -> DEPARTMENT_HEADER;
+                case 2 -> HANDLER_IDS_HEADER;
+                default -> "材料类型";
+            };
             throw bad("第 " + (row.getRowNum() + 1) + " 行：" + label + "请填写值，单元格中有公式或错误");
         }
         return formatter.formatCellValue(cell).trim();
@@ -763,6 +1052,7 @@ public class PptKeywordConfigController {
     /** 按目标部门或配置类别校验权限并新增记录。 */
     @PostMapping("/{kind}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
     public void create(@PathVariable String kind, @RequestBody Entry body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         requireConfigWrite(kind, null, body, editor);
@@ -787,7 +1077,21 @@ public class PptKeywordConfigController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         requireConfigWrite(kind, id, null, editor);
         if ("contact".equals(kind)) throw bad("板块联系人必须保留，请更换联系人");
+        if ("material-type".equals(kind) && persistence.lockMaterialTypeName(id) != null
+                && persistence.hasDepartmentKeywordsForMaterialType(id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, MATERIAL_TYPE_IN_USE);
+        }
+        if ("material-type".equals(kind) && persistence.hasScopedMaterialSettings(id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "该材料类型仍有板块、标题、报告通知或部门配置。请先清理相关配置。");
+        }
         requireRow(persistence.deleteConfig(kind, id));
+    }
+
+    @GetMapping("/material-types/{id}/department-keyword-references")
+    public Map<String, Boolean> materialTypeKeywordReferences(@PathVariable long id,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        requireConfigWrite("material-type", id, null, editor);
+        return Map.of("referenced", persistence.hasDepartmentKeywordsForMaterialType(id));
     }
 
     /** 集中校验通用新增、更新和删除入口的权限。 */
@@ -815,15 +1119,19 @@ public class PptKeywordConfigController {
 
     /** 统一校验配置名称、目标值和解析范围后写入数据库。 */
     private void save(String kind, Long id, Entry body) {
+        saveScoped(0, kind, id, body);
+    }
+
+    private void saveScoped(long typeId, String kind, Long id, Entry body) {
         checkKind(kind);
         String name = required(body.name(), CONFIG_NAME_LIMIT);
         // 材料类型只维护名称，复用配置表的必填目标字段保存同一名称。
         String target = "material-type".equals(kind) ? name : required(body.target(), CONFIG_TARGET_LIMIT);
         if ("scope".equals(kind) && !MODES.contains(target)) throw bad("识别范围无效");
         if ("contact".equals(kind)) {
-            if (!sections().contains(name)) throw bad("请选择已有板块");
+            if (!persistence.sections(typeId).contains(name)) throw bad("请选择已有板块");
             if (id != null) {
-                var contact = entriesByName(kind).get(name);
+                var contact = scopedEntries(kind, typeId).get(name);
                 if (contact == null || !id.equals(contact.id())) throw bad("联系人只能在原板块内更换");
             }
             target = service.requireContactGroup(target);
@@ -836,17 +1144,89 @@ public class PptKeywordConfigController {
                 || (first != null && first < 1) || (last != null && last < (first == null ? 1 : first))) {
             throw bad("表格范围无效");
         }
+        List<String> handlerIds = null;
+        if ("department".equals(kind) && body.handlerUserIds() != null) {
+            handlerIds = body.handlerUserIds().stream().map(value -> required(value, HANDLER_ID_LIMIT)).distinct().toList();
+            var directory = service.ledgerPeople(handlerIds);
+            if (!directory.keySet().containsAll(handlerIds)) throw bad("请选择人员台账中的经办人");
+        }
+        List<Long> materialTypeIds = null;
+        if ("department".equals(kind) && (id == null || body.materialTypes() != null)) {
+            var materialTypes = body.materialTypes() == null ? List.<String>of() : body.materialTypes();
+            materialTypeIds = resolveKeywordMaterialTypes(materialTypes,
+                    materialTypes.isEmpty() ? Map.of() : entriesByName("material-type"), "");
+        }
+        if ("department".equals(kind)) {
+            var effectiveTypes = materialTypeIds != null ? materialTypeIds
+                    : persistence.departmentKeywordMaterialTypes(List.of(id)).stream()
+                            .map(type -> service.requireMaterialTypeId(type.name())).toList();
+            lockMaterialTypes(effectiveTypes);
+            requireUniqueKeyword(id, name, effectiveTypes, "");
+            long keywordId = id == null ? createDepartmentKeyword(name, target) : id;
+            if (id != null) requireRow(persistence.updateConfig(kind, new Entry(id, name, target, null, null, null)));
+            if (handlerIds != null) saveDepartmentKeywordHandlers(keywordId, handlerIds);
+            if (materialTypeIds != null) saveDepartmentKeywordMaterialTypes(keywordId, materialTypeIds);
+            return;
+        }
         try {
             Entry entry = new Entry(id, name, target, ratio, first, last);
-            if (id == null) persistence.createConfig(kind, entry);
+            if (id == null) {
+                if (typeId == 0) persistence.createConfig(kind, entry);
+                else persistence.createScopedConfig(kind, entry, typeId);
+            }
             else {
                 String previousType = "material-type".equals(kind) ? persistence.lockMaterialTypeName(id) : null;
                 requireRow(persistence.updateConfig(kind, entry));
-                if (previousType != null && !previousType.equals(name)) persistence.renameBatchMaterialType(previousType, name);
+                if (previousType != null && !previousType.equals(name)) {
+                    persistence.renameBatchMaterialType(previousType, name);
+                    persistence.renameMaterialIgnoreRules(previousType, name);
+                }
             }
         } catch (DuplicateKeyException e) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "已有相同的配置键");
         }
+    }
+
+    private long createDepartmentKeyword(String name, String target) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("name", name);
+        row.put("target", target);
+        requireRow(persistence.createDepartmentKeyword(row));
+        return ((Number) row.get("id")).longValue();
+    }
+
+    private void lockMaterialTypes(List<Long> typeIds) {
+        for (long typeId : typeIds.stream().distinct().sorted().toList()) {
+            if (persistence.lockMaterialTypeName(typeId) == null) throw bad("材料类型不存在");
+        }
+    }
+
+    private void requireUniqueKeyword(Long id, String name, List<Long> typeIds, String prefix) {
+        if (!typeIds.isEmpty() && persistence.hasOverlappingDepartmentKeyword(id, name, typeIds)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, prefix + "所选材料类型已有相同的匹配关键字");
+        }
+    }
+
+    private void saveDepartmentKeywordHandlers(long id, List<String> handlerIds) {
+        persistence.deleteDepartmentKeywordHandlers(id);
+        if (!handlerIds.isEmpty()) persistence.insertDepartmentKeywordHandlers(id, handlerIds);
+    }
+
+    private static List<Long> resolveKeywordMaterialTypes(List<String> names, Map<String, Entry> configuredTypes,
+                                                           String messagePrefix) {
+        if (names.isEmpty()) throw bad(messagePrefix + "请选择至少一种材料类型");
+        return names.stream().map(name -> {
+            if (name == null || name.isBlank()) throw bad(messagePrefix + "请填写材料类型名称");
+            String typeName = name.strip();
+            Entry type = configuredTypes.get(typeName);
+            if (type == null) throw bad(messagePrefix + "未配置材料类型「" + typeName + "」");
+            return type.id();
+        }).distinct().toList();
+    }
+
+    private void saveDepartmentKeywordMaterialTypes(long id, List<Long> typeIds) {
+        persistence.deleteDepartmentKeywordMaterialTypes(id);
+        if (!typeIds.isEmpty()) persistence.insertDepartmentKeywordMaterialTypes(id, typeIds);
     }
 
     /** 校验配置类别处于当前支持范围。 */

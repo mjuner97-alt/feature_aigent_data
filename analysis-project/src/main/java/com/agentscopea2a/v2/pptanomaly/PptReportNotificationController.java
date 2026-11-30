@@ -42,7 +42,7 @@ public class PptReportNotificationController {
     public record Recipients(List<String> to, List<String> cc, Map<String, String> names) {}
 
     /** 部门的默认通知名单和维护标记。 */
-    public record Configuration(String department, boolean editable, Recipients recipients) {}
+    public record Configuration(String department, String materialType, boolean editable, Recipients recipients) {}
 
     /** 列出所有部门的报告通知配置，并标记每行是否可以维护。 */
     @GetMapping("/configurations")
@@ -50,17 +50,16 @@ public class PptReportNotificationController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         PptAnomalyController.requireUser(userId);
         var saved = service.allReportRecipients();
-        // 已保存的历史部门配置也纳入列表，人员台账调整后仍可查看。
-        var visible = departments(userId, saved.keySet());
-        var names = namesFor(saved.values().stream().flatMap(value -> Stream.concat(value.to().stream(), value.cc().stream()))
-                .distinct().toList());
-        return visible.stream().map(department -> {
-            var value = saved.getOrDefault(department.name(), new FeedbackNotification(List.of(), List.of()));
+        var access = service.configDepartmentAccess(userId);
+        var names = namesFor(saved.stream().map(service::reportRecipients)
+                .flatMap(value -> Stream.concat(value.to().stream(), value.cc().stream())).distinct().toList());
+        return saved.stream().map(row -> {
+            var value = service.reportRecipients(row);
             var departmentNames = new HashMap<String, String>();
             Stream.concat(value.to().stream(), value.cc().stream()).forEach(id -> {
                 if (names.containsKey(id)) departmentNames.put(id, names.get(id));
             });
-            return new Configuration(department.name(), department.editable(),
+            return new Configuration(row.department(), row.materialType(), access.canMaintain(row.department()),
                     new Recipients(value.to(), value.cc(), departmentNames));
         }).toList();
     }
@@ -84,11 +83,11 @@ public class PptReportNotificationController {
 
     /** 读取指定部门的默认通知名单，供配置查看及发信时引用。 */
     @GetMapping
-    public Recipients get(@RequestParam String department,
+    public Recipients get(@RequestParam String department, @RequestParam(required = false) Long versionId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         department = department.strip();
         PptAnomalyController.requireUser(userId);
-        var saved = service.reportRecipients(department);
+        var saved = service.reportRecipients(department, versionId);
         var ids = Stream.concat(saved.to().stream(), saved.cc().stream()).distinct().toList();
         return new Recipients(saved.to(), saved.cc(), namesFor(ids));
     }
@@ -107,7 +106,8 @@ public class PptReportNotificationController {
     /** 校验部门维护权限和收件账号后，保存默认收件人和抄送人。 */
     @PutMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void save(@RequestParam String department, @RequestBody FeedbackNotification body,
+    public void save(@RequestParam String department, @RequestParam String materialType,
+            @RequestBody FeedbackNotification body,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         var name = department.strip();
         service.configDepartmentAccess(userId).requireMaintenance(name);
@@ -122,7 +122,16 @@ public class PptReportNotificationController {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "默认名单中有人员台账无法识别的账号");
             }
         }
-        service.saveReportRecipients(name, to, cc);
+        service.saveReportRecipients(name, materialType, to, cc);
+    }
+
+    @DeleteMapping
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@RequestParam String department, @RequestParam String materialType,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        String name = department.strip();
+        service.configDepartmentAccess(userId).requireMaintenance(name);
+        service.deleteReportRecipients(name, materialType);
     }
 
     /** 批量补全通知名单中的人员姓名。 */

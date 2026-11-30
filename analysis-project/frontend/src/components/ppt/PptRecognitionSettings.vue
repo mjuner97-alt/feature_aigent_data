@@ -4,7 +4,7 @@ import { Plus } from '@element-plus/icons-vue';
 import { listPptTitleScanRules, pptManualRecognitionOptions, pptRecognitionModes as modes,
   type PptRecognitionScope, type PptTitleScanRule } from '../../api/pptAnomaly';
 
-const props = defineProps<{ originalTitle?: string; initialRules?: PptTitleScanRule[]; editable: boolean }>();
+const props = defineProps<{ originalTitle?: string; materialType?: string; initialRules?: PptTitleScanRule[]; editable: boolean }>();
 const scope = defineModel<PptRecognitionScope>({ required: true });
 
 type ScanRule = PptTitleScanRule;
@@ -38,7 +38,7 @@ async function loadScanRules() {
   rulesLoading.value = true;
   rulesLoadError.value = '';
   try {
-    initializeRules(await listPptTitleScanRules(props.originalTitle));
+    initializeRules(await listPptTitleScanRules(props.originalTitle, props.materialType));
   } catch (error) {
     rulesLoadError.value = String(error);
   } finally {
@@ -52,9 +52,9 @@ function scanRuleError(rules: ScanRule[]) {
     const prefix = `第 ${index + 1} 条规则`;
     const terms = rule.keywords.split('\n').map(term => term.replace(/[\s\p{Zs}]/gu, '').toLowerCase()).filter(Boolean);
     const condition = [...new Set(terms)].sort().join('\n');
-    if (!condition) return `${prefix}请至少填写一个关键词`;
-    if (rule.keywords.length > maxKeywordLength) return `${prefix}的关键词总长度不能超过 ${maxKeywordLength} 个字符`;
-    if (conditions.has(condition)) return `${prefix}的关键词条件已存在`;
+    if (!condition) return `${prefix}请至少填写一个关键字`;
+    if (rule.keywords.length > maxKeywordLength) return `${prefix}的关键字总长度不能超过 ${maxKeywordLength} 个字符`;
+    if (conditions.has(condition)) return `${prefix}的关键字条件已存在`;
     if (rule.mode === 'UPPER_TABLE_ONLY' && rule.lastRow != null && rule.lastRow < (rule.firstRow ?? 1)) {
       return `${prefix}的结束行不能小于起始行`;
     }
@@ -79,7 +79,7 @@ function prepareSave() {
   if (rulesLoading.value) return null;
   const rules = rulesReady.value ? (recognitionMethod.value === 'rules' ? serializeScanRules() : []) : undefined;
   if (recognitionMethod.value === 'rules' && rules?.length === 0) {
-    rulesValidationError.value = '请至少添加一条关键词规则';
+    rulesValidationError.value = '请至少添加一条关键字规则';
     return null;
   }
   const changedRules = rules && JSON.stringify(rules) !== originalRules.value ? rules : undefined;
@@ -112,7 +112,7 @@ defineExpose({ loading: rulesLoading, prepareSave });
         <template #label>{{ modes[scope.scope] }}</template>
       </el-select>
       <p class="scan-scope-hint">该标题下的所有页面都使用这个范围。</p>
-      <el-alert v-if="originalRules !== '[]'" title="保存后将清除现有关键词规则。" type="warning" :closable="false" />
+      <el-alert v-if="originalRules !== '[]'" title="保存后将清除现有关键字规则。" type="warning" :closable="false" />
     </el-form-item>
     <template v-if="scope.scope === 'UPPER_TABLE_ONLY'">
       <el-form-item label="表格顶边分界线比例（默认 0.5）"><el-input-number v-model="scope.upperLimitRatio" :min="0.01" :max="1" :step="0.05" /></el-form-item>
@@ -120,8 +120,8 @@ defineExpose({ loading: rulesLoading, prepareSave });
       <el-form-item label="结束行（留空读到末行）"><el-input-number v-model="scope.lastRow" :min="1" /></el-form-item>
     </template>
   </template>
-  <section v-else-if="rulesReady" class="scan-settings-body" aria-label="关键词规则" @input="rulesValidationError = ''">
-    <p class="scan-settings-hint">所有已填写的关键词都出现时，才应用该规则。未命中时使用{{ modes[scope.scope] }}。命中多条规则时，在上传确认页选择识别范围。</p>
+  <section v-else-if="rulesReady" class="scan-settings-body" aria-label="关键字规则" @input="rulesValidationError = ''">
+    <p class="scan-settings-hint">所有已填写的关键字都出现时，才应用该规则。未命中时使用{{ modes[scope.scope] }}。命中多条规则时，在上传确认页选择识别范围。</p>
     <el-alert v-if="rulesValidationError" :title="rulesValidationError" type="error" :closable="false" />
     <fieldset v-for="(rule, index) in scanRules" :key="rule.name" class="scan-rule">
       <legend>规则 {{ index + 1 }}</legend>
@@ -131,15 +131,15 @@ defineExpose({ loading: rulesLoading, prepareSave });
           <template #label>{{ modes[rule.mode] }}</template>
         </el-select>
       </el-form-item>
-      <el-form-item v-for="(_, keywordIndex) in rule.keywords" :key="keywordIndex" :label="`关键词 ${keywordIndex + 1}`">
+      <el-form-item v-for="(_, keywordIndex) in rule.keywords" :key="keywordIndex" :label="`关键字 ${keywordIndex + 1}`">
         <div class="scan-keyword-input">
           <el-input v-model="rule.keywords[keywordIndex]" :maxlength="maxKeywordLength"
-            :aria-label="`关键词 ${keywordIndex + 1}`" placeholder="输入关键词或短语" />
+            :aria-label="`关键字 ${keywordIndex + 1}`" placeholder="输入关键字或短语" />
           <el-button v-if="editable && rule.keywords.length > 1" link type="danger"
-            :aria-label="`删除关键词 ${keywordIndex + 1}`" @click="rule.keywords.splice(keywordIndex, 1); rulesValidationError = ''">删除</el-button>
+            :aria-label="`删除关键字 ${keywordIndex + 1}`" @click="rule.keywords.splice(keywordIndex, 1); rulesValidationError = ''">删除</el-button>
         </div>
       </el-form-item>
-      <el-button v-if="editable" link type="primary" :icon="Plus" @click="rule.keywords.push('')">添加关键词</el-button>
+      <el-button v-if="editable" link type="primary" :icon="Plus" @click="rule.keywords.push('')">添加关键字</el-button>
       <div v-if="rule.mode === 'UPPER_TABLE_ONLY'" class="scan-rule-limits">
         <el-form-item label="分界线比例"><el-input-number v-model="rule.upperLimitRatio" :min="0.01" :max="1" :step="0.05" placeholder="0.5" /></el-form-item>
         <el-form-item label="起始行"><el-input-number v-model="rule.firstRow" :min="1" :precision="0" placeholder="第 1 行" /></el-form-item>

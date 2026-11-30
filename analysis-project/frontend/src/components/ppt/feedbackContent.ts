@@ -27,7 +27,7 @@ export function cleanFeedbackHtml(html: string, allowImages = true, resolveImage
     const element = document.createElement(tag);
     if (tag === 'img') {
       const slot = node.getAttribute(imageSlot);
-      if (slot !== null && /^[0-2]$/.test(slot)) {
+      if (slot !== null && /^\d{1,8}$/.test(slot)) {
         if (!resolveImage && !allowImages) return;
         const src = resolveImage?.(Number(slot));
         if (src === null) return;

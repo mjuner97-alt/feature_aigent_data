@@ -77,3 +77,14 @@
   padding: 20px;
   border-radius: 14px;
 }
+
+.ppt-material-type-in-use.el-message-box {
+  --el-messagebox-width: 440px;
+  border: 1px solid #dfe6f0;
+}
+
+.ppt-material-type-in-use .el-message-box__message {
+  color: #344663;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}

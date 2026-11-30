@@ -388,7 +388,7 @@ async function loadRecognitionSettings() {
   recognitionError.value = '';
   recognitionLoading.value = true;
   try {
-    const { scanRules, ...scope } = await getPptTitleRecognitionSettings(target.title);
+    const { scanRules, ...scope } = await getPptTitleRecognitionSettings(target.title, materialType.value);
     if (recognitionTarget.value !== target || !recognitionEditorOpen.value) return;
     recognitionScope.value = scope;
     initialScanRules.value = scanRules;
@@ -402,7 +402,7 @@ async function loadRecognitionSettings() {
 async function refreshPageRecognition(row: ReviewRow, title: string) {
   const result = await previewPptImportRecognition({
     file: reviewTarget.value ? undefined : file.value, versionId: reviewTarget.value,
-    pageNo: row.page, title,
+    pageNo: row.page, title, materialType: materialType.value,
   });
   row.pendingRecognition?.delete(title);
   (row.refreshedRecognition ??= new Map()).set(title, result);
@@ -431,7 +431,7 @@ async function saveRecognitionSettings() {
   recognitionError.value = '';
   try {
     if (rules) {
-      await savePptTitleRecognitionSettings(target.title, { ...recognitionScope.value, scanRules: rules });
+      await savePptTitleRecognitionSettings(target.title, { ...recognitionScope.value, scanRules: rules }, materialType.value);
       recognitionSaved.value = true;
       // 标题配置变更后，该标题的旧匹配结果需要重新计算。
       for (const row of reviewRows.value) {

@@ -1,23 +1,30 @@
 package com.agentscopea2a.v2.pptanomaly;
 
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
-/** Applies material-type page ignore rules to an import preview. */
+/** 共用材料类型与部门的页面、章节忽略规则。 */
 final class PptMaterialIgnoreRule {
     private static final Pattern CHAPTER = Pattern.compile("^\\s*(?:第\\s*)?([0-9]+|[一二三四五六七八九十百零]+)(?:章)?(?:[.．、\\-－\\s]|$)");
 
     private PptMaterialIgnoreRule() {}
 
-    static List<PptAnomalyMapper.PageAssignment> apply(List<PptAnomalyMapper.PageAssignment> pages,
-                                                    Map<Integer, String> originalTitles,
-                                                    Map<Integer, String> pageTexts,
-                                                    List<PptAnomalyMapper.MaterialIgnoreRule> rules) {
-        if (rules == null || rules.isEmpty()) return pages;
-        var result = new ArrayList<PptAnomalyMapper.PageAssignment>(pages.size());
+    static List<PptAnomalyMapper.PageAssignment> markSkipped(List<PptAnomalyMapper.PageAssignment> pages,
+                                                            Set<Integer> ignored) {
+        if (ignored.isEmpty()) return pages;
+        return pages.stream().map(page -> ignored.contains(page.page())
+                ? new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(), true,
+                        "NO_SCAN", page.excluded()) : page).toList();
+    }
+
+    static Set<Integer> ignoredPages(List<PptAnomalyMapper.PageAssignment> pages, Map<Integer, String> originalTitles,
+                                     Map<Integer, String> pageTexts, List<? extends PptAnomalyMapper.IgnoreRule> rules) {
+        if (rules == null || rules.isEmpty()) return Set.of();
+        Set<Integer> result = new HashSet<>();
         boolean skipSection = false;
         for (var page : pages) {
             String originalTitle = originalTitles.getOrDefault(page.page(), "");
@@ -29,13 +36,12 @@ final class PptMaterialIgnoreRule {
             }
             boolean ignored = skipSection || rules.stream()
                     .anyMatch(rule -> matchesPage(rule, page.title(), originalTitle, pageText, chapter));
-            result.add(ignored ? new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(), true,
-                    "NO_SCAN", page.excluded()) : page);
+            if (ignored) result.add(page.page());
         }
         return result;
     }
 
-    private static boolean matchesPage(PptAnomalyMapper.MaterialIgnoreRule rule, String title,
+    private static boolean matchesPage(PptAnomalyMapper.IgnoreRule rule, String title,
                                        String originalTitle, String pageText, Integer chapter) {
         if (!rule.enabled()) return false;
         if ("KEYWORD".equals(rule.ruleType())) {

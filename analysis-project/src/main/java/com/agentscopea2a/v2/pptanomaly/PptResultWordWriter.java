@@ -70,21 +70,28 @@ public class PptResultWordWriter {
                 String titleWithoutNumber = originalTitle.replaceFirst(
                         "^\\s*[0-9]+(?:[.．。\\-－–—][0-9]+)+[.．。、\\s]*", "").strip();
                 run.setText("P" + page.pageNo() + " · " + label(titleWithoutNumber, originalTitle));
-                var handlerLine = document.createParagraph();
-                handlerLine.setSpacingAfter(120);
-                handlerLine.setKeepNext(true);
-                text(handlerLine, "经办人：" + handlers(page.handlers()));
                 try (var input = service.slidePreview(report.versionId(), page.pageNo(), userId, true).getInputStream()) {
                     picture(document.createParagraph(), input.readAllBytes(), "P" + page.pageNo(), 470);
                 }
                 if (!page.items().isEmpty()) {
                     heading(document, "补充说明：", 12).getRuns().get(0).setColor(FEEDBACK_BLUE);
                 }
+                int number = 1;
                 for (var item : page.items()) {
-                    if (item.judgement() == null) {
-                        text(document.createParagraph(), "待反馈");
+                    boolean numbered = item.handlers().size() > 1;
+                    if (item.feedbackExplanations().isEmpty()) {
+                        String status = PptFeedbackMailTable.isAnalyzed(item.status()) ? "已反馈，未填写说明" : "待反馈";
+                        text(document.createParagraph(), numbered ? number++ + ". " + status : status).setColor(FEEDBACK_BLUE);
                     } else {
-                        feedback(document, item, userId);
+                        for (String explanation : item.feedbackExplanations()) {
+                            if (numbered) {
+                                var label = document.createParagraph();
+                                label.setSpacingAfter(0);
+                                label.setKeepNext(true);
+                                text(label, number++ + ".").setColor(FEEDBACK_BLUE);
+                            }
+                            feedback(document, item.findingId(), explanation, userId);
+                        }
                     }
                 }
             }
@@ -97,8 +104,7 @@ public class PptResultWordWriter {
     }
 
     /** 解包反馈说明和附件索引，将富文本及图片写入 Word。 */
-    private void feedback(XWPFDocument document, PptResultService.Item item, String userId) throws IOException {
-        String value = item.explanation() == null ? "" : item.explanation();
+    private void feedback(XWPFDocument document, long findingId, String value, String userId) throws IOException {
         List<String> files = List.of();
         // 先拆出附件索引，再按说明版本标记处理富文本或历史纯文字。
         if (value.startsWith(FILE_PREFIX)) {
@@ -106,7 +112,7 @@ public class PptResultWordWriter {
             value = content.path("explanation").asText();
             files = mapper.convertValue(content.path("files"), new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
         }
-        var context = new Images(item.findingId(), userId, files, new HashSet<>());
+        var context = new Images(findingId, userId, files, new HashSet<>());
         if (value.startsWith(HTML_PREFIX)) {
             var body = Jsoup.parseBodyFragment(value.substring(HTML_PREFIX.length())).body();
             body.select("script,style,iframe,object,svg").remove();
@@ -293,15 +299,6 @@ public class PptResultWordWriter {
         run.setFontFamily("宋体");
         run.setFontFamily("宋体", XWPFRun.FontCharRange.eastAsia);
         run.setFontSize(11);
-    }
-
-    /** 将经办人姓名、认证号及所属部门组合为导出展示文字。 */
-    private String handlers(List<PptResultService.Handler> handlers) {
-        return handlers.isEmpty() ? "待分配" : String.join("、", handlers.stream().map(handler -> {
-            String name = label(handler.name(), handler.userId());
-            String identity = name.equals(handler.userId()) ? name : name + "（" + handler.userId() + "）";
-            return handler.departments().isEmpty() ? identity : identity + "-" + String.join("、", handler.departments());
-        }).toList());
     }
 
     /** 规范化展示文字，空值使用给定占位文本。 */

@@ -152,7 +152,15 @@ function notificationTime(value: string | null) {
 function openDetail(row: Recipient) {
   const page = row.pages.find(item => item.status === 'PENDING_FEEDBACK') ?? row.pages[0];
   if (page) openPage(page, row.departments[0], true);
+  else if (row.departments[0]) openDepartmentDetail(row.versionId, row.departments[0]);
   else emptyVersion.value = row;
+}
+
+function openDepartmentDetail(versionId: number, department: string) {
+  void router.push({
+    path: '/ppt-anomaly/overview',
+    state: { pptFeedbackContext: { version: String(versionId), mode: 'edit', exact: '1', department } },
+  });
 }
 
 function openPage(page: Page, department?: string, fromDetail = false) {

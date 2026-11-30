@@ -449,7 +449,8 @@ public class FlowCoordinator {
             String cacheVersion = scriptNode
                 ? ScriptParameterCacheVersion.build(node.getScriptId(), node.getScriptParamsJson(), json)
                 : String.valueOf(node.getSkillId());
-            boolean forceRefresh = refreshRequested.remove(nodeId);
+            boolean forceRefresh = refreshRequested.remove(nodeId) ||
+                (flow.getTriggerType() == FlowTriggerType.AUTO_METRIC && attempt == 1 && attemptNo > 1);
             result = cacheEnabled
                 ? nodeCache
                       .hit(cacheNodeId, cacheVersion, question, scriptParams, flow.getDataDate(), forceRefresh)
@@ -932,6 +933,33 @@ public class FlowCoordinator {
         dispatchRunnableNodes();
         scheduleRetryDispatch();
         return failed.size();
+    }
+
+    /** 对未发送正式报告的成功自动执行，沿用原执行快照重新运行全部节点。 */
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
+    public void rerunUnsentAutomaticExecution(Long flowId) {
+        SkillFlowExecution candidate = mapper.selectFlowExecutionById(flowId);
+        if (candidate != null && candidate.getBatchId() != null) teamReports.checkRetry(candidate);
+        SkillFlowExecution flow = mapper.selectFlowExecutionForUpdate(flowId);
+        if (flow == null || !FlowCompletionService.canRerunUnsentAutomaticExecution(flow, mapper)) {
+            throw new IllegalStateException("仅自动执行成功且未发送正式报告时可整次重跑");
+        }
+        List<SkillFlowNodeExecution> nodes = safeNodes(mapper.selectNodeExecutions(flowId));
+        if (nodes.isEmpty() || nodes.stream().anyMatch(node -> !hasTerminalStatus(node))) {
+            throw new IllegalStateException("当前执行没有可重跑的节点");
+        }
+        for (SkillFlowNodeExecution node : nodes) {
+            resetForRetry(node);
+            refreshRequested.add(node.getId());
+            mapper.updateNodeExecution(node);
+        }
+        flow.setStatus(FlowExecutionStatus.QUEUED);
+        flow.setSummaryJson(null);
+        flow.setReportPath(null);
+        flow.setStartedAt(null);
+        flow.setCompletedAt(null);
+        mapper.updateExecution(flow);
+        scheduleRetryDispatch();
     }
 
     private static void requireRetryableAutomaticExecution(SkillFlowExecution flow) {

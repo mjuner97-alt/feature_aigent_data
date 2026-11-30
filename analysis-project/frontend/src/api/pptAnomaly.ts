@@ -115,7 +115,7 @@ export interface PptReportRecipients {
 }
 
 export interface PptReportConfiguration {
-  department: string; editable: boolean; recipients: PptReportRecipients;
+  department: string; materialType: string; editable: boolean; recipients: PptReportRecipients;
 }
 
 export async function listPptReportConfigurations() {
@@ -130,15 +130,22 @@ export async function listPptReportDepartments() {
   }));
 }
 
-export async function getPptReportRecipients(department: string) {
-  return parse<PptReportRecipients>(await fetch(`${reportNotification}?${new URLSearchParams({ department })}`, {
+export async function getPptReportRecipients(department: string, versionId: number) {
+  return parse<PptReportRecipients>(await fetch(`${reportNotification}?${new URLSearchParams({ department, versionId: String(versionId) })}`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
-export async function savePptReportRecipients(department: string, { to, cc }: PptReportRecipients) {
-  const response = await fetch(`${reportNotification}?${new URLSearchParams({ department })}`, {
+export async function savePptReportRecipients(department: string, materialType: string, { to, cc }: PptReportRecipients) {
+  const response = await fetch(`${reportNotification}?${new URLSearchParams({ department, materialType })}`, {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ to, cc }),
+  });
+  if (!response.ok) await parse(response);
+}
+
+export async function deletePptReportRecipients(department: string, materialType: string) {
+  const response = await fetch(`${reportNotification}?${new URLSearchParams({ department, materialType })}`, {
+    method: 'DELETE', headers: headers(),
   });
   if (!response.ok) await parse(response);
 }
@@ -158,37 +165,37 @@ export function toPptTitleDetails(rows: PptTitleDetailLink[]): PptTitleDetail[] 
 }
 
 /** 读取指定标题的明细分组及链接。 */
-export async function listPptTitleDetails(title: string) {
+export async function listPptTitleDetails(title: string, materialType = '') {
   return toPptTitleDetails(await parse<PptTitleDetailLink[]>(await fetch(
-    `${base}/keyword-config/title-details?${new URLSearchParams({ title })}`, { headers: headers() },
+    `${base}/keyword-config/title-details?${new URLSearchParams({ title, materialType })}`, { headers: headers() },
   )));
 }
 
 /** 整体保存标题的明细分组和链接。 */
-export async function savePptTitleDetails(title: string, details: PptTitleDetail[]) {
+export async function savePptTitleDetails(title: string, details: PptTitleDetail[], materialType = '') {
   const payload = details.map(({ name, url }) => ({ name, links: [{ name, url }] }));
-  const response = await fetch(`${base}/keyword-config/title-details?${new URLSearchParams({ title })}`, {
+  const response = await fetch(`${base}/keyword-config/title-details?${new URLSearchParams({ title, materialType })}`, {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(payload),
   });
   if (!response.ok) await parse(response);
 }
 /** 读取标题对应的部门经办人配置。 */
-export async function listPptTitleHandlers(title: string) {
-  const query = new URLSearchParams({ title });
+export async function listPptTitleHandlers(title: string, materialType = '') {
+  const query = new URLSearchParams({ title, materialType });
   return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers?${query}`, { headers: headers() }));
 }
 /** 通过新增或删除接口维护标题经办人。 */
-export async function updatePptTitleHandler(title: string, userId: string, method: 'POST' | 'DELETE') {
-  const query = new URLSearchParams({ title, userId });
+export async function updatePptTitleHandler(title: string, userId: string, method: 'POST' | 'DELETE', materialType = '') {
+  const query = new URLSearchParams({ title, userId, materialType });
   return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers?${query}`, {
     method, headers: headers(),
   }));
 }
-export async function listPptTitleHandlerSources() {
-  return parse<string[]>(await fetch(`${base}/keyword-config/title-handler-sources`, { headers: headers() }));
+export async function listPptTitleHandlerSources(materialType = '') {
+  return parse<string[]>(await fetch(`${base}/keyword-config/title-handler-sources?${new URLSearchParams({ materialType })}`, { headers: headers() }));
 }
-export async function reusePptTitleHandlers(title: string, sourceTitle: string) {
-  return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers/reuse?${new URLSearchParams({ title })}`, {
+export async function reusePptTitleHandlers(title: string, sourceTitle: string, materialType = '') {
+  return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers/reuse?${new URLSearchParams({ title, materialType })}`, {
     method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ sourceTitle }),
   }));
 }
@@ -268,9 +275,10 @@ export interface FeedbackEdit {
   after: FeedbackNote;
 }
 /** 读取事项当前反馈、历史反馈及标题明细链接。 */
-export async function feedbackHistory(findingId: number, signal?: AbortSignal) {
+export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string) {
+  const query = handler === undefined ? '' : `?${new URLSearchParams({ handler })}`;
   return parse<{ current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
-    await fetch(`${base}/findings/${findingId}/feedback-history`, { headers: headers(), signal }),
+    await fetch(`${base}/findings/${findingId}/feedback-history${query}`, { headers: headers(), signal }),
   );
 }
 
@@ -357,8 +365,13 @@ export async function listBatchSummaries() {
 }
 export interface PptMaterialIgnoreRule { id?: number; materialType?: string; ruleType: 'KEYWORD' | 'CHAPTER'; ruleValue: string; ruleScope: 'PAGE' | 'SECTION'; enabled: boolean }
 export async function listPptMaterialTypes() {
-  const page = await parse<{ items: { id?: number; name: string; target: string }[] }>(await fetch(`${base}/keyword-config/material-type?size=100`, { headers: headers() }));
-  return page.items;
+  const items: { id?: number; name: string; target: string }[] = [];
+  for (let page = 1; ; page++) {
+    const result = await parse<{ items: typeof items; total: number }>(
+      await fetch(`${base}/keyword-config/material-type?size=100&page=${page}`, { headers: headers() }));
+    items.push(...result.items);
+    if (!result.items.length || items.length >= result.total) return items;
+  }
 }
 export interface PptReminderWindow {
   daily: boolean;
@@ -399,12 +412,70 @@ export async function savePptMaterialIgnoreRules(materialType: string, rules: Pp
   const response = await fetch(`${base}/keyword-config/material-types/${encodeURIComponent(materialType)}/ignore-rules`, { method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(rules) });
   if (!response.ok) await parse(response);
 }
+
+export interface PptDepartmentIgnoreSettings { custom: boolean; rules: PptMaterialIgnoreRule[] }
+
+export interface PptScopedDepartmentSettings {
+  department: string;
+  materialType: string;
+  supervisors: { userId: string; name: string; depts: string[] }[];
+  ignoreSettings: PptDepartmentIgnoreSettings;
+  keywordHandlers: boolean;
+}
+
+export async function listPptScopedDepartmentSettings() {
+  return parse<PptScopedDepartmentSettings[]>(await fetch(`${base}/keyword-config/departments/material-settings`, {
+    headers: headers(), cache: 'no-store',
+  }));
+}
+
+export async function updatePptScopedDepartmentSettings(department: string, materialType: string,
+  settings?: { supervisorIds: string[]; ignoreSettings: PptDepartmentIgnoreSettings } | { enabled: boolean }) {
+  const method = settings ? 'enabled' in settings ? 'PATCH' : 'PUT' : 'DELETE';
+  const response = await fetch(`${base}/keyword-config/departments/material-settings?${new URLSearchParams({ department, materialType })}`, {
+    method, headers: jsonHeaders(), body: settings ? JSON.stringify(settings) : undefined,
+  });
+  if (!response.ok) await parse(response);
+}
+
+export async function getPptDepartmentPreferences() {
+  return parse<{ customRules: string[]; keywordHandlers: string[] }>(
+    await fetch(`${base}/keyword-config/departments/preferences`, { headers: headers() }));
+}
+
+export async function getPptDepartmentIgnoreSettings(department: string) {
+  const query = new URLSearchParams({ department });
+  return parse<PptDepartmentIgnoreSettings>(
+    await fetch(`${base}/keyword-config/departments/ignore-rules?${query}`, { headers: headers() }));
+}
+
+export async function savePptDepartmentSettings(department: string, supervisorIds: string[], ignoreSettings: PptDepartmentIgnoreSettings) {
+  const query = new URLSearchParams({ department });
+  const response = await fetch(`${base}/keyword-config/departments/settings?${query}`, {
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ supervisorIds, ignoreSettings }),
+  });
+  if (!response.ok) await parse(response);
+}
+
+export async function deletePptDepartmentSettings(department: string) {
+  const query = new URLSearchParams({ department });
+  const response = await fetch(`${base}/keyword-config/departments/settings?${query}`, { method: 'DELETE', headers: headers() });
+  if (!response.ok) await parse(response);
+}
+
+export async function switchPptDepartmentKeywordHandlers(department: string, enabled: boolean) {
+  const query = new URLSearchParams({ department });
+  const response = await fetch(`${base}/keyword-config/departments/keyword-handlers?${query}`, {
+    method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify({ enabled }),
+  });
+  if (!response.ok) await parse(response);
+}
 /** 反馈汇总中展示的经办人信息。 */
 export interface PptResultHandler { userId: string; name: string; departments?: string[] }
 /** 反馈汇总的一条事项及最新反馈。 */
 export interface PptResultItem {
   findingId: number; departments: string[]; handlers: PptResultHandler[];
-  sourceText: string | null; judgement: string | null; explanation: string | null;
+  sourceText: string | null; judgement: string | null; explanation: string | null; status: string;
 }
 /** 批次指定版本按页组织的反馈汇总。 */
 export interface PptResultReport {
@@ -522,23 +593,23 @@ export interface PptTitleRecognitionSettings extends PptRecognitionScope {
   scanRules: PptTitleScanRule[];
 }
 
-const recognitionSettingsUrl = (title: string) =>
-  `${base}/keyword-config/recognition-settings?${new URLSearchParams({ title })}`;
+const recognitionSettingsUrl = (title: string, materialType: string) =>
+  `${base}/keyword-config/recognition-settings?${new URLSearchParams({ title, materialType })}`;
 
-export async function listPptTitleScanRules(title: string) {
-  return parse<PptTitleScanRule[]>(await fetch(`${base}/keyword-config/scan-rules?${new URLSearchParams({ title })}`, {
+export async function listPptTitleScanRules(title: string, materialType = '') {
+  return parse<PptTitleScanRule[]>(await fetch(`${base}/keyword-config/scan-rules?${new URLSearchParams({ title, materialType })}`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
-export async function getPptTitleRecognitionSettings(title: string) {
-  return parse<PptTitleRecognitionSettings>(await fetch(recognitionSettingsUrl(title), {
+export async function getPptTitleRecognitionSettings(title: string, materialType = '') {
+  return parse<PptTitleRecognitionSettings>(await fetch(recognitionSettingsUrl(title, materialType), {
     headers: headers(), cache: 'no-store',
   }));
 }
 
-export async function savePptTitleRecognitionSettings(title: string, settings: PptTitleRecognitionSettings) {
-  const response = await fetch(recognitionSettingsUrl(title), {
+export async function savePptTitleRecognitionSettings(title: string, settings: PptTitleRecognitionSettings, materialType = '') {
+  const response = await fetch(recognitionSettingsUrl(title, materialType), {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(settings),
   });
   if (!response.ok) await parse<never>(response);
@@ -601,12 +672,13 @@ export async function previewPptImportImage(source: { file?: File; previewPdf?: 
 }
 
 /** 用核对页当前填写的标题重新匹配指定页。 */
-export async function previewPptImportRecognition(source: { file?: File; versionId?: number; pageNo: number; title: string }) {
+export async function previewPptImportRecognition(source: { file?: File; versionId?: number; pageNo: number; title: string; materialType?: string }) {
   const body = new FormData();
   if (source.file) body.append('file', source.file);
   if (source.versionId !== undefined) body.append('versionId', String(source.versionId));
   body.append('pageNo', String(source.pageNo));
   body.append('title', source.title);
+  if (source.materialType) body.append('materialType', source.materialType);
   return parse<PptImportRecognitionPreview>(
     await fetch(`${base}/imports/preview-recognition`, { method: 'POST', headers: headers(), body }),
   );
@@ -664,7 +736,7 @@ export function feedbackAttachmentUrl(id: number, name: string) {
   return `${base}/findings/${id}/feedback-attachments/${encodeURIComponent(name)}`;
 }
 /** 根据是否包含截图选择 JSON 或表单方式提交反馈。 */
-export async function saveFeedback(id: number, payload: { judgement: string; explanation: string; baseRevision: string }, files: File[] = []) {
+export async function saveFeedback(id: number, payload: { judgement: string; explanation: string; baseRevision: string; handler?: string }, files: File[] = []) {
   const url = `${base}/findings/${id}/feedback`;
   if (!files.length) {
     return parse<{ status: string; findingStatus?: PptFinding['status'] }>(await fetch(url, {
@@ -675,9 +747,16 @@ export async function saveFeedback(id: number, payload: { judgement: string; exp
   body.append('judgement', payload.judgement);
   body.append('explanation', payload.explanation);
   body.append('baseRevision', payload.baseRevision);
+  if (payload.handler !== undefined) body.append('handler', payload.handler);
   // 截图以重复的 attachments 表单字段上传，说明中的图片占位对应该文件顺序。
   files.forEach(file => body.append('attachments', file));
   return parse<{ status: string; findingStatus?: PptFinding['status'] }>(await fetch(url, { method: 'PUT', headers: headers(), body }));
+}
+
+export async function completePptFeedback(id: number, baseRevision: string) {
+  return parse<{ findingStatus: PptFinding['status'] }>(await fetch(`${base}/findings/${id}/feedback-completion`, {
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ baseRevision }),
+  }));
 }
 
 /** 删除单条事项，历史记录保留。 */

@@ -196,13 +196,11 @@ async function exportWord() {
               <h4 class="feedback-heading">补充说明：</h4>
               <section v-for="item in page.items" :key="item.findingId" class="department-feedback">
                 <h5 class="department-heading">{{ item.departments.join('、') || '未分配部门' }}：</h5>
-                <p v-if="!item.judgement" class="pending">待反馈</p>
-                <template v-else>
-                  <div v-if="item.explanation" class="feedback-html" v-html="item.feedback.html" />
-                  <p v-else>已反馈，未填写说明</p>
-                  <img v-for="name in item.feedback.files" :key="name" class="feedback-image"
-                    :src="feedbackAttachmentUrl(item.findingId, name)" alt="反馈图片" loading="lazy" />
-                </template>
+                <p v-if="!['CONFIRMED', 'ADJUSTED'].includes(item.status)" class="pending">待反馈</p>
+                <p v-else-if="!item.explanation">已反馈，未填写说明</p>
+                <div v-if="item.explanation" class="feedback-html" v-html="item.feedback.html" />
+                <img v-for="(name, index) in item.feedback.files" :key="index" class="feedback-image"
+                  :src="feedbackAttachmentUrl(item.findingId, name)" alt="反馈图片" loading="lazy" />
               </section>
             </section>
           </article>

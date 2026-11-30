@@ -39,7 +39,8 @@ public class PptResultService {
     public record Handler(String userId, String name, List<String> departments) {}
     /** 汇总中的单条事项、经办人和反馈内容。 */
     public record Item(long findingId, List<String> departments, List<Handler> handlers,
-                       String sourceText, String judgement, String explanation) {}
+                       String sourceText, String judgement, String explanation, String status,
+                       @com.fasterxml.jackson.annotation.JsonIgnore List<String> feedbackExplanations) {}
     /** 单个材料页的经办人和反馈事项集合。 */
     public record Page(int pageNo, String title, List<Handler> handlers, List<Item> items) {}
     /** 指定材料版本按页面组织的反馈汇总结果。 */
@@ -93,10 +94,11 @@ public class PptResultService {
                 var assigned = handlers.getOrDefault(row.id(), row.owner() == null || row.owner().isBlank()
                         ? List.of() : List.of(people.computeIfAbsent(row.owner(), this::handler)));
                 // 每条事项采用最新反馈，附件索引保留在说明载荷中交给导出器解析。
-                var note = persistence.latestFeedback(row.id());
+                var note = persistence.feedbackState(row.id());
                 pageHandlers.addAll(assigned);
                 items.add(new Item(row.id(), departments(row.departments()), List.copyOf(assigned), row.text(),
-                        note == null ? null : note.judgement(), note == null ? null : note.explanation()));
+                        note == null ? null : note.judgement(), note == null ? null : note.explanation(), row.status(),
+                        service.feedbackExplanations(note, assigned.stream().map(Handler::userId).toList())));
             }
             pages.add(new Page(entry.getKey(), entry.getValue().get(0).title(), List.copyOf(pageHandlers), List.copyOf(items)));
         }

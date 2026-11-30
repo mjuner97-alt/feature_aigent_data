@@ -52,16 +52,17 @@ public interface PptAnomalyMapper {
     record ReportRecipientsRow(String toJson, String ccJson) {}
 
     /** 综合列表中的通知配置记录，携带名单所属部门。 */
-    record DepartmentReportRecipients(String department, String toJson, String ccJson) {}
+    record DepartmentReportRecipients(String department, String materialType, String toJson, String ccJson) {}
 
     /** 查询所有已保存的报告通知配置，供配置页统一展示。 */
     List<DepartmentReportRecipients> allReportRecipients();
+    int deleteReportRecipients(@Param("department") String department, @Param("materialTypeId") long materialTypeId);
 
     /** 按部门名称读取报告通知的默认名单。 */
-    ReportRecipientsRow reportRecipients(@Param("department") String department);
+    ReportRecipientsRow reportRecipients(@Param("department") String department, @Param("versionId") Long versionId);
 
     /** 新增或更新指定部门的默认收件人和抄送人。 */
-    int saveReportRecipients(@Param("department") String department, @Param("toJson") String toJson,
+    int saveReportRecipients(@Param("department") String department, @Param("materialTypeId") long materialTypeId, @Param("toJson") String toJson,
                              @Param("ccJson") String ccJson);
 
     /** 一条事项与接收人的通知候选，包含版本、部门及页面定位信息。 */
@@ -88,6 +89,7 @@ public interface PptAnomalyMapper {
     List<MaterialReminderWindow> materialReminderWindows(@Param("ids") List<Long> ids);
     int deleteReminderWindows(@Param("id") long id);
     int insertReminderWindows(@Param("id") long id, @Param("windows") List<ReminderWindow> windows);
+    Long findMaterialTypeConfigId(@Param("name") String name);
     long materialTypeConfigId(@Param("name") String name);
     String lockMaterialTypeName(@Param("id") long id);
     int renameBatchMaterialType(@Param("previousName") String previousName, @Param("name") String name);
@@ -160,12 +162,22 @@ public interface PptAnomalyMapper {
     record Owner(long id, String userId) {}
     Long findingVersionId(@Param("id") long id);
     /** 规则识别所需的页面文本和板块归属。 */
-    record AnalysisSlide(long id, String title, String texts, String section, String defaultOwner) {}
+    record AnalysisSlide(long id, String title, String texts, String section, String defaultOwner, int pageNo) {}
     /** 导入页面的标题、板块归属和跳过状态。 */
     record PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded) {}
-    record MaterialIgnoreRule(long id, String materialType, String ruleType, String ruleValue, String ruleScope, boolean enabled) {}
+    interface IgnoreRule {
+        String ruleType();
+        String ruleValue();
+        String ruleScope();
+        boolean enabled();
+    }
+    record MaterialIgnoreRule(long id, String materialType, String ruleType, String ruleValue, String ruleScope,
+                              boolean enabled) implements IgnoreRule {}
+    record DepartmentIgnoreRule(String department, String ruleType, String ruleValue, String ruleScope,
+                                boolean enabled) implements IgnoreRule {}
     /** 正文匹配关键词及其目标部门。 */
     record DepartmentMapping(String keyword, String department) {}
+    record DepartmentKeywordHandler(long configId, String keyword, String department, String userId) {}
 
     /** 创建例会材料批次并记录上传用户。 */
     int createBatch(Map<String,Object> row);
@@ -180,6 +192,14 @@ public interface PptAnomalyMapper {
     List<MaterialIgnoreRule> materialIgnoreRules(@Param("materialType") String materialType);
     int insertMaterialIgnoreRule(@Param("rule") MaterialIgnoreRule rule);
     int deleteMaterialIgnoreRules(@Param("materialType") String materialType);
+    int renameMaterialIgnoreRules(@Param("previousName") String previousName, @Param("name") String name);
+    List<DepartmentIgnoreRule> departmentIgnoreRules(@Param("departments") List<String> departments);
+    List<String> departmentIgnoreRuleOverrides();
+    List<String> keywordHandlerDepartments();
+    void enableDepartmentKeywordHandlers(@Param("department") String department);
+    void disableDepartmentKeywordHandlers(@Param("department") String department);
+    int insertDepartmentIgnoreRule(@Param("rule") DepartmentIgnoreRule rule);
+    int deleteDepartmentIgnoreRules(@Param("department") String department);
     /** 锁定批次记录，串行分配该批次的新版本号。 */
     Long lockBatch(@Param("id") long id);
 
@@ -230,7 +250,8 @@ public interface PptAnomalyMapper {
     /** 读取指定事项最新提交的一次反馈。 */
     FeedbackNote latestFeedback(@Param("id") long id);
 
-    record FeedbackState(int assignmentRevision, Long id, String judgement, String explanation, String userId) {}
+    record FeedbackState(int assignmentRevision, Long id, String judgement, String explanation, String userId,
+                         String handlerFeedback) {}
 
     record FeedbackRevision(long id, int assignmentRevision, String judgement, String explanation,
                             String userId, java.time.LocalDateTime createdAt, String department, boolean active) {}
@@ -302,28 +323,28 @@ public interface PptAnomalyMapper {
     /** 标题下的明细分组及链接配置。 */
     record TitleDetailLink(int detailNo, String detailName, String linkName, String url) {}
     /** 按明细和链接顺序读取标题的明细链接配置。 */
-    List<TitleDetailLink> titleDetailLinks(@Param("title") String title);
+    List<TitleDetailLink> titleDetailLinks(@Param("title") String title, @Param("typeId") long typeId);
     /** 通过事项标题匹配明细链接，优先采用完整标题配置。 */
     List<TitleDetailLink> findingDetailLinks(@Param("id") long id);
     /** 删除指定标题下的全部明细链接。 */
-    int deleteTitleDetailLinks(@Param("title") String title);
+    int deleteTitleDetailLinks(@Param("title") String title, @Param("typeId") long typeId);
     /** 在标题改名时同步更新明细链接所属标题。 */
-    int renameTitleDetailLinks(@Param("original") String original, @Param("title") String title);
+    int renameTitleDetailLinks(@Param("original") String original, @Param("title") String title, @Param("typeId") long typeId);
     /** 保存标题下指定明细分组的一条链接。 */
     int insertTitleDetailLink(@Param("title") String title, @Param("linkNo") int linkNo,
-                              @Param("link") TitleDetailLink link);
+                              @Param("link") TitleDetailLink link, @Param("typeId") long typeId);
     /** 读取标题、部门与经办人的配置关系。 */
-    List<TitleHandler> titleHandlers();
+    List<TitleHandler> titleHandlers(@Param("typeId") long typeId);
     /** 锁定标题配置记录，协调标题及经办人配置的并发修改。 */
-    List<Long> lockConfiguredTitle(@Param("title") String title);
+    List<Long> lockConfiguredTitle(@Param("title") String title, @Param("typeId") long typeId);
     /** 保存一个标题在指定部门下的经办人。 */
-    int insertTitleHandler(@Param("title") String title, @Param("department") String department, @Param("user") String user);
+    int insertTitleHandler(@Param("title") String title, @Param("department") String department, @Param("user") String user, @Param("typeId") long typeId);
     /** 清除指定标题的全部经办人配置。 */
-    int deleteTitleHandlers(@Param("title") String title);
+    int deleteTitleHandlers(@Param("title") String title, @Param("typeId") long typeId);
     /** 删除指定标题与用户的经办关系。 */
-    int deleteTitleHandler(@Param("title") String title, @Param("user") String user);
+    int deleteTitleHandler(@Param("title") String title, @Param("user") String user, @Param("typeId") long typeId);
     /** 在标题改名时同步更新经办人配置。 */
-    int renameTitleHandlers(@Param("original") String original, @Param("title") String title);
+    int renameTitleHandlers(@Param("original") String original, @Param("title") String title, @Param("typeId") long typeId);
     /** 按识别出的部门创建事项并记录内容指纹及反馈状态。 */
     int createDepartmentFinding(@Param("version") long version, @Param("slide") long slide,
                                @Param("sequence") int sequence, @Param("title") String title,
@@ -346,15 +367,17 @@ public interface PptAnomalyMapper {
     /** 读取事项所属版本和负责人，供反馈历史访问校验。 */
     Owner findingOwner(@Param("id") long id);
     /** 新增一次事项反馈，保存判断、说明及反馈用户。 */
-    int feedback(@Param("id") long id, @Param("judgement") String judgement, @Param("departments") String departments, @Param("explanation") String explanation, @Param("user") String user);
+    int feedback(@Param("id") long id, @Param("judgement") String judgement, @Param("departments") String departments,
+                 @Param("explanation") String explanation, @Param("user") String user,
+                 @Param("handlerFeedback") String handlerFeedback);
     /** 更新事项的反馈处理状态。 */
     int findingStatus(@Param("id") long id, @Param("status") String status);
     /** 读取数据库中的标题解析模式及表格行范围配置。 */
-    List<Entry> scopes();
-    List<com.agentscopea2a.v2.pptanomaly.PptScanRule> scanRules();
-    int deleteScanRules(@Param("title") String title);
-    int insertScanRule(@Param("rule") com.agentscopea2a.v2.pptanomaly.PptScanRule rule);
-    int renameScanRules(@Param("original") String original, @Param("title") String title);
+    List<Entry> scopes(@Param("typeId") long typeId);
+    List<com.agentscopea2a.v2.pptanomaly.PptScanRule> scanRules(@Param("typeId") long typeId);
+    int deleteScanRules(@Param("title") String title, @Param("typeId") long typeId);
+    int insertScanRule(@Param("rule") com.agentscopea2a.v2.pptanomaly.PptScanRule rule, @Param("typeId") long typeId);
+    int renameScanRules(@Param("original") String original, @Param("title") String title, @Param("typeId") long typeId);
     /** 保存解析页面，兼容更新历史跳过页面的提取结果。 */
     int createSlide(@Param("id") long id, @Param("page") int page, @Param("title") String title, @Param("texts") String texts, @Param("render") String render, @Param("mode") String mode);
     /** 锁定材料版本并读取状态，协调识别、分派和通知操作。 */
@@ -370,7 +393,7 @@ public interface PptAnomalyMapper {
     /** 标题和默认板块的映射。 */
     record TitleSection(String title, String section) {}
     /** 读取标题到板块的默认映射。 */
-    List<TitleSection> titleSections();
+    List<TitleSection> titleSections(@Param("typeId") long typeId);
     /** 将匹配到的标题板块映射固化到当前版本页面。 */
     int snapshotSections(@Param("id") long id);
     /** 合并配置及历史版本中的板块，供导入确认选择。 */
@@ -381,22 +404,35 @@ public interface PptAnomalyMapper {
     int updatePageRecognition(@Param("id") long id, @Param("page") int page, @Param("title") String title,
                               @Param("texts") String texts, @Param("mode") String mode);
     /** 首次保存标题的默认板块归属，已有映射保留原值。 */
-    int rememberSection(@Param("title") String title, @Param("section") String section);
-    int rememberScope(@Param("title") String title, @Param("mode") String mode);
+    int rememberSection(@Param("title") String title, @Param("section") String section, @Param("typeId") long typeId);
+    int rememberScope(@Param("title") String title, @Param("mode") String mode, @Param("typeId") long typeId);
     /** 读取标题已保存的默认板块归属。 */
-    String rememberedSection(@Param("title") String title);
+    String rememberedSection(@Param("title") String title, @Param("typeId") long typeId);
     /** 确保正式板块配置存在。 */
-    int ensureBoard(@Param("section") String section);
+    int ensureBoard(@Param("section") String section, @Param("typeId") long typeId);
     /** 保存或更新板块默认联系人。 */
-    int rememberBoardOwner(@Param("section") String section, @Param("owner") String owner);
+    int rememberBoardOwner(@Param("section") String section, @Param("owner") String owner, @Param("typeId") long typeId);
     /** 板块及其默认联系人。 */
     record BoardOwner(String name, String owner) {}
     /** 查询板块默认联系人配置。 */
-    List<BoardOwner> boardOwners();
+    List<BoardOwner> boardOwners(@Param("typeId") long typeId);
     /** 按板块和联系人统计当前版本的导入分派结果。 */
     List<SectionWork> importOwners(@Param("id") long id);
     /** 读取部门关键词及其目标部门配置。 */
     List<DepartmentMapping> departments();
+    List<DepartmentKeywordHandler> analysisDepartmentKeywords(@Param("versionId") long versionId);
+    List<String> keywordDepartmentsForMaterialType(@Param("materialType") String materialType);
+    List<DepartmentKeywordHandler> departmentKeywordHandlers(@Param("configIds") List<Long> configIds);
+    record DepartmentKeywordMaterialType(long configId, String name) {}
+    List<DepartmentKeywordMaterialType> departmentKeywordMaterialTypes(@Param("configIds") List<Long> configIds);
+    void deleteDepartmentKeywordMaterialTypes(@Param("id") long id);
+    void insertDepartmentKeywordMaterialTypes(@Param("configId") long configId, @Param("typeIds") List<Long> typeIds);
+    int createDepartmentKeyword(Map<String, Object> row);
+    boolean hasOverlappingDepartmentKeyword(@Param("id") Long id, @Param("name") String name,
+                                            @Param("typeIds") List<Long> typeIds);
+    boolean hasDepartmentKeywordsForMaterialType(@Param("id") long id);
+    void deleteDepartmentKeywordHandlers(@Param("id") long id);
+    void insertDepartmentKeywordHandlers(@Param("configId") long configId, @Param("userIds") List<String> userIds);
     /** 将材料版本标记为已完成识别。 */
     int markAnalyzed(@Param("id") long id);
     /** 标记导入确认快照已生成，后续发布只读取本版本事项。 */
@@ -410,13 +446,34 @@ public interface PptAnomalyMapper {
     /** 匹配历史版本同标题与部门的明确对应事项并继承反馈。 */
     int carryFeedback(@Param("id") long id);
     /** 依据继承的反馈判断更新当前事项处理状态。 */
-    int markCarriedFeedbackComplete(@Param("id") long id);
     /** 统计指定类别及筛选条件下的配置数量。 */
+    List<Entry> scopedConfigs(@Param("kind") String kind, @Param("typeId") long typeId);
+    int createScopedConfig(@Param("kind") String kind, @Param("entry") Entry entry, @Param("typeId") long typeId);
+    record ScopedDepartmentSettings(String materialType, String department, String supervisorIds,
+                                    boolean customRules, String ignoreRules, boolean keywordHandlers) {}
+
+    List<ScopedDepartmentSettings> scopedDepartmentSettings(@Param("typeId") Long typeId);
+    String scopedSupervisorIds(@Param("versionId") long versionId, @Param("department") String department);
+    int saveScopedDepartmentSettings(@Param("typeId") long typeId, @Param("settings") ScopedDepartmentSettings settings);
+    int deleteScopedDepartmentSettings(@Param("typeId") long typeId, @Param("department") String department);
+    int switchScopedDepartmentKeywordHandlers(@Param("typeId") long typeId, @Param("department") String department,
+                                             @Param("enabled") boolean enabled);
+    boolean hasScopedMaterialSettings(@Param("id") long id);
+    boolean hasUntypedMaterialBatches();
+    Long versionMaterialTypeId(@Param("id") long versionId);
+
+    long filteredConfigCount(@Param("kind") String kind, @Param("keyword") String keyword,
+                             @Param("target") String target, @Param("materialType") String materialType);
+
+    List<Entry> filteredConfigs(@Param("kind") String kind, @Param("keyword") String keyword,
+                               @Param("target") String target, @Param("materialType") String materialType,
+                               @Param("size") int size, @Param("offset") long offset);
+
     long configCount(@Param("kind") String kind, @Param("keyword") String keyword, @Param("target") String target);
     /** 按类别、名称和目标值分页查询材料类型、部门关键字及标题板块相关配置。 */
     List<Entry> configs(@Param("kind") String kind, @Param("keyword") String keyword, @Param("target") String target, @Param("size") int size, @Param("offset") long offset);
     /** 查询可选择的正式板块名称。 */
-    List<String> sections();
+    List<String> sections(@Param("typeId") long typeId);
     /** 删除指定类别下匹配主键的单条配置。 */
     int deleteConfig(@Param("kind") String kind, @Param("id") long id);
 
