@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -202,14 +203,15 @@ public class SkillCandidateSelector {
             mentionPosByName.put(c.entry().skillName(),
                     earliestMentionPos(normalizedQuestion, terms, entitySpans));
         }
-        return finish(scored, question, explicitPool.size() + levelPool.size() + restPool.size(), scored.size(),
-                termsByName, mentionPosByName);
+        return finish(scored, question, explicitPool.size() + levelPool.size() + restPool.size(),
+                scored.size(), termsByName, mentionPosByName, entitySpans);
     }
 
     private SkillCandidateSelection finish(List<ScoredSkill> scored, String question,
                                            int prePoolSize, int postPoolSize,
                                            Map<String, List<String>> termsByName,
-                                           Map<String, Integer> mentionPosByName) {
+                                           Map<String, Integer> mentionPosByName,
+                                           List<int[]> entitySpans) {
         // 两档截断看榜首: 排第一的候选命中链完整 (或显式点名) → 问题精确, 截到 maxVisibleSkills;
         // 榜首有配置了却未命中的层 (如只说了深层词) → 问题宽泛 (可信度低), 放宽到 fallbackVisibleSkills。
         boolean hadFallback = scored.isEmpty() || scored.get(0).partial();
@@ -227,6 +229,10 @@ public class SkillCandidateSelector {
         boolean onlyLevelTrack = true;
         Map<Integer, Integer> depthGroupMinRank = new HashMap<>();
         Map<Integer, Integer> depthGroupSize = new HashMap<>();
+        // G4 并列计数不含 phantom 子串候选 (1A-10 FP-04 实证): 「缺陷」mention 全部
+        // 落在「缺陷密度」mention 内部时, 该候选非独立命中 —— 与 ShapeExtractor
+        // 指标吸收同口径; 否则 depth 组虚胖会误触发 priorityDecisive 阻断 planMulti。
+        Set<String> phantom = phantomSubsumedSkills(question, termsByName, entitySpans);
         for (ScoredSkill s : scored) {
             if (!s.levelTrack()) {
                 onlyLevelTrack = false;
@@ -235,6 +241,9 @@ public class SkillCandidateSelector {
             levelTrackHits.add(new SkillCandidateSelection.LevelTrackHit(s.name(), s.depth(), s.partial(),
                     termsByName.getOrDefault(s.name(), List.of()),
                     mentionPosByName.getOrDefault(s.name(), Integer.MAX_VALUE)));
+            if (phantom.contains(s.name())) {
+                continue;
+            }
             depthGroupSize.merge(s.depth(), 1, Integer::sum);
             depthGroupMinRank.merge(s.depth(), s.globalRank(), Math::min);
         }
@@ -262,6 +271,67 @@ public class SkillCandidateSelector {
             }
         }
         return best;
+    }
+
+    /** 命中词 mention（term + normalized 坐标）。 */
+    private record TermMention(String term, int start, int end) {
+    }
+
+    /**
+     * phantom 子串候选集 (1A-10 FP-04 G4 实证): 候选的全部真命中 mention 都落在更长
+     * 兄弟候选命中词 mention 内部时（「缺陷」⊂「缺陷密度」），该候选不构成独立命中。
+     * 保底注入候选（无真命中 mention）不判 phantom。
+     */
+    private static Set<String> phantomSubsumedSkills(String question,
+                                                     Map<String, List<String>> termsByName,
+                                                     List<int[]> entitySpans) {
+        Map<String, List<TermMention>> mentions = new HashMap<>();
+        for (Map.Entry<String, List<String>> e : termsByName.entrySet()) {
+            List<TermMention> ms = new ArrayList<>();
+            for (String term : e.getValue()) {
+                for (int[] pos : SkillTermMatcher.matchPositions(question, term)) {
+                    if (!DimensionSpanScanner.inSpans(pos[0], pos[1], entitySpans)) {
+                        ms.add(new TermMention(term, pos[0], pos[1]));
+                    }
+                }
+            }
+            mentions.put(e.getKey(), ms);
+        }
+        Set<String> out = new HashSet<>();
+        for (Map.Entry<String, List<TermMention>> e : mentions.entrySet()) {
+            List<TermMention> ms = e.getValue();
+            if (ms.isEmpty()) {
+                continue;
+            }
+            boolean allSubsumed = true;
+            for (TermMention m : ms) {
+                if (!subsumedByLongerSibling(m, mentions, e.getKey())) {
+                    allSubsumed = false;
+                    break;
+                }
+            }
+            if (allSubsumed) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
+    private static boolean subsumedByLongerSibling(TermMention m,
+                                                   Map<String, List<TermMention>> mentions,
+                                                   String self) {
+        for (Map.Entry<String, List<TermMention>> o : mentions.entrySet()) {
+            if (o.getKey().equals(self)) {
+                continue;
+            }
+            for (TermMention om : o.getValue()) {
+                if (om.term().length() > m.term().length() && om.term().contains(m.term())
+                        && om.start() <= m.start() && m.end() <= om.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // ── 全局关键词优先级 (拍板⑧) ────────────────────────────────────────────

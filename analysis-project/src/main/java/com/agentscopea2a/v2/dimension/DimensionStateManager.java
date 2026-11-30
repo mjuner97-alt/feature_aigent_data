@@ -25,6 +25,7 @@ import reactor.core.publisher.Mono;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -75,6 +76,11 @@ public class DimensionStateManager {
      * 白名单内置键的词表 alias 合并进提取结果；null/读失败退化为纯正则。
      */
     private final Supplier<List<DimensionKeyConfig>> dimensionKeySupplier;
+    /**
+     * 统计组台账真值供给器（CR-04 方案1，2026-11-30 拍板）：组名 token 真值对账 +
+     * 头部时间词剥离的判定域。null/空集 = 真值不可用 → fail-open 不闸（维持原行为）。
+     */
+    private final Supplier<Set<String>> teamTruthSupplier;
     private DimensionState currentState;
 
     /**
@@ -135,10 +141,24 @@ public class DimensionStateManager {
             AliasResolver aliasResolver,
             Supplier<Set<String>> metricWordsSupplier,
             Supplier<List<DimensionKeyConfig>> dimensionKeySupplier) {
+        this(llmService, aliasResolver, metricWordsSupplier, dimensionKeySupplier, null);
+    }
+
+    /**
+     * @param teamTruthSupplier 统计组台账真值供给器（CR-04 方案1，2026-11-30 拍板）：
+     *                          返回 null/空集 = 真值不可用 → fail-open 不闸；可为 null
+     */
+    public DimensionStateManager(
+            LlmDimensionService llmService,
+            AliasResolver aliasResolver,
+            Supplier<Set<String>> metricWordsSupplier,
+            Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+            Supplier<Set<String>> teamTruthSupplier) {
         this.llmService = llmService;
         this.aliasResolver = aliasResolver;
         this.metricWordsSupplier = metricWordsSupplier;
         this.dimensionKeySupplier = dimensionKeySupplier;
+        this.teamTruthSupplier = teamTruthSupplier;
     }
 
     /**
@@ -916,6 +936,97 @@ public class DimensionStateManager {
         return trimmed.length() >= 2 && trimmed.endsWith("组") ? trimmed : token;
     }
 
+    // ==================== CR-04 方案1：组名 token 真值对账 + 头部时间词剥离 ====================
+
+    /**
+     * 头部时间词表（2026-11-30 拍板：最近/近/上/本/去/今…），长词优先。
+     * 剥离只在「整 token 真值未命中且剥后余部真值命中」时生效（真值驱动，不做裸正则
+     * 剥离）——生产中真叫「最近XX组」的组不受影响（整 token 命中即原样收值）。
+     */
+    private static final List<String> TEAM_HEAD_TIME_WORDS = List.of(
+            "最近", "上周", "上月", "本周", "本月", "今年", "去年",
+            "近", "上", "本", "去", "今", "前", "昨", "刚");
+
+    /**
+     * 反问候选上限：真值域超此规模时不反问（候选列表不可用化），按普通问题放行。
+     * 测试台账 15 组 + alias TEAM 标准名 21（并集 34）须全走通，故 50；生产超大
+     * 真值域（50+ 组）时全列反问不可用，降级放行 LLM。
+     */
+    private static final int TEAM_CLARIFY_CANDIDATE_CAP = 50;
+
+    /** unknownTeamToken 旗标在 ExplicitDimensions.extra 里的键名。 */
+    private static final String UNKNOWN_TEAM_TOKEN_KEY = "unknownTeamToken";
+
+    /**
+     * 组名 token 判定域（CR-04 方案1）：台账 统计组 distinct ∪ alias TEAM 标准名。
+     * 台账失败（null）时仍可用 alias 标准名；两者皆空 → null = fail-open 不闸。
+     */
+    private Set<String> teamTruthDomain() {
+        Set<String> truth = null;
+        if (teamTruthSupplier != null) {
+            try {
+                truth = teamTruthSupplier.get();
+            } catch (RuntimeException e) {
+                log.warn("Team truth supplier failed (fail-open): {}", e.getMessage());
+            }
+        }
+        Set<String> aliasStandards = aliasStandardNames(DimensionState.PeerDimensionType.TEAM);
+        if ((truth == null || truth.isEmpty()) && aliasStandards.isEmpty()) {
+            return null;
+        }
+        Set<String> known = new HashSet<>();
+        if (truth != null) {
+            known.addAll(truth);
+        }
+        known.addAll(aliasStandards);
+        return known;
+    }
+
+    /**
+     * 组名 token 真值对账：整 token 命中 → 原样；头部剥时间词后余部命中 → 余部
+     * （组=余部收值，剥离词留在问题文本里交时间层——能解析的形态本就被 span 屏蔽，
+     * 裸「最近」无确定性锚点，语义由 LLM 上下文承载）；仍未命中 → null。真值不可用 →
+     * 原样 fail-open。反问旗标只对「有头部时间词且剥后仍未命中」的 CR-04 形态置位；
+     * 无时间词头的未登记组名（如「个贷数据开发组」复合真组名）维持既有哲学放行，
+     * 靠工具层 deptGroupCheck 兜底（trimTeamToken 同源），不 fail-closed。
+     */
+    private String resolveTeamToken(String token) {
+        Set<String> known = teamTruthDomain();
+        if (known == null || token == null) {
+            return token;
+        }
+        if (known.contains(token)) {
+            return token;
+        }
+        String stripped = stripHeadTimeWords(token);
+        if (stripped != null && known.contains(stripped)) {
+            log.info("Team token truth miss, head time word stripped: {} -> {}", token, stripped);
+            return stripped;
+        }
+        return null;
+    }
+
+    /** 最长优先剥头：至少剥掉一个词，余部须 ≥2 字且以「组」结尾；不满足返回 null。 */
+    static String stripHeadTimeWords(String token) {
+        String current = token;
+        boolean strippedAny = false;
+        while (true) {
+            String hit = null;
+            for (String w : TEAM_HEAD_TIME_WORDS) {
+                if (current.length() - w.length() >= 2 && current.startsWith(w)) {
+                    hit = w;
+                    break;
+                }
+            }
+            if (hit == null) {
+                break;
+            }
+            current = current.substring(hit.length());
+            strippedAny = true;
+        }
+        return strippedAny && current.length() >= 2 && current.endsWith("组") ? current : null;
+    }
+
     public QuestionAnalysis analyzeQuestionRuleBased(String userQuestion) {
         QuestionAnalysis analysis = new QuestionAnalysis();
 
@@ -1277,10 +1388,25 @@ public class DimensionStateManager {
             String masked = buildMaskedQuestion(q);
             String teamToken = findTeamToken(q, masked);
             if (teamToken != null && !teamToken.startsWith("这个") && !teamToken.startsWith("那个")) {
+                // CR-04 方案1：真值对账——整 token 命中原样收；剥头时间词后命中收余部；
+                // 有时间词头且剥后仍未命中 → 旗标交短路层反问；无时间词头的未知 token
+                // 维持「未登记真组名靠工具层兜底」既有哲学放行
+                String resolvedTeam = resolveTeamToken(teamToken);
+                if (resolvedTeam == null) {
+                    if (stripHeadTimeWords(teamToken) != null) {
+                        log.info("Team token unknown after head time-word strip: {} (clarify flag set)",
+                                teamToken);
+                        explicit.setAny(UNKNOWN_TEAM_TOKEN_KEY, teamToken);
+                    } else {
+                        log.debug("Team token not in truth domain (no time head, pass-through): {}",
+                                teamToken);
+                    }
+                    resolvedTeam = teamToken;
+                }
                 explicit.setPeerDimension(
                         new DimensionState.PeerDimension(
                                 DimensionState.PeerDimensionType.TEAM,
-                                List.of(teamToken)));
+                                List.of(resolvedTeam)));
             }
         }
 
@@ -1634,7 +1760,13 @@ public class DimensionStateManager {
             String q, DimensionState.PeerDimensionType dimension, List<String> standards,
             int start, int end, List<int[]> teamSpans) {
         for (int[] span : teamSpans) {
-            if (start >= span[0] && end < span[1] && span[1] - end > 1) {
+            boolean interior = start >= span[0] && end < span[1] && span[1] - end > 1;
+            // 尾嵌入（1A-10 CR-10 挂账）：短 alias 嵌在更长组名 token 尾部（end 恰为 token
+            // 末端，如「渠道中台组」内的「中台组」→ 误带标准名「杭州二部金融市场中台组」）。
+            // 整 token 命中（start==span[0]，如「车贷组」本身就是 alias）不是嵌入，豁免；
+            // 多「组」列举 token 的尾段经 enumerationSubSpan 拆出后 end==subSpan 末端也走豁免。
+            boolean tailEmbedded = start > span[0] && end == span[1];
+            if (interior || tailEmbedded) {
                 // 数量粒度后缀豁免（维度值台账真值校验方案 §3）：token 尾巴是「两个组/3个组」
                 // 型数量短语 → 该 token 是「alias + N个组」的口语组合而非组名，不抑制。
                 // E2E 实证 2026-10-26: 「车贷、房贷两个组的风险」房贷命中被误杀丢值。
@@ -2259,7 +2391,50 @@ public class DimensionStateManager {
                 return buildClarifyText(amb.alias(), amb.dimension(), amb.candidates());
             }
         }
+        // CR-04 方案1：组名 token 真值未命中（含剥头时间词后仍未命中）→ 反问消歧
+        String unknownTeam = unknownTeamToken(analysis);
+        if (unknownTeam != null) {
+            List<String> candidates = teamClarifyCandidates();
+            if (!candidates.isEmpty() && candidates.size() <= TEAM_CLARIFY_CANDIDATE_CAP) {
+                if (currentState == null) {
+                    currentState = new DimensionState();
+                }
+                currentState.setPendingClarification(new DimensionState.PendingClarification(
+                        DimensionState.PeerDimensionType.TEAM, unknownTeam, candidates, question));
+                log.info("Unknown team token clarify pending registered: token={} candidates={}",
+                        unknownTeam, candidates);
+                return buildUnknownTeamClarifyText(unknownTeam, candidates);
+            }
+            log.info("Unknown team token {} clarify skipped (candidates unavailable or too many)",
+                    unknownTeam);
+        }
         return startTimeRangeClarificationIfAmbiguous(analysis, question);
+    }
+
+    /** 读取抽取层置的 unknownTeamToken 旗标（CR-04 方案1）；无旗标返回 null。 */
+    private static String unknownTeamToken(QuestionAnalysis analysis) {
+        if (analysis == null || analysis.getExplicitDimensions() == null) {
+            return null;
+        }
+        Object v = analysis.getExplicitDimensions().getAny(UNKNOWN_TEAM_TOKEN_KEY);
+        return v instanceof String s && !s.isBlank() ? s : null;
+    }
+
+    /** 反问候选（判定域全集，排序稳定供序号回复匹配）；真值域不可用 → 空表跳过反问。 */
+    private List<String> teamClarifyCandidates() {
+        Set<String> known = teamTruthDomain();
+        return known == null ? List.of() : known.stream().sorted().toList();
+    }
+
+    /** 未匹配组名反问文本（CR-04 方案1）：与多义反问同构，候选顺序即序号顺序。 */
+    static String buildUnknownTeamClarifyText(String token, List<String> candidates) {
+        StringBuilder sb = new StringBuilder()
+                .append("『").append(token).append("』未匹配到已知统计组，请确认具体指哪一个组：\n");
+        for (int i = 0; i < candidates.size(); i++) {
+            sb.append(i + 1).append(". ").append(candidates.get(i)).append("\n");
+        }
+        sb.append("（回复序号或名称即可）");
+        return sb.toString();
     }
 
     /**

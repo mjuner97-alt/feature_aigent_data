@@ -63,13 +63,26 @@ public class V2DimensionConfig {
             LlmDimensionService llmService,
             AliasResolver aliasResolver,
             ObjectProvider<ToolRoutingCatalogService> catalogProvider,
-            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider) {
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider,
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.PersonLedgerRepository> personLedgerProvider) {
         // §13.4 组名修剪指标词表：目录 bean 缺失或快照失败时降级为空表（只修剪虚词）
         // 口语值方案 §3.2：内置白名单键词表合并供给器（字典缺失/读失败 → 纯正则降级）
         java.util.function.Supplier<java.util.List<com.agentscopea2a.v2.dimension.DimensionKeyConfig>>
                 keySupplier = dimensionKeyRepoProvider.getIfAvailable() != null
                 ? dimensionKeyRepoProvider.getObject()::findAllEnabled
                 : null;
+        // CR-04 方案1：统计组台账真值供给器（bean 缺失/读失败 → null = fail-open 不闸）
+        java.util.function.Supplier<java.util.Set<String>> teamTruthSupplier = () -> {
+            com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger = personLedgerProvider.getIfAvailable();
+            if (ledger == null) {
+                return null;
+            }
+            try {
+                return ledger.dimensionTruthDictionary("统计组");
+            } catch (RuntimeException e) {
+                return null;
+            }
+        };
         return new DimensionStateManager(llmService, aliasResolver, () -> {
             ToolRoutingCatalogService svc = catalogProvider.getIfAvailable();
             if (svc == null) {
@@ -80,7 +93,7 @@ public class V2DimensionConfig {
             } catch (RuntimeException e) {
                 return Set.of();
             }
-        }, keySupplier);
+        }, keySupplier, teamTruthSupplier);
     }
 
     /**
@@ -109,6 +122,30 @@ public class V2DimensionConfig {
             com.fasterxml.jackson.databind.ObjectMapper objectMapper,
             @Value("${harness.a2a.dimension.key-cache-ttl-millis:300000}") long cacheTtlMillis) {
         return new com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository(dataSource, objectMapper, cacheTtlMillis);
+    }
+
+    /**
+     * S-9 合并配置面仓储（拍板 C1，2026-11-26）：独立新表 s9_shape_config，零存量表改动；
+     * 一个 skill × 一个 shape_type 一行。TTL 快照同 dimension_key_config 模式。
+     */
+    @Bean
+    public com.agentscopea2a.v2.skills.S9ShapeConfigRepository s9ShapeConfigRepository(
+            @Qualifier("gaussCustomerDataSource") DataSource dataSource,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            @Value("${harness.a2a.dimension.s9-cache-ttl-millis:300000}") long cacheTtlMillis) {
+        return new com.agentscopea2a.v2.skills.S9ShapeConfigRepository(dataSource, objectMapper, cacheTtlMillis);
+    }
+
+    /**
+     * S-9 共享服务（单一数据源双消费方，Doc 2 §8.1）：Router 只读判决 +
+     * 直接执行轨 param assembly 注入共用同一实例。
+     */
+    @Bean
+    public com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService(
+            com.agentscopea2a.v2.skills.S9ShapeConfigRepository s9ShapeConfigRepository,
+            com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository dimensionKeyConfigRepository) {
+        return new com.agentscopea2a.v2.skills.S9ShapeConfigService(
+                s9ShapeConfigRepository, dimensionKeyConfigRepository);
     }
 
     /**

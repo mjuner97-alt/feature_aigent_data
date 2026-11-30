@@ -32,8 +32,13 @@ public class DimensionSpanScanner {
 
     private static final Logger log = LoggerFactory.getLogger(DimensionSpanScanner.class);
 
-    /** S3 组名 token（与 DimensionStateManager.EXPLICIT_TEAM 同式）。 */
-    static final Pattern TEAM_TOKEN = Pattern.compile("[一-龥A-Za-z0-9]{2,}组");
+    /**
+     * S3 组名 token（与 DimensionStateManager.EXPLICIT_TEAM 同式）。{2,} 段排除功能词
+     * 字符（的/按/并/列，1A-10 PA-16 挂账）：贪婪回溯曾把「各统计组按缺陷密度排名并列出
+     * 各组」整段吞成一个 span，缺陷密度 命中被实体屏蔽判假 → selector 全体出局整轮让位。
+     * 排除后该形态只出「各统计组」「出各组」短段，指标词命中不再被吞。
+     */
+    static final Pattern TEAM_TOKEN = Pattern.compile("[[一-龥A-Za-z0-9]&&[^的按并列]]{2,}组");
 
     /** 单字实体词造成的屏蔽面过大（且无歧义价值），跳过。 */
     static final int MIN_ENTITY_WORD_LENGTH = 2;

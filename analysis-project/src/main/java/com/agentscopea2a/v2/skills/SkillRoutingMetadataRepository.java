@@ -85,12 +85,23 @@ public class SkillRoutingMetadataRepository {
             while (rs.next()) {
                 result.add(map(rs));
             }
-            cachedAll = List.copyOf(result);
-            cachedAt = System.currentTimeMillis();
         } catch (SQLException e) {
-            log.warn("findAll skill routing metadata failed: {}", e.getMessage());
+            // 抖动窗口内的半量读取绝不能当新基线: 优先回退最近一次完整快照 (挂账③ 1A-10)。
+            if (snapshot != null) {
+                log.warn("[SkillRouting] findAll 刷新失败({}), 回退最近完整快照 {} 条, 半量读取已丢弃",
+                        e.getMessage(), snapshot.size());
+                return snapshot;
+            }
+            log.warn("[SkillRouting] findAll 刷新失败且无完整快照可回退: {}", e.getMessage());
+            return result;
         }
-        return result;
+        List<SkillRoutingMetadata> complete = List.copyOf(result);
+        if (snapshot != null && complete.size() != snapshot.size()) {
+            log.warn("[SkillRouting] skill 池数量突变审计: {} -> {}", snapshot.size(), complete.size());
+        }
+        cachedAll = complete;
+        cachedAt = System.currentTimeMillis();
+        return complete;
     }
 
     /** Drops the TTL snapshot so the next read hits the database. */

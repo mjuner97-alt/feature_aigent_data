@@ -117,6 +117,29 @@ public class ChatStreamServiceImpl implements ChatStreamService {
     private final DimensionStateManager dimensionStateManager;
     private final DirectSkillExecutor directSkillExecutor;
     private final ScriptExecTool scriptExecTool;
+    /** §10.4 两段式挂接缝 (1A-2d); optional 注入 — 测试直接构造本类时可为 null (等价 flag OFF)。 */
+    private volatile com.agentscopea2a.v2.router.DirectRouteSeam directRouteSeam;
+    /** 1A-8 Probe 执行器 (只读探测, PROBE_THEN_AGENT 轮); optional 注入。 */
+    private volatile com.agentscopea2a.v2.probe.DirectProbeExecutor directProbeExecutor;
+    /** 1A-6 Probe 证据暂存 (Probe 轮 put, EvidenceInjectionHook 读, 轮末 clear); optional 注入。 */
+    private volatile com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDirectRouteSeam(com.agentscopea2a.v2.router.DirectRouteSeam directRouteSeam) {
+        this.directRouteSeam = directRouteSeam;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDirectProbeExecutor(
+            com.agentscopea2a.v2.probe.DirectProbeExecutor directProbeExecutor) {
+        this.directProbeExecutor = directProbeExecutor;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setProbeEvidenceStore(
+            com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore) {
+        this.probeEvidenceStore = probeEvidenceStore;
+    }
 
     @Autowired
     private MainAgentMapper mainAgentMapper;
@@ -495,9 +518,27 @@ public class ChatStreamServiceImpl implements ChatStreamService {
         // planAll 为空 (未命中/未配置/缺参/权限) 则照常走 LLM 链路。
         if (directSkillExecutor != null) {
             DimensionState previousState = ctx.get("dimensionState", DimensionState.class);
-            java.util.List<DirectSkillExecutor.DirectExecutionPlan> plans =
-                    directSkillExecutor.planAll(text, userId, previousState, conversationId);
-            if (!plans.isEmpty()) {
+            // §10.4 两段式 (1A-2d): flag ON 时经 DirectRouteSeam 预检+主判定; flag OFF →
+            // empty → 既有 planAll 链路逐字节一致 (NG-19)
+            java.util.Optional<com.agentscopea2a.v2.router.DirectRouteSeam.Result> routed =
+                    directRouteSeam == null
+                            ? java.util.Optional.empty()
+                            : directRouteSeam.intercept(text, userId, conversationId, previousState);
+            java.util.List<DirectSkillExecutor.DirectExecutionPlan> plans;
+            boolean agentFallback = false;
+            boolean probeThenAgent = false;
+            if (routed.isPresent()) {
+                plans = routed.get().plans();
+                // PROBE_THEN_AGENT (1A-8: 先只读探测再落穿) / AGENT_FALLBACK:
+                // 不走原执行循环, 不写维度状态 (WP-1 ISOLATE), 落穿 LLM 链路
+                agentFallback = routed.get().verdict()
+                        == com.agentscopea2a.v2.router.DirectRouteSeam.Verdict.AGENT;
+                probeThenAgent = routed.get().verdict()
+                        == com.agentscopea2a.v2.router.DirectRouteSeam.Verdict.PROBE;
+            } else {
+                plans = directSkillExecutor.planAll(text, userId, previousState, conversationId);
+            }
+            if (!plans.isEmpty() && !agentFallback && !probeThenAgent) {
                 // 正式写维度状态（继承/别名/clarifiedPeer 回填），与 LLM 路径共用;
                 // 只有决定短路后才写，回退路径的解析仍由 DimensionStateMiddleware 独立执行
                 dimensionStateManager.processQuestionInContext(ctx, text);
@@ -527,6 +568,20 @@ public class ChatStreamServiceImpl implements ChatStreamService {
                         conversationId,
                         plans.stream().map(DirectSkillExecutor.DirectExecutionPlan::skillName).toList());
                 Mono.fromRunnable(() -> runDirectExecutionMulti(streamCtx, strategy, plans, cleanup))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .subscribe();
+                return emitter;
+            }
+            if (probeThenAgent) {
+                // 1A-8 PROBE_THEN_AGENT (§14/§16/§17.3): 只读探测 → 渲染 (渲染≠请求完成,
+                // ISO-7) → 证据暂存 (NG-12) → 落穿 LLM 链路。不写维度状态 (WP-1 ISOLATE)。
+                // /ai/chat 协议差异 (PR-7): 无 ActivityFeed 工具事件, 进度走 think 状态行。
+                final String probeQuestion = text;
+                log.info("Probe-then-agent round (/ai/chat): sessionId={} plans={}",
+                        conversationId,
+                        plans.stream().map(DirectSkillExecutor.DirectExecutionPlan::skillName).toList());
+                Mono.fromRunnable(() -> runProbeThenAgent(streamCtx, strategy,
+                                routed.get(), probeQuestion, plans, userMsg, ctx, inFlight, cleanup))
                         .subscribeOn(Schedulers.boundedElastic())
                         .subscribe();
                 return emitter;
@@ -593,6 +648,7 @@ public class ChatStreamServiceImpl implements ChatStreamService {
                     } catch (Exception e) {
                         log.warn("emitter.complete() 失败: sessionId={}", streamCtx.conversationId, e);
                     }
+                    clearProbeEvidence(streamCtx);
                     cleanup.run();
                 });
         streamCtx.timeoutWatchdog.set(timeoutWatchdog);
@@ -600,6 +656,19 @@ public class ChatStreamServiceImpl implements ChatStreamService {
         timeoutWatchdog.scheduleNormal();
 
         // 在 boundedElastic 调度器上异步启动流式订阅，避免阻塞 Servlet 容器线程
+        launchAgentStream(streamCtx, strategy, userMsg, ctx, inFlight, cleanup);
+
+        return emitter;
+    }
+
+    /**
+     * Agent 链路启动体（1A-8 从 stream() 提取，直执落穿与 Probe-then-Agent 轮共用）：
+     * boundedElastic 上触发 runner 事件流订阅（monitorTermination 挂 cleanup），
+     * 句柄写入 streamCtx/inFlight。
+     */
+    private void launchAgentStream(StreamContext streamCtx, ResponseStrategy strategy,
+                                   Msg userMsg, RuntimeContext ctx, InFlightCall inFlight,
+                                   Runnable cleanup) {
         Mono.fromRunnable(() -> {
             try {
                 // 核心：触发 Agent 流式事件流（文本增量、工具调用、最终结果等事件）
@@ -619,12 +688,103 @@ public class ChatStreamServiceImpl implements ChatStreamService {
                 // 同步暴露给 interrupt 端点：超时可强制 dispose
                 inFlight.subscription().set(d);
             } catch (Exception e) {
-                log.error("v2 stream failed for sessionId={}", conversationId, e);
+                log.error("v2 stream failed for sessionId={}", streamCtx.conversationId, e);
                 handleStreamError(streamCtx, e, strategy);
             }
         }).subscribeOn(Schedulers.boundedElastic()).subscribe();
+    }
 
-        return emitter;
+    /**
+     * Probe-then-Agent 轮（1A-8，§14/§16/§17.3，/ai/chat 同款）：boundedElastic 上先跑
+     * 只读探测，按 PR-1 渲染探测结果（fenced stdout 并入答案；有数据段以 text finish=false
+     * 非终态即时下发，Vue 追加渲染——内网慢模型用户提前有数据）、PR-2 渲染失败段
+     * （Agent 继续），证据束暂存供 EvidenceInjectionHook 注入（NG-12），最后落穿
+     * Agent 链路。渲染 ≠ 请求完成（ISO-7）：不 complete emitter，不发 text 终态
+     * finish=true（最终答案由 handleStreamSuccess 一次性下发）。不写维度状态（ISOLATE）。
+     */
+    private void runProbeThenAgent(StreamContext ctx, ResponseStrategy strategy,
+                                   com.agentscopea2a.v2.router.DirectRouteSeam.Result routed,
+                                   String question,
+                                   java.util.List<DirectSkillExecutor.DirectExecutionPlan> plans,
+                                   Msg userMsg, RuntimeContext runtimeCtx, InFlightCall inFlight,
+                                   Runnable cleanup) {
+        try {
+            ctx.hasSentExecuting.set(true);
+            com.agentscopea2a.v2.probe.ProbeOutcome outcome = directProbeExecutor == null
+                    ? new com.agentscopea2a.v2.probe.ProbeOutcome(
+                            com.agentscopea2a.v2.probe.ProbeState.PROBE_NO_DIRECT_PLAN,
+                            java.util.List.of(), false)
+                    : directProbeExecutor.probe(plans);
+            for (com.agentscopea2a.v2.probe.ProbeInvocationResult r : outcome.results()) {
+                boolean hasData = r.hasData();
+                sendVisibleThinkStatus(ctx, strategy, hasData
+                        ? "探测完成：script_exec\n" : "探测未返回数据：script_exec\n");
+                String segment = hasData
+                        ? fenceStdout(r.stdout())
+                        : "探测执行未返回数据（" + r.status()
+                                + (r.error() == null ? "" : "：" + r.error())
+                                + "），将由分析智能体继续处理。\n";
+                String title = probeSegmentTitle(ctx.answerContent.length() > 0);
+                ctx.answerContent.append(title).append(segment);
+                if (hasData) {
+                    // Vue 端 text finish=false 是追加语义（pending 保持）: 探测结果即时下发，
+                    // 内网慢模型场景用户提前有数据; Agent 终文由 AgentResultEvent 重置
+                    // answerContent 后随终态追加, 不重复。
+                    strategy.sendText(ctx, TextPayload.chunk(title + segment, false));
+                }
+            }
+            stashProbeEvidence(ctx, routed == null ? null : routed.decision(), question, outcome, plans);
+            sendVisibleThinkStatus(ctx, strategy,
+                    "以上为只读探测结果，接下来交给分析智能体补充完整结论…\n");
+        } catch (Exception e) {
+            // PR-2/ISO-8: Probe 失败不阻断 Agent 链路, 降级为纯 Agent 轮
+            log.error("Probe round failed, degrading to pure agent: sessionId={}",
+                    ctx.conversationId, e);
+        } finally {
+            try {
+                if (ctx.hasSentExecuting.get()) {
+                    strategy.sendThink(ctx, ThinkPayload.done(AGENT_RETURN_NAME));
+                }
+            } catch (Exception e) {
+                log.warn("Probe think-done 发送失败: sessionId={}", ctx.conversationId, e);
+            }
+            launchAgentStream(ctx, strategy, userMsg, runtimeCtx, inFlight, cleanup);
+        }
+    }
+
+    private static String probeSegmentTitle(boolean needSeparator) {
+        return (needSeparator ? "\n\n" : "") + "【探测结果】\n";
+    }
+
+    /** 证据束暂存（1A-6/1A-8）：AgentFallbackContext 八项输入 → ProbeEvidenceStore，轮末清理。 */
+    private void stashProbeEvidence(StreamContext ctx,
+                                    com.agentscopea2a.v2.router.RouterDecision decision,
+                                    String question,
+                                    com.agentscopea2a.v2.probe.ProbeOutcome outcome,
+                                    java.util.List<DirectSkillExecutor.DirectExecutionPlan> plans) {
+        if (probeEvidenceStore == null) {
+            return;
+        }
+        try {
+            com.agentscopea2a.v2.probe.ProbeEvidenceBundle bundle =
+                    com.agentscopea2a.v2.probe.ProbeEvidenceMapper.toBundle(outcome, question,
+                            ctx.conversationId, DirectSkillExecutor.PlanOrigin.NEW_REQUEST, plans);
+            probeEvidenceStore.put(ctx.userId, ctx.conversationId,
+                    com.agentscopea2a.v2.probe.AgentFallbackContext.of(decision, bundle, plans));
+        } catch (Exception e) {
+            log.warn("Probe 证据暂存失败 (降级为纯 Agent, 不阻塞): sessionId={}", ctx.conversationId, e);
+        }
+    }
+
+    /** 1A-8: Probe 证据单轮生命周期, 轮末清理 (TTL 10min 兜底; 非 Probe 轮无 put, no-op)。 */
+    private void clearProbeEvidence(StreamContext ctx) {
+        try {
+            if (probeEvidenceStore != null) {
+                probeEvidenceStore.clear(ctx.userId, ctx.conversationId);
+            }
+        } catch (Exception e) {
+            log.warn("Probe evidence clear failed: sessionId={}", ctx.conversationId, e);
+        }
     }
 
     // ── Event handling ──────────────────────────────────────────────────────
@@ -934,6 +1094,7 @@ public class ChatStreamServiceImpl implements ChatStreamService {
      * 避免 HTTP 500。其他错误（streaming 中途真异常、空响应）仍走 error 路径。
      */
     private void handleStreamError(StreamContext ctx, Throwable error, ResponseStrategy strategy) {
+        clearProbeEvidence(ctx);
         if (isClientDisconnected(error)) {
             log.info("Client disconnected before stream completion: sessionId={}", ctx.conversationId);
             try {
@@ -995,6 +1156,7 @@ public class ChatStreamServiceImpl implements ChatStreamService {
     private void handleStreamSuccess(StreamContext ctx, ResponseStrategy strategy) {
         log.info("[COMPLETE] Request finished: conversationId={} thinkLen={} answerLen={}",
                 ctx.conversationId, ctx.thinkContent.length(), ctx.answerContent.length());
+        clearProbeEvidence(ctx);
         try {
             // 仅在确实发送过"执行中"时才发送"已执行"，保证成对
             if (ctx.hasSentExecuting.get()) {

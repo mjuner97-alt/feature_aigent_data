@@ -16,11 +16,11 @@ Phase 0.1 的目标：在保证复杂请求能够完整执行的前提下，尽�
 
 最终架构三模式：
 
-- **Mode A — Direct Fast Path**：Rule-Based Router 通过 **Request Shape Analysis**（确定性、无 LLM）确认请求形态明确且 Direct Plan 完整覆盖 → 走既有 Direct 执行，零新增开销。产品目标：**至少 80% 简单数据分析请求进入 Fast Path**（待 Shadow Mode 实测验证）。
+- **Mode A — Direct Fast Path**：Rule-Based Router 通过 **Request Shape Analysis**（确定性、无 LLM）确认请求形态明确且 Direct Plan 完整覆盖 → 走既有 Direct 执行，零新增开销。产品目标：**至少 80% 简单数据分析请求进入 Fast Path**（待上线后按决策日志实测验证）。
 - **Mode B — Direct Probe → Evidence-Augmented Agent**：Request Shape 不确定或 Direct Coverage 存在缺口 → 至多一次 bounded Direct Probe（非提交性）→ 结构化 Evidence → Agent 携带**完整原始请求** + Evidence 继续规划、补充执行，完成整个 Request。
 - **Mode C — Agent Fallback 直达**：Probe 无执行发生（无合法 Plan / 不支持形态）→ 直接以完整原始请求进入 Agent。
 
-核心设计原则：禁止 LLM 路由；禁止伪概率；Hard Coverage Constraints 优先于 Confidence；Fail-Closed；Probe Success ≠ Request Completion；Agent Goal = Original Full User Request；Same Skill ≠ Same Invocation；冻结决策（Option C / R1–R8 / PlanOrigin / Snapshot Isolation / Whole-Request Yield / Multi-Skill G1–G7 / V1-V2）完整继承。
+核心设计原则：禁止 LLM 路由；禁止伪概率；Confidence 枚举化为准入清单判定（第一版无数值，0.8 废弃）；Hard Coverage Constraints 优先于置信评估；Fail-Closed；Probe Success ≠ Request Completion；Agent Goal = Original Full User Request；Same Skill ≠ Same Invocation；冻结决策（Option C / R1–R8 / PlanOrigin / Snapshot Isolation / Whole-Request Yield / Multi-Skill G1–G7 / V1-V2）完整继承。
 
 ## 2. Background & Problem Statement
 
@@ -62,7 +62,7 @@ Probe Evidence   ≠ Request Objective ≠ Request Completion
 - 不调用 LLM 做请求分类；不进行额外 Probe；不增加不必要的 Agent Planning；
 - 直接沿用现有 Direct Skill Execution；保持低延迟、低 Token、低成本。
 
-产品目标：**至少 80% 的简单数据分析请求能够进入 Fast Path**。80% 是待通过 Shadow Mode 和实际数据验证的产品目标，不是未经测量的既定事实。文档区分：目标值（80%）/ 当前实测值（待测）/ Shadow 观测值（待采集）/ 上线验收值（Gate 判定）。
+产品目标：**至少 80% 的简单数据分析请求能够进入 Fast Path**。80% 是待通过上线后决策日志和实际数据验证的产品目标，不是未经测量的既定事实。文档区分：目标值（80%）/ 当前实测值（待测）/ 上线灰度观测值（待采集）/ 上线验收值（Gate 判定）。
 
 ### 3.2 Complex Request Completion
 
@@ -84,7 +84,7 @@ Probe Evidence   ≠ Request Objective ≠ Request Completion
 | N-4 | 双 Ask 单 Pending 现状（同一会话同一时刻仅一个 Pending 槽位）不在 Phase 1A 解决范围 |
 | N-5 | 多实例部署语义 |
 | N-6 | 新增 PlanOrigin 枚举值或改变三值语义 |
-| N-7 | Probability-calibrated Confidence（不做概率校准；Confidence 只是辅助指标） |
+| N-7 | Probability-calibrated Confidence（第一版无数值 Confidence，准入用枚举清单判定，见 §16 与 Doc 2 §11） |
 | N-8 | 把 Probe 强制限制为单 Skill/单 Script；或因 Multi-Skill Plan 存在就无限制运行整个 Plan |
 | N-9 | 维度数量 / 指标数量 / Skill 数量作为复杂度的唯一依据；机械地把所有多维度请求判为 Agent |
 | N-10 | Pending 回答中新增目标语义（既有消费语义已知限制，Phase 1A 不解决） |
@@ -98,14 +98,14 @@ Probe Evidence   ≠ Request Objective ≠ Request Completion
 | # | 冻结决策 | 要点 | 落点 |
 |---|---|---|---|
 | F-01 | Option C（Context-Aware Follow-up Guard） | 仅限 LEGACY_FOLLOWUP；R1–R8 原样；与 Router 分层互不介入 | 本档 §22；Doc 2 §24–§25、Golden Matrix CR-06/CR-11 |
-| F-02 | R1–R8 | Pending 绕过 / Pure Ask 例外 / R3 八前置条件 / 语义覆盖证据 / 任务替换独立识别 / 上下文缺失 Fail-Closed / 多 Plan 边界 / Shadow-Enforcement 一致性 | 本档 §5.1 |
+| F-02 | R1–R8 | Pending 绕过 / Pure Ask 例外 / R3 八前置条件 / 语义覆盖证据 / 任务替换独立识别 / 上下文缺失 Fail-Closed / 多 Plan 边界 / 运行模式与异常边界 | 本档 §5.1 |
 | F-03 | PlanOrigin | 三值冻结（NEW_REQUEST / PENDING_CONTINUATION / LEGACY_FOLLOWUP）；显式元数据；禁文本推断 | 本档 §22.3 |
 | F-04 | Snapshot Isolation | Candidate vs Committed 生命周期隔离；12 条不变量 + 13 行状态表；规划期不提交 | 本档 §22.1 |
 | F-05 | Whole-Request Yield | 现役范围=§7.5；Probe 路径 ≠ Partial Yield；被禁模式=部分 Direct+仅剩余交 ReAct | 本档 §20 |
 | F-06 | Pending 契约 | P1（pending.put⟺Ask Plan 存在）/P2（Yield 清孤儿）/P3（键）+A1–A5；TTL 5min 不变 | 本档 §22.2 |
 | F-07 | Multi-Skill G1–G7 | 完整保留原始资格判定逻辑；禁止通过 Router 重构破坏 | 本档 §21 |
 | F-08 | V1/V2 Parity | 双端点对等接入；SSE 不合并；v1 不豁免 | 本档 §23 |
-| F-09 | Shadow Mode | Shadow 不改变实际执行路径；不执行 Probe；零副作用 | 本档 §24 |
+| F-09 | 上线与回退 | route flag 两态（OFF/ON）；OFF=完全回到现状，一键回退；Shadow Mode 移除 | 本档 §24 |
 | F-10 | recordResult 语义 | 只有满足既有 Direct 成功标准的实际执行才能更新成功历史；Probe 不触发 | 本档 §22.4 |
 
 ### 5.1 R1–R8（完整继承）
@@ -124,7 +124,7 @@ Probe Evidence   ≠ Request Objective ≠ Request Completion
 
 **R7 — 多 Plan 边界。** 不引入新的多 Plan 机制；不因 Plan 数量大于 1 就自动 Yield；Legacy Follow-up 当前只产生一个 Plan，不得扩展为同一 Skill 多实例；不新增多 Pending。
 
-**R8 — Shadow、Enforcement 和异常边界。** 区分六类语义（正常 Yield/评估异常/关闭/Shadow/Enforcement/人工回滚）。Enforcement 下 DIRECT_ALLOWED 才进 Direct；评估异常 Fail-Closed；不得出现部分 Direct 后再整体 ReAct。GUARD_DISABLED 不属异常分母；GUARD_EVALUATION_FAILURE 计入异常率分子分母。H7：异常率严格小于 0.5%（等于亦 BLOCKED）；可复现系统性异常单独阻断；不得为 Follow-up 场景单独放宽阈值。
+**R8 — 运行模式和异常边界。** 区分五类语义（正常 Yield/评估异常/关闭/ON 运行/人工回滚）。ON 下 Router 判定准入才进 Direct；评估异常 Fail-Closed；不得出现部分 Direct 后再整体 ReAct。GUARD_DISABLED 不属异常分母；GUARD_EVALUATION_FAILURE 计入异常率分子分母。H7：异常率严格小于 0.5%（等于亦 BLOCKED）；可复现系统性异常单独阻断；不得为 Follow-up 场景单独放宽阈值。
 
 ## 6. Architecture Evolution
 
@@ -140,8 +140,8 @@ Probe Evidence   ≠ Request Objective ≠ Request Completion
           ▼
 阶段 3 — 本 V2 基线（Canonical）
           │  新增 Request Shape Analysis 五视角为 Router 核心；
-          │  Hard Coverage Constraints 优先于 Confidence；
-          │  Shadow 明确不执行 Probe；Evidence 7 态；Golden Matrix 扩展
+          │  Hard Coverage Constraints 优先于置信评估；Confidence 枚举化无数值；
+          │  Shadow Mode 移除（上线=flag 直接启用+一键回退）；Evidence 7 态；Golden Matrix 扩展
           ▼
 Phase 1A Implementation（以两份 V2 文档为唯一入口）
 ```
@@ -178,28 +178,32 @@ flowchart TD
 
 ### 7.2 Router Decision Flow
 
+挂接点为**两段式**（§10.4 细则，Doc 2 §10.4）：接入点 A（planAll 前，预检）+ 接入点 B（planAll 返回后、执行分发前，主判定）；planAll 原样执行，一行业为不改。
+
 ```text
 User Request
     ↓
-既有 Pending / Continuation 检查（不变）
+【接入点 A — planAll 之前轻量预检】
     ├── 有效 Pending Continuation → 既有续问处理（Router 不介入）
-    └── 非有效 Pending Continuation
+    ├── LEGACY_FOLLOWUP 轮？（PlanOrigin 显式标记）
+    │       └── 是 → Option C R1–R8（不变）
+    ├── 指代信号检测（PL-4 通道解锁判定）
+    └── F-0 覆盖域快筛（纯元数据查询，S-3/S-4）
             ↓
-LEGACY_FOLLOWUP 轮？（PlanOrigin 显式标记）
-    ├── 是 → Option C R1–R8（不变）
-    └── 否（NEW_REQUEST 主路径）
+planAll 原样执行（consumePending / G1–G7 / 旁路 / 反问判定 / 规划，零改动）
             ↓
-Request Shape Analysis（确定性，无 LLM）
-    Metric Shape / Dimension Shape / Dimension Relationship Shape
-    / Objective Shape / Direct Plan Coverage Shape
-            ↓
-Coverage Evaluation：COMPLETE / PARTIAL / UNCERTAIN / UNSUPPORTED
-            ↓
-Router Decision Policy
-    ├── Shape 明确 + Coverage COMPLETE + Hard Constraints 全过 → DIRECT_FAST_PATH
-    ├── Shape 不确定 或 Coverage PARTIAL/UNCERTAIN → PROBE_THEN_AGENT
-    ├── Coverage UNSUPPORTED / 无合法 Plan → AGENT_FALLBACK（无 Probe）
-    └── 规则冲突 / 评估异常 → fail-closed PROBE_THEN_AGENT
+【接入点 B — planAll 返回后、执行分发前主判定】
+    ├── Plan 集合含 Ask Plan → Router 整体豁免让位，Ask 照常下发
+    └── 否 → Request Shape Analysis（确定性，无 LLM）
+                Metric / Dimension / Relationship / Objective / Direct Plan Coverage
+                ↓
+        Coverage Evaluation：COMPLETE / PARTIAL / UNCERTAIN / UNSUPPORTED
+                ↓
+        Router Decision Policy（CF 判定式，§16）
+            ├── F-0 过 + COMPLETE + 十项全 PASS + N 表零命中 → DIRECT_FAST_PATH（原执行循环照跑）
+            ├── PARTIAL / UNCERTAIN / 准入未过 → PROBE_THEN_AGENT
+            ├── UNSUPPORTED（形态不支持）→ AGENT_FALLBACK（无 Probe）
+            └── 规则冲突 / 评估异常 → fail-closed PROBE_THEN_AGENT
 ```
 
 ### 7.3 Probe / Evidence / Agent Lifecycle
@@ -252,6 +256,16 @@ Router 不负责：完整自然语言任务规划、复杂语义任务拆分、�
 
 Router **不是**：关键词分类器、conjunction 检测器、「和」判断器、「最高」判断器、Skill 数量判断器、Dimension 数量判断器、无法解释的 Confidence Score 黑盒。
 
+### 8.1.1 挂接方式（两段式 — 2026-11-25 拍板）
+
+Router 以**两段式**挂入执行链路，契约见 Doc 2 §10.4：
+
+- **接入点 A（planAll 之前）**：轻量预检 — PlanOrigin 显式标记、有效 Pending+LEGACY_FOLLOWUP 放行（R1 契约）、指代信号检测（PL-4）、F-0 覆盖域快筛。
+- **planAll 原样执行**：一行业为不改，Router 不侵入规划内部。
+- **接入点 B（planAll 返回后、执行分发前）**：主判定 — Plan 集合含 Ask Plan → 整体豁免让位；否则 Coverage（§9）+ CF 判定式（§16）→ 路由分发（Fast Path / Probe / Agent）。
+
+planAll 规划期写点全清单进 WP-1 台账（Doc 2 §16）。**缝审计已完成（2026-11-26）**：v2 :461→:504 / v1 :499→:602-625 双侧缝均实测存在，v1 无缝补建条件不触发（报告 `docs/202611/phase1a/phase1a-baseline-audit-report.md`）。
+
 ### 8.2 Deterministic Analysis Principle
 
 请求形态分析必须优先利用系统**已经具备的确定性信息**，禁止为判断请求是否简单而引入 LLM 分类调用。Router 输入来源：
@@ -262,7 +276,7 @@ Router **不是**：关键词分类器、conjunction 检测器、「和」判断
 
 ### 8.3 判定原则（冻结）
 
-- **Hard Coverage Constraints 优先于 Confidence**：即使 Confidence 很高，只要 Direct Coverage 存在确定性缺口，也不能进入 Fast Path。
+- **Hard Coverage Constraints 优先于置信评估**：Fast Path 准入采用枚举清单判定（§16 与 Doc 2 §11 CF-1~CF-6），第一版无数值 Confidence（0.8 设计值废弃）；即使清单命中多好，只要 Direct Coverage 存在确定性缺口，也不能进入 Fast Path。
 - Fail-Closed：规则冲突、评估异常、无法确定 → PROBE_THEN_AGENT。
 - 最终原则：Router 只有在足够明确地确认请求形态明确且 Direct Plan 完整覆盖时才允许 Fast Path；其他一切无法确定的情况都不能默认当成简单问题。
 - 规则可解释、可审计、可测试；Reason Codes 为低基数结构化枚举且实际参与决策。
@@ -298,6 +312,8 @@ Coverage Evaluation
 
 以上仅是逻辑契约；具体数据结构必须依据当前项目实现确定。
 
+**落点声明（2026-11-25 拍板；同日代码核实后修订，同日第二轮补强）**：Objectives 是**请求侧的 Router 只读结构体**（RequestObjectives：**metrics + integrations 两字段**——metrics=层级关键词命中且不含保底注入词，integrations 由 S-9 词表归类；维度信号有既有载体不重复建模），不是 Plan 的属性——Plan 零改动。覆盖判定 = ObjectiveCoverage 对账器三步纯规则对账：指标=层级关键词承载**四道门**（承载 / 存量轨混入直接兜底 / **未消纳残余 fail-closed**（拍板 B：剥离后词表消化不了的实义片段 → 转 Probe/Agent，补词表外指标词盲区）/ **同 skill 双分支 fail-fast**（R1：并列主体段形态不同或 S-9 辖域钉不定 → UNCERTAIN 整体转，不扩展 planMulti））、维度=Plan 条目自带证据（params vs params_schema）、整合=S-9 归类 + params_schema **参数组合存在性**（值参数+轴参数齐才承载成立；轴正确性残余归灰度归因；与 drillDown 注入机制同构，脚本配了对应参数则注入由脚本内部加工，不统一拒绝）；只判承载存在性，语义级"是否完整回答"不做。机制配套：B 点候选可见性=planAll 附带只读 selection 快照（②a）；跨轮整合信号随追问轮快照走（integrationSignals，写入方=直接执行轨，Router 零写入）；注入归属直接执行轨 param assembly（drillDown 同构位置，与快照通道同批交付）；S-9 词表单一数据源双消费方共享服务；S-9 span 吞并「最高的那个人」整体、优先于指代词解析。细则与四态映射见 Doc 2 §8.1。
+
 ## 10. Metric Shape
 
 识别请求中的指标集合。可能来源：Skill Routing Keywords、Tool Routing Metadata、topicTags、metricTags、Metric Catalog、已有 Metrics Extraction。
@@ -325,9 +341,15 @@ Coverage Evaluation
 - 对已配置的动态维度：利用现有确定性解析能力识别其维度身份，**不能仅因为它不是 Built-in Dimension 就判定为复杂问题**（Case 10）。
 - 对无法识别的维度：**不得擅自认定为不存在**；不得通过硬编码词表强制否定；应标记为 **Unknown / Uncertain Dimension Signal**，进入 Probe / Agent Fallback 评估。
 
-### 11.3 DimensionState Projection Limit（Case 11，冻结约束）
+### 11.3 DimensionState Projection Limit & Signal Arbitration（Case 11，冻结约束 + 2026-11-25 优化）
 
 如果当前 `DimensionState` 仅保留一个 Peer Dimension，但原始用户请求中同时出现应用、产品线、统计组：**Router 不得只依据 DimensionState 判定为单 Peer Dimension**。必须保留和检查原始请求中的维度信号、Explicit Extraction、Direct Plan 以及 Invocation Parameters。
+
+在上述冻结约束之上，维度信号按以下三层规则仲裁（细则见 Doc 2 §3.4 PL-1~PL-8）：
+
+- **新鲜度边界**：Router 主维度信号源 = 当轮 Explicit Extraction 结果；DimensionState Map 降级为「指代消解专用通道」，仅当请求出现指代信号（「那个应用」「刚才那个产品线」等）时才被显式查询；历史轮残留值在无指代信号时不得进入 Router 判定视野；指代解析出的值只填过滤参数，不改 shape。
+- **max() 仲裁**：shape 复杂度取四路来源（请求文本 / 当轮抽取 / Plan 参数 / 指代通道）的最复杂者，任一路检出复杂形态即整轮生效；禁止多数表决，空来源 ≠ 「简单」票（宁可误入 Probe，不可误入 Fast Path）。
+- **禁折叠（F-ND）**：有值维度 + 下钻词永不折叠为单维过滤——「产品线B + 各统计组」必须保持「过滤 + 下钻」双结构；`expandProductLineToGroups` 开关 OFF（默认）时该形态 Coverage 不得为 COMPLETE，开关读取失败 fail-closed 为 UNCERTAIN。
 
 ## 12. Dimension Relationship Shape
 
@@ -401,13 +423,20 @@ Router 必须识别的关系形态：
 
 ## 16. Fast Path Admission
 
-满足以下全部条件时，优先 Fast Path（Mode A）：
+准入采用**枚举清单判定**（2026-11-25 拍板）：第一版**无数值 Confidence**（原 ≈0.8 设计值废弃，D-5 改写），判定式（细则见 Doc 2 §11 CF-1~CF-6）：
+
+```
+Fast Path 准入 ⟺ F-0 通过 ∧ Coverage=COMPLETE ∧ 十项全 PASS ∧ 负向封闭表（N-1~N-7）零命中 ∧ 无异常
+```
+
+- **F-0 覆盖域前置门**：全部指标/维度信号落在直接执行覆盖域内（Skill 层级标签 ∪ tool 目录标签，元数据查询）。出域 = 覆盖缺口 → Probe 照常尝试可执行部分（照常渲染、零额外 LLM 消耗）→ Agent 补缺口；仅 UNSUPPORTED（形态不支持）直达 Agent 不 Probe。
+- **正向清单**：以下十项每项判定值 ∈ {PASS / FAIL / UNRESOLVED}，UNRESOLVED 按 FAIL（fail-closed），禁止加权打分：
 
 1. 请求形态明确（Request Shape 五视角均可确定性判定）；
 2. Objective 结构清晰；
-3. 指标与维度提取稳定；
+3. 指标与维度提取稳定（以既有检索机制输出为准：层级关键词并集覆盖全指标=PASS，多候选=多 skill 直接执行合法；覆盖缺口或存量轨混入=FAIL；元数据行缺失=UNRESOLVED。本项只判「信号→候选」层，组合正确性归第 4/5 项与 CV-5）；
 4. 当前 Direct Plan 可以完整覆盖（Coverage = COMPLETE）；
-5. 执行实例数量与请求一致；
+5. 执行实例数量与请求一致（核对基准=「请求形态 × 参数类型」：多值×array 参数单次执行合法（数组承载 List）；多值×scalar 需重复调用现状 Plan 表达不了=FAIL/PA-05 形态；多 skill 各 1 Plan=N 次合法）；
 6. 参数配置完整；
 7. 没有未知的执行依赖；
 8. 没有无法表达的维度关系（含 Peer Dimension / Cross-Level / Drill-Down 检查）；
@@ -417,6 +446,10 @@ Router 必须识别的关系形态：
 示例：「11月版本各部门的缺陷密度」——若当前 Direct Plan 可以完整覆盖，则进入 Fast Path。
 
 **负向证据（均不构成准入依据）**：Skill 命中（单个或多个）、参数抽取成功或参数完整、Script 存在或可执行、Script 执行成功、返回非空结果、Plan/参数/维度数量本身、DimensionState 投影结果（§11.3）。
+
+**负向封闭表（N-1~N-7，结构性条目）**：Unknown Dimension Signal、动态维度语义不确定、Invocation Plan Mismatch、执行依赖不确定、Integration 超单次执行、§3.4 投影不一致保守升级、时间残余歧义（既有时间轨归一失败且未触发反问的边缘形态；反问出口走既有 Ask 链路，不属 Router 负向证据）。
+
+**能力复查（替代词否决，2026-11-25 拍板；同日修订，同日第二轮补强）**：聚合比较/输出实体类信号（最高/topN/对比/趋势/「最高的人」）不构成词表否决——归类到抽象形态枚举（TOP_N/RANKING/COMPARISON/TREND/DISCOVERY 等）后做能力判定：`能力 = params_schema 参数组合存在性（单一真相源：值参数 + 轴参数两者齐，拍板⑥；绑定关系由 S-9 合并配置面 params_binding 列声明，2026-11-26 拍板 C1——params_schema 无轴语义推不出）∪ 合并配置面声明（原 S-8，辅助说明）`；整合信号按动态维度信号机制注入（与 drillDown 同构）：脚本配了对应参数 → 注入参数值、脚本内部加工 → 正常准入；没配 → fail-closed 不支持（宁可多走 Probe），**不统一拒绝**。**注入主体 = 直接执行轨 param assembly**（drillDown 同构位置，拍板①：现状组装循环只认 paramMapping→DimensionExtraction 类型化字段，S-9 信号无提取字段、params_schema 配了 topN 也无值可填，须在组装点补 S-9 注入；与 integrationSignals 快照通道同批交付）——Router 禁改 Plan，只读判决；S-9 词表单一数据源双消费方共享服务。轴正确性（脚本实际排序字段/升降序）规则判不了，残余归灰度归因。否决权统一收归覆盖机制。指代信号不否决：解析唯一 → 填值继续准入；解析失败/歧义 → UNCERTAIN → Probe→Agent（S-9 span 吞并「最高的那个人」整体、优先于指代词解析，避免误发指代反问）。
 
 ## 17. Direct Probe
 
@@ -453,6 +486,18 @@ PROBE_TIMEOUT          超时
 ```
 
 **失败语义（冻结）**：除 PROBE_SUCCESS 外均为正常分支——不得阻止 Agent 继续处理完整原始请求，不得据此将请求判为最终失败，不计入异常率。
+
+**渲染契约（2026-11-25 用户拍板）**：Probe 的真实执行结果**照常渲染给用户**——成功、部分、失败、为空、超时、截断各态均按既有渲染契约下发（失败块沿用脚本失败继续语义）。渲染属**过程数据**，不产生请求完成信号（ISO-7 不变）；Agent 最终答案只输出覆盖缺口结论、不重复已渲染整表；渲染不改变状态隔离（不写历史 / 不提交 Snapshot / 不碰 Pending，详见 Doc 2 §17.3）。用户基于已渲染内容的追问因无 Committed Snapshot 按既有 fail-closed 转入 Agent/ReAct（拍板接受）。
+
+### 17.4 写点隔离三分类（2026-11-25 拍板）
+
+Probe 复用现有执行链路，链路上的写点代码（跨轮状态、历史记录、记忆镜像等）不区分 Probe 与正式执行。除 ISO-1~10 语义约束外，落地按写点台账三分类执行（细则见 Doc 2 §16 WP-1~WP-5）：
+
+- **SKIP**（正式执行历史类，Probe 跳过）：recordResult、recordLastExec、Pending、ledger mirror、episodic、daily file；
+- **ISOLATE**（副本读写 copy-on-write，Probe 结束丢弃副本，正式轮真写）：DimensionState Map——Probe 侧写若留痕，下一轮台账窄化/家族消解会把脏值当用户历史意图消费（如 Probe 写入 统计组=国库组 后，下一轮「产品线B的缺陷密度」被不可见地收窄），产生用户看不出的数据错误；
+- **KEEP**（过程数据，照常但打 probe 标签）：决策日志、渲染事件流。注意渲染事件本身 KEEP，但其下游持久化（如 ledger mirror 挂事件流捕获响应）SKIP——按下游效果分类，不按事件本身。
+
+机制上以统一 Probe 域标记（RuntimeContext probe=true）+ 单点守卫实现，禁止逐点散写 if-probe；验证用状态指纹夹具对全 6 态做执行前后 diff（除 KEEP 外零变化）。
 
 ## 18. Probe Evidence
 
@@ -576,6 +621,7 @@ G1–G7 完整保留：
 - 已验证代码事实：`planFollowupDirect` 规划期 `recordLastExec`(:1311) 在 Guard 前写入 → Candidate/Committed 生命周期隔离是 Phase 1A 强制约束；Probe 列为「非提交性执行」，受同一隔离契约约束。
 - 多 Plan 轮次整体成功标准未明确前，不得将「部分 Plan 成功」认定为整体成功（1A 前置条件）。
 - 连续多轮污染测试（强制验收）：Turn1 成功产生 S1 → Turn2 候选 S2 被 YIELD → Turn3 必须仍以 S1 为历史上下文。
+- integrationSignals 字段（2026-11-25 第二轮拍板③）：追问轮快照新增跨轮整合信号（{词, 轴, 值}）；直接执行轨 ask 流程写入、consumePending 重建时并入（Router 零写入）；写入/读取方均在直接执行轨，P1 写入不变式不受影响；隔离契约同等适用。
 
 ### 22.2 Pending
 
@@ -609,36 +655,19 @@ G1–G7 完整保留：
 
 已验证代码事实：v1 = ChatController(:48) → ChatStreamServiceImpl(:70)，planAll(:499)；v2 = V2ChatController(:53) → V2ChatStreamServiceImpl，planAll(:461)、空列表 → ReAct(:504-525)、dimensionState 写点(:465)、consumeClarification(:340-344)、pending TTL 5min(:442)、snapshot TTL 30min(:453)；DirectSkillExecutor 共享单例 bean（V2SkillConfig :209）；consumePending 在 planAll 最前(:573-578)；multi.enabled 默认 false(:226)；Vue 前端走 v1（frontend/src/api/chat.ts:97），React /pm 走 v2。
 
-**不得未经审计认定两个 Pipeline 完全相同**；1A-0 必须核实差异（v1 planAll 空列表分支行为、v1 SSE 硬约束适用性、v1 侧写点位置——详见 Doc 2 §33）。
+**Pipeline 差异已审计（2026-11-26，报告 `docs/202611/phase1a/phase1a-baseline-audit-report.md`）**：v1 planAll 空列表有 ReAct 兜底（落穿 :602-625）、v1 SSE 反问轮纯一次性 text 事件现状即满足（:484-491/:506-516）、v1 写点与 v2 对称（WP-1 台账见审计报告 §4）。
 
-## 24. Shadow Mode
+**双端点全量接入（2026-11-25 用户拍板；2026-11-26 依 1A-0 审计修订）**：v1 与 v2 均接入 Router/Probe/Agent——核心逻辑（Router Core / Probe / Evidence / Agent Handoff 契约）100% 共享，接入面（Service 挂接 / SSE 渲染 / 写点隔离 / E2E）×2。**修订：原「v1 无 middleware/hook 体系、八项 Agent 输入（Doc 2 §20）需 1A-8 补建」前提经审计不成立**——v1 ChatStreamServiceImpl(:109/:143) 注入同一个 HarnessA2aRunnerV2 单例，middleware 为 runner 级共享装配，注入机制对 v1 同等生效；1A-8 收窄为 v1 渲染差异适配 + 双端点 E2E。v1 验收 Gate 与 v2 同权。
 
-Shadow Mode 不改变实际用户请求的执行路径：
+## 24. 上线与回退契约（2026-11-25 拍板：Shadow Mode 移除）
 
-```text
-Current Production Decision
-        │
-        ├── Execute Existing Path
-        │
-        └── Shadow Router
-                │
-                ├── Request Shape
-                ├── Confidence
-                ├── Decision
-                ├── Reason Codes
-                ├── Metric Signals
-                ├── Dimension Signals
-                ├── Hierarchy Signals
-                ├── Objective Signals
-                ├── Direct Coverage
-                └── Expected Route
-```
+**Shadow Mode 整体移除**，不做旁听式影子验证。风险依据：
 
-**必须评估的指标**：Fast Path Precision / Fast Path Recall / Complex Request Detection / Objective Coverage Gap Detection / Repeated Invocation Detection / Dimension Combination Detection / Hierarchical Drill-down Detection / Multiple Metric Detection / False Fast Path / False Probe / Probe Cost / Agent Cost / Fast Path Latency / Probe Latency / Request Completion Rate。
+- 准入方向无新增风险：DIRECT_FAST_PATH = 原执行循环照跑，误准入的最坏结果 = 按现状行为处理（自带全部既有守卫）；
+- 否决方向代价可控：误否决仅多走 Probe/Agent（变慢不变错）；
+- 归因机制不依赖 Shadow：决策日志（RouteCode + 原因码 + 命中条目明细）上线后即可逐规则归因错例（D-5）。
 
-**冻结约束**：Shadow Mode **不执行 Probe**（Router 仅计算并记录判定）；Shadow 不污染 Snapshot、Pending、recordResult；Shadow 判定不提交 Snapshot；Shadow 判定不计入异常率分母。
-
-必须设计从 Shadow 到 Enforcement 的阶段和 Kill Switch（本档 §25/§26）。
+上线模式仅两态：**OFF / ON**（route flag，端点维度配置）。OFF = 完全回到现状（一键回退保证）；ON = Router 按 §7.2 两段式挂接生效。上线观测指标（route 分布、准入率、reason_code 频次、Probe/Agent 兜底率、判定耗时）从决策日志统计，错例由用户反馈与结果异常触发的逐规则事后归因；阈值灰度期定标（D-5/D-6）。细则见 Doc 2 §28。
 
 ## 25. Rollout Strategy
 
@@ -647,11 +676,11 @@ Architecture Baseline（本档 + Doc 2）
         ↓
 Phase 1A Contracts and Tests（1A-0 ~ 1A-8）
         ↓
-Shadow Mode（1A-9；仅记录判定，不执行 Probe）
+上线与回退验证（1A-9；route flag 两态行为 + 决策日志落盘核对）
         ↓
 Golden E2E（1A-10）
         ↓
-Metrics Evaluation（15 项 Shadow 指标实测；false_fast_path / false_probe 阈值定标）
+Metrics Evaluation（上线灰度期决策日志统计；false_fast_path / false_probe 阈值定标，D-5/D-6）
         ↓
 Independent Review（1A-11；Critical/Major 修复）
         ↓
@@ -662,51 +691,52 @@ Controlled Rollout（双端点独立；默认 OFF）
 Kill Switch / Rollback
 ```
 
-模式框架：每端点开关 × 三模式（OFF / SHADOW / ENFORCEMENT），默认 OFF；DB 配置 + 有界 TTL 缓存 + 双端点独立配置 + 安全默认 OFF；三类故障分法（配置不可用 ≠ 算法异常 ≠ 主动回滚）。
+模式框架：每端点 route flag × 两模式（OFF / ON），默认 OFF；DB 配置 + 有界 TTL 缓存 + 双端点独立配置 + 安全默认 OFF；三类故障分法（配置不可用 ≠ 算法异常 ≠ 主动回滚）。
 
 ## 26. Kill Switch
 
 - 每端点开关可独立关闭；关闭后请求回退既有 Direct/ReAct 原路径；行为与升级前现状一致；
 - 关闭动作不属于异常分母；
 - 任一端点可独立回退，不影响另一端点；
-- 人工回滚为六类语义之一（R8），独立计量与告警；
-- Golden Case CR-16 验证 Kill Switch 演练。
+- 人工回滚为五类语义之一（R8），独立计量与告警；
+- Golden Case CR-15 验证 Kill Switch 演练。
 
 ## 27. Architecture Risks
 
 | # | 风险 | 缓解 |
 |---|---|---|
-| R-1 | False Fast Path（复杂请求被放行 Fast Path） | Hard Coverage Constraints + false_fast_path_rate Shadow 定标后方可 Enforcement |
+| R-1 | False Fast Path（复杂请求被放行 Fast Path） | Hard Coverage Constraints（准入失败=现状行为）+ false_fast_path_rate 灰度期定标 |
 | R-2 | False Probe（简单请求被送 Probe+Agent） | 成本代价无正确性风险；false_probe_rate 定标 |
 | R-3 | Probe 成本（Multi-Skill Plan 全量执行过重） | bounded Probe Contract（预算参数 1A 冻结）；禁止无限制运行整个 Plan |
 | R-4 | 规划期 recordLastExec 污染 | Candidate/Committed 隔离为 1A 强制约束 + 连续多轮污染测试 |
 | R-5 | v1/v2 行为分叉 | 1A-0 差异清单 + G-Parity 对照；divergence = 发布 Blocker |
 | R-6 | 维度识别不足（动态维度/Unknown Dimension 误判） | Unknown/Uncertain Dimension Signal fail-closed 进 Probe/Agent；禁硬编码否定 |
 | R-7 | Agent 接入破坏既有 Runtime | 强制复用现有 Context Assembly/Runtime/SSE；平行实现禁止 |
-| R-8 | H7 异常率超限 | 严格 <0.5%；系统性异常单独阻断；Shadow 先行 |
+| R-8 | H7 异常率超限 | 严格 <0.5%；系统性异常单独阻断；灰度期先行观测 |
 
 ## 28. Deferred Decisions
 
 | # | 待定项 | 说明 |
 |---|---|---|
-| D-1 | Mode C（Shadow 后的第三模式扩展）延期 | 不纳入 MVP；主路径双模式已覆盖目标；Shadow 数据产出后重估 |
+| D-1 | Mode C（第三模式扩展）延期 | 不纳入 MVP；主路径双模式已覆盖目标；上线数据产出后重估 |
 | D-2 | Probe「一次」的确切含义 | 单 Invocation vs 单 Plan 集合执行；以现有代码实际执行模型为准，1A-0 审查后记录 |
 | D-3 | Evidence DTO 字段名 | 架构层锁最低信息集；字段名依现有代码确定（1A-5） |
 | D-4 | Probe 预算数值 | Time/Result Size/Tool Call/Invocation 数量上限（实施前必须冻结的配置，1A-4 默认保守值起步） |
-| D-5 | false_fast_path / false_probe 阈值与 Confidence 定标 | 初始 ~0.8 为设计值未经实验验证；计算依据 1A 定义并支持 Shadow 调整；阈值 Shadow 实测后定标 |
-| D-6 | Fast Path ≥80% 目标的实测校准 | 设计目标非承诺；Shadow 定标 |
-| D-7 | DimensionState 投影限制的代码现状 | 「仅保留一个 Peer Dimension」须 1A-0 审计核实并据此定 Router 输入策略 |
-| D-8 | v1 planAll(:499) 空列表分支行为 | 1A-0 最高优先级前置验证 |
+| D-5 | false_fast_path / false_probe 阈值定标 | Confidence 已枚举化（无数值，0.8 废弃）；调优对象 = 准入/负向清单条目与能力声明配置数据（按上线后决策日志错例逐规则归因）；阈值灰度期实测后定标 |
+| D-6 | Fast Path ≥80% 目标的实测校准 | 设计目标非承诺；上线后按决策日志 route 分布实测校准 |
+| D-7 | DimensionState 投影限制的代码现状 | **CLOSED（2026-11-26 审计）**：DimensionState.java:41 结构性单 PeerDimension 槽位，写入侧整体覆盖无多值共存 |
+| D-8 | v1 planAll(:499) 空列表分支行为 | **CLOSED（2026-11-26 审计）**：v1 空列表落穿 :602-625 runner.streamEvents 有 ReAct 兜底，无 Yield 退化 |
 | D-9 | 多 Plan 轮次整体成功标准 | 部分成功 ≠ 整体成功，标准须先明确 |
 | D-10 | M-C 双 Ask 单 Pending / 多实例部署 / 独立 Coverage Runtime | 历史拍板明确不在本期范围 |
+| D-11 | 第二轮新门调优：双分支检测/未消纳残余的误杀与漏判、S-9 轴正确性残余、跨轮整合信号显式取消残余、词表裹长变形 | 漏判=静默残缺，误杀=转 Probe/Agent（慢不错）；灰度期按决策日志错例逐门归因补规则 |
 
 ## 29. Phase 1A Implementation Boundary
 
 Phase 1A 以 Doc 2 §33 实施序列（1A-0 ~ 1A-12）为唯一入口：
 
-- **允许**：Request Shape Model 建模、Rule Router 实现、Direct Coverage Guard、bounded Probe、Evidence Model、Agent Fallback 接入、Isolation 测试、V1/V2 集成、Shadow、Golden E2E；
+- **允许**：Request Shape Model 建模、Rule Router 实现、Direct Coverage Guard、bounded Probe、Evidence Model、Agent Fallback 接入、Isolation 测试、V1/V2 集成、上线与回退验证、Golden E2E；
 - **禁止**：提前实现（本阶段不写代码）；修改业务代码；修改现有 Direct Skill Execution；改变运行时行为；将复杂度简化为关键词判断；重建/破坏 Multi-Skill；
-- **前置阻塞项**：v1 planAll(:499) 空列表分支行为验证（最高优先级）；Probe 预算数值冻结；多 Plan 成功标准明确；
+- **前置阻塞项**：~~v1 planAll(:499) 空列表分支行为验证~~（已闭环，2026-11-26 审计 D-8 CLOSED）；Probe 预算数值冻结；多 Plan 成功标准明确；
 - 每阶段 Scope/Dependencies/Deliverables/Tests/Exit Criteria/Risks 见 Doc 2 §33。
 
 ## 30. Final Decision Summary
@@ -715,11 +745,11 @@ Phase 1A 以 Doc 2 §33 实施序列（1A-0 ~ 1A-12）为唯一入口：
 |---|---|---|
 | 1 | 架构 | Rule-Based Fast Path Router + Direct Probe + Evidence-Augmented Agent Fallback |
 | 2 | Router 核心 | Request Shape Analysis Engine（五视角），复用既有确定性配置，禁硬编码目录，禁 LLM |
-| 3 | 路由决策 | DIRECT_FAST_PATH / PROBE_THEN_AGENT / AGENT_FALLBACK；Hard Coverage Constraints > Confidence；冲突/异常 fail-closed |
-| 4 | 维度判定 | Built-in vs Dynamic 区分；Unknown Dimension fail-closed；禁 DimensionState 单一投影依赖；禁维度数量机械判定 |
+| 3 | 路由决策 | DIRECT_FAST_PATH / PROBE_THEN_AGENT / AGENT_FALLBACK；Hard Coverage Constraints > 置信评估（Confidence 枚举化，无数值：F-0 前置门 + 十项三态 + 负向封闭表 + 能力复查）；冲突/异常 fail-closed |
+| 4 | 维度判定 | Built-in vs Dynamic 区分；Unknown Dimension fail-closed；禁 DimensionState 单一投影依赖；禁维度数量机械判定；维度信号四路 max() 仲裁 + 状态 Map 指代通道 + F-ND 禁折叠（PL-1~PL-8） |
 | 5 | 关系判定 | 同级并列 / 跨层级 / 层级下钻 / 多级分组必须识别并落到 Direct Plan Coverage |
 | 6 | Fast Path 准入 | 10 项全过；负向证据清单排除 Skill 命中等伪证据；80% 为待验证产品目标 |
-| 7 | Probe | bounded、至多一次、复用既有执行、非提交性、6 态、失败属正常分支 |
+| 7 | Probe | bounded、至多一次、复用既有执行、非提交性、6 态、失败属正常分支；结果照常渲染（过程数据，Agent 只补结论）；写点台账三分类（SKIP/ISOLATE/KEEP）+ 统一域标记守卫 + 状态指纹验证 |
 | 8 | Evidence | 结构化 7 态 + objectiveCoverage 字段；Same Skill ≠ Same Invocation |
 | 9 | Agent | 12 项职责冻结；完整原始请求 + Coverage Gaps；复用现有 Runtime |
 | 10 | 完成语义 | Request Completion 五项覆盖之和；Partial/Probe Success ≠ Completion |
@@ -728,10 +758,11 @@ Phase 1A 以 Doc 2 §33 实施序列（1A-0 ~ 1A-12）为唯一入口：
 | 13 | PlanOrigin | 三值冻结；Probe ≠ 正式 Direct Execution |
 | 14 | Snapshot/Pending/recordResult | 隔离契约原样；Probe 列扩展为非提交性 |
 | 15 | V1/V2 | Service 层分别集成；共享 Router Core；SSE 不合并；v1 不豁免 |
-| 16 | Shadow | 不执行 Probe；15 项指标；零副作用 |
+| 16 | 上线与回退 | Shadow Mode 移除；route flag 两态（OFF/ON）；OFF=完全回到现状；错例决策日志逐规则归因 |
 | 17 | Rollout/Kill Switch | 七段晋级；双端点独立开关；默认 OFF |
 | 18 | 异常 | H7 严格 <0.5%；系统性异常单独阻断 |
 | 19 | 文档权威 | 本档 + Doc 2 为唯一 Canonical Baseline；历史文档 SUPERSEDED 保留 |
+| 20 | Objective 对账补强（2026-11-25 第二轮） | Step 1 四道门（承载/存量轨混入/未消纳残余 B 门/同 skill 双分支 R1 fail-fast，不扩展 planMulti）；Step 3 承载=params_schema 值参数+轴参数组合存在性（⑥）；注入归属直接执行轨 param assembly（①，与 integrationSignals 快照通道同批交付）；B 点候选可见性=planAll 附带只读快照（②a）；S-9 span 吞并优先于指代词解析（⑤） |
 
 ---
 

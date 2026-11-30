@@ -263,4 +263,27 @@ class DimensionStateManagerEmbeddedAliasTest {
         assertNull(analyzePeer("q2_1_dual_time_demo 的达标率"));
         assertEquals(List.of("F-FPA"), analyzePeer("FPA4季度需求项的平均生命周期").getValues());
     }
+
+    @Test
+    void tailEmbeddedShortAliasInsideLongerTeamTokenIsSuppressed() {
+        // 1A-10 CR-10: 「渠道中台组」内的「中台组」(尾嵌入, end==token 末端) 曾因
+        // end<span 守卫逃逸抑制 → 误带标准名「杭州二部金融市场中台组」双值。
+        // 抑制后台账轨 team token 照常出 渠道中台组。
+        String question = "渠道中台组的缺陷密度";
+        DimensionState.PeerDimension peer = analyzePeer(question);
+        assertEquals(PeerDimensionType.TEAM, peer.getType());
+        assertEquals(List.of("渠道中台组"), peer.getValues());
+        assertEquals(0, manager.analyzeQuestionRuleBased(question)
+                        .getAliasResolution().resolved().size(),
+                "尾嵌入的『中台组』不应产出标准名");
+    }
+
+    @Test
+    void tailEmbeddedAliasWithStandardContainingTokenIsKept() {
+        // 尾嵌入豁免的另一面: 「金融市场交易报价组」内「交易报价组」尾嵌入, 但
+        // standard「杭州二部金融市场交易报价组」包含整个 token ⇒ 保留并归一化。
+        DimensionState.PeerDimension peer = analyzePeer("金融市场交易报价组的缺陷密度");
+        assertEquals(PeerDimensionType.TEAM, peer.getType());
+        assertEquals(List.of("杭州二部金融市场交易报价组"), peer.getValues());
+    }
 }

@@ -84,6 +84,7 @@ export type ChatEvent =
   | { type: 'process'; process: ProcessEvent }
   | { type: 'toolOutputUpdate'; process: ProcessEvent }
   | { type: 'scriptOutput'; output: string; toolCallId?: string }
+  | { type: 'answerPartial'; text: string; source: string | null }
   | { type: 'done'; fullText: string; conversationId: string }
   | { type: 'error'; error: string };
 
@@ -166,6 +167,16 @@ export async function* streamChat(req: ChatRequest): AsyncGenerator<ChatEvent> {
               toolCallName: json.toolCallName ?? undefined,
               toolOutput: json.toolOutput ?? undefined,
             },
+          };
+        } else if (eventName === 'answer_partial') {
+          // Probe round early rendering (2026-11-30): non-terminal answer segment
+          // sent right after a probe script_exec completes, so the user sees the
+          // data while the (slow) agent is still working. The final done event
+          // replaces the main bubble with the full answer — append, do NOT break.
+          yield {
+            type: 'answerPartial',
+            text: typeof json.lineResult === 'string' ? json.lineResult : '',
+            source: json.source ?? null,
           };
         } else if (eventName === 'script_output') {
           yield {
