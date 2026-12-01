@@ -13,7 +13,7 @@ const props = defineProps<{ canManageAllConfigurations: boolean }>();
 const emit = defineEmits<{ changed: [] }>();
 const departments = ref<string[]>([]);
 const editableDepartments = ref<string[]>([]);
-const switchingDepartments = ref(new Set<string>());
+const pendingKeywordHandlers = ref(new Map<string, boolean>());
 const department = ref('');
 const typeFilter = defineModel<string>('materialType', { default: '' });
 const typeOptions = ref<string[]>([]);
@@ -207,8 +207,8 @@ async function save() {
 async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
   const { name, materialType } = row;
   const key = rowKey(row);
-  if (switchingDepartments.value.has(key)) return;
-  switchingDepartments.value.add(key);
+  if (pendingKeywordHandlers.value.has(key)) return;
+  pendingKeywordHandlers.value.set(key, enabled);
   try {
     await updatePptScopedDepartmentSettings(name, materialType, { enabled });
     const saved = scopedSettings.value.find(item => item.department === name && item.materialType === materialType);
@@ -216,7 +216,7 @@ async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
   } catch (cause) {
     ElMessage.error(cause instanceof Error ? cause.message : '关键字经办人开关保存失败');
   } finally {
-    switchingDepartments.value.delete(key);
+    pendingKeywordHandlers.value.delete(key);
   }
 }
 
@@ -281,8 +281,8 @@ onMounted(load);
       </el-table-column>
       <el-table-column label="关键字经办人" width="145">
         <template #default="{ row }">
-          <el-switch v-if="row.name" :model-value="row.keywordHandlers"
-            :aria-label="`${row.name}关键字经办人`" :loading="switchingDepartments.has(rowKey(row))"
+          <el-switch v-if="row.name" :model-value="pendingKeywordHandlers.get(rowKey(row)) ?? row.keywordHandlers"
+            :aria-label="`${row.name}关键字经办人`" :loading="pendingKeywordHandlers.has(rowKey(row))"
             :disabled="!canMaintain(row.name) || deleting"
             @change="toggleKeywordHandlers(row, $event === true)" />
           <span v-else class="unavailable-action">—</span>
@@ -291,9 +291,9 @@ onMounted(load);
       <el-table-column label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <div v-if="canMaintain(row.name)" class="supervisor-actions">
-            <el-button v-if="row.name" link type="primary" :disabled="deleting || switchingDepartments.has(rowKey(row))"
+            <el-button v-if="row.name" link type="primary" :disabled="deleting || pendingKeywordHandlers.has(rowKey(row))"
               @click="openEditor(row)">编辑</el-button>
-            <el-button link type="danger" :disabled="deleting || switchingDepartments.has(rowKey(row))"
+            <el-button link type="danger" :disabled="deleting || pendingKeywordHandlers.has(rowKey(row))"
               @click="remove(row)">删除</el-button>
           </div>
           <span v-else class="unavailable-action">—</span>

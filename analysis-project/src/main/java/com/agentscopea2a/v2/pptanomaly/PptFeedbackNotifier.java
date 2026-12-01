@@ -87,9 +87,9 @@ public class PptFeedbackNotifier {
         return persistence.materialNotificationsEnabledThisWeek(versionId, LocalDateTime.now(CHINA));
     }
 
-    private boolean notificationsAllowed(long versionId) {
+    private boolean overdueReminderAllowed(long versionId) {
         var now = LocalDateTime.now(CHINA);
-        return persistence.materialNotificationsAllowed(versionId, now, weekMinute(now));
+        return persistence.materialOverdueReminderAllowed(versionId, now, weekMinute(now));
     }
 
     /** 在业务事务提交后排队发送指定版本通知，并保留本次请求地址。 */
@@ -117,7 +117,7 @@ public class PptFeedbackNotifier {
     private void dispatchInitialNotices() {
         try {
             var now = LocalDateTime.now(CHINA);
-            for (long versionId : persistence.pendingInitialNoticeVersions(now, weekMinute(now))) {
+            for (long versionId : persistence.pendingInitialNoticeVersions(now)) {
                 dispatch(versionId, baseUrl);
             }
         } catch (RuntimeException e) {
@@ -150,7 +150,7 @@ public class PptFeedbackNotifier {
         List<PptAnomalyMapper.CompletionReport> reports;
         try {
             var now = LocalDateTime.now(CHINA);
-            reports = persistence.pendingCompletionReports(now, weekMinute(now));
+            reports = persistence.pendingCompletionReports(now);
         } catch (RuntimeException e) {
             log.warn("例会材料完成报告通知扫描失败", e);
             return;
@@ -168,7 +168,7 @@ public class PptFeedbackNotifier {
         long version = report.versionId();
         String department = report.department();
         if (!"ANALYZED".equals(persistence.lockVersion(version)) || !persistence.completionReportPending(report.id())) return;
-        if (!notificationsAllowed(version)) return;
+        if (!notificationsEnabledThisWeek(version)) return;
         var saved = persistence.reportRecipients(department, report.versionId());
         var to = saved == null ? List.<String>of() : configuredRecipients(saved.toJson());
         var analysis = departmentAnalysis(version, department, true);
@@ -183,7 +183,7 @@ public class PptFeedbackNotifier {
         String body = reportBody(version, label, department, url, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
-        if (!notificationsAllowed(version)) return;
+        if (!notificationsEnabledThisWeek(version)) return;
         sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
         persistence.markCompletionReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc));
     }
@@ -200,7 +200,7 @@ public class PptFeedbackNotifier {
     void dispatchAssignmentNotices() {
         try {
             var now = LocalDateTime.now(CHINA);
-            for (var notice : persistence.pendingAssignmentNotices(now, weekMinute(now))) sendAssignmentNotice(notice);
+            for (var notice : persistence.pendingAssignmentNotices(now)) sendAssignmentNotice(notice);
         } catch (RuntimeException e) {
             log.warn("例会事项分派通知扫描失败", e);
         }
@@ -238,7 +238,7 @@ public class PptFeedbackNotifier {
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
                     to, "METRIC", cc);
-            if (!notificationsAllowed(notice.versionId())) return;
+            if (!notificationsEnabledThisWeek(notice.versionId())) return;
             try {
                 sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
             } catch (RuntimeException e) {
@@ -302,7 +302,7 @@ public class PptFeedbackNotifier {
     private void dispatch(long versionId, String notificationBaseUrl) {
         List<PptAnomalyMapper.FeedbackNotice> notices;
         try {
-            if (!notificationsAllowed(versionId)) return;
+            if (!notificationsEnabledThisWeek(versionId)) return;
             notices = persistence.feedbackNotices(versionId);
         } catch (RuntimeException e) {
             log.warn("例会材料通知查询失败，版本 {}", versionId, e);
@@ -330,7 +330,7 @@ public class PptFeedbackNotifier {
         try {
             transaction.executeWithoutResult(status -> {
                 if (!"ANALYZED".equals(persistence.lockVersion(first.versionId()))) return;
-                if (!notificationsAllowed(first.versionId())) return;
+                if (!notificationsEnabledThisWeek(first.versionId())) return;
                 // 取得版本锁后重新查询，避免并发检查使用已发送的候选记录。
                 var current = persistence.feedbackNotices(first.versionId()).stream()
                         .filter(notice -> "PENDING".equals(notice.kind()))
@@ -357,7 +357,7 @@ public class PptFeedbackNotifier {
                     }
                 }
                 if (!firstTime.isEmpty()) {
-                    if (!notificationsAllowed(first.versionId())) {
+                    if (!notificationsEnabledThisWeek(first.versionId())) {
                         status.setRollbackOnly();
                         return;
                     }
@@ -441,8 +441,9 @@ public class PptFeedbackNotifier {
     static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material) {
         String subject = automaticSubject(material);
         String stage = material.versionName();
-        if (material.versionNo() >= 2 && ("初稿".equals(stage) || "终稿".equals(stage))) {
-            return "【" + stage + "材料更新】" + subject;
+        if ("初稿".equals(stage) || "终稿".equals(stage)) {
+            String action = material.hasEarlierSameStage() ? "更新" : "分析";
+            return "【" + stage + "材料" + action + "】" + subject;
         }
         return subject;
     }
@@ -503,7 +504,7 @@ public class PptFeedbackNotifier {
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
         LocalDateTime sentAt = null;
-        if (!notificationsAllowed(version)) return;
+        if (!overdueReminderAllowed(version)) return;
         try {
             sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
             sentAt = LocalDateTime.now(CHINA);
@@ -526,12 +527,9 @@ public class PptFeedbackNotifier {
             if (!"ANALYZED".equals(persistence.lockVersion(versionId))) {
                 throw new IllegalStateException("材料未完成识别");
             }
-            if (!notificationsAllowed(versionId)) {
-                String reason = notificationsEnabledThisWeek(versionId)
-                        ? "当前不在该例会类型配置的通知时段内"
-                        : "仅可在报告上传当周且通知开启时发送";
+            if (!notificationsEnabledThisWeek(versionId)) {
                 throw new org.springframework.web.server.ResponseStatusException(
-                        org.springframework.http.HttpStatus.CONFLICT, reason);
+                        org.springframework.http.HttpStatus.CONFLICT, "仅可在报告上传当周且通知开启时发送");
             }
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
             sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);

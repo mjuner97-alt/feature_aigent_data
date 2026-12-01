@@ -224,7 +224,7 @@ public class PptKeywordConfigController {
     private static void validateReminderWindows(List<PptAnomalyMapper.ReminderWindow> windows) {
         for (var window : windows) {
             if (window == null || window.startMinute() == null || window.endMinute() == null) {
-                throw bad("请填写完整通知时段");
+                throw bad("请填写完整逾期提醒时段");
             }
             int start = window.startMinute();
             int end = window.endMinute();
@@ -233,11 +233,11 @@ public class PptKeywordConfigController {
                 throw bad("请选择有效的通知开始和结束时间");
             }
             if (start >= end) throw bad("开始时间必须早于结束时间");
-            if (window.daily() != windows.get(0).daily()) throw bad("请选择统一的通知周期");
+            if (window.daily() != windows.get(0).daily()) throw bad("请选择统一的逾期提醒周期");
         }
         var sorted = windows.stream().sorted(Comparator.comparingInt(PptAnomalyMapper.ReminderWindow::startMinute)).toList();
         for (int i = 1; i < sorted.size(); i++) {
-            if (sorted.get(i).startMinute() < sorted.get(i - 1).endMinute()) throw bad("通知时段不能重叠，请调整后再保存");
+            if (sorted.get(i).startMinute() < sorted.get(i - 1).endMinute()) throw bad("逾期提醒时段不能重叠，请调整后再保存");
         }
     }
 

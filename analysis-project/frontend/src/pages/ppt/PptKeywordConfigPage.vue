@@ -312,7 +312,7 @@ const materialEditorWindowValues = computed(() => materialEditorWindows.value.ma
   endMinute: weekMinute(materialEditorWeekly.value ? window.endDay : 0, window.endTime || ''),
 })));
 const windowTimeErrors = computed(() => materialEditorWindowValues.value.map(({ startMinute, endMinute }) => {
-  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute)) return '请填写完整通知时段';
+  if (!Number.isInteger(startMinute) || !Number.isInteger(endMinute)) return '请填写完整逾期提醒时段';
   return startMinute >= endMinute ? '开始时间必须早于结束时间' : '';
 }));
 let reminderWindowId = 0;
@@ -683,7 +683,7 @@ async function save() {
       return;
     }
     if (reminder.windows && notificationWindowsOverlap(reminder.windows)) {
-      ElMessage.warning('通知时段不能重叠，请调整后再保存');
+      ElMessage.warning('逾期提醒时段不能重叠，请调整后再保存');
       return;
     }
     if (!Number.isInteger(reminder.intervalMinutes) || reminder.intervalMinutes < 1) {
@@ -866,7 +866,7 @@ async function showMaterialTypeInUse(name: string) {
             <template #default="{ row }">{{ row.materialTypes?.length ? row.materialTypes.join('、') : '未配置' }}</template>
           </el-table-column>
           <el-table-column prop="name" :label="active === 'material-type' ? '材料类型' : '匹配关键字'" min-width="180" />
-          <el-table-column v-if="active === 'material-type'" label="通知时段" min-width="286">
+          <el-table-column v-if="active === 'material-type'" label="逾期提醒时段" min-width="286">
             <template #default="{ row }">
               <div v-if="reminderSettings[row.id]">
                 <div v-for="window in reminderWindows(reminderSettings[row.id]!)" :key="`${window.startMinute}-${window.endMinute}`" class="schedule-display">
@@ -1047,10 +1047,10 @@ async function showMaterialTypeInUse(name: string) {
               <div class="reminder-editor-fields">
                 <div class="notification-period">
                   <div>
-                    <strong>通知时段</strong>
-                    <small>仅在报告上传当周发送，按北京时间计算</small>
+                    <strong>逾期提醒时段</strong>
+                    <small>仅限制逾期提醒，按北京时间计算</small>
                   </div>
-                  <el-radio-group v-model="materialEditorWeekly" aria-label="通知时段设置方式">
+                  <el-radio-group v-model="materialEditorWeekly" aria-label="逾期提醒时段设置方式">
                     <el-radio-button :value="false">当周每天</el-radio-button>
                     <el-radio-button :value="true">按星期设置</el-radio-button>
                   </el-radio-group>

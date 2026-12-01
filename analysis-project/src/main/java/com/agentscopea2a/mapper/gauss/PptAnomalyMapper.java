@@ -61,8 +61,7 @@ public interface PptAnomalyMapper {
     int enqueueAssignmentNotice(@Param("event") String event, @Param("version") long version,
             @Param("finding") long finding, @Param("recipient") String recipient,
             @Param("previousDepartment") String previousDepartment, @Param("previousHandlers") String previousHandlers);
-    List<AssignmentNotice> pendingAssignmentNotices(@Param("now") java.time.LocalDateTime now,
-                                                   @Param("weekMinute") int weekMinute);
+    List<AssignmentNotice> pendingAssignmentNotices(@Param("now") java.time.LocalDateTime now);
     AssignmentNotice lockAssignmentNotice(@Param("event") String event, @Param("recipient") String recipient);
     int finishAssignmentNotice(@Param("event") String event, @Param("recipient") String recipient,
                               @Param("status") String status);
@@ -120,11 +119,11 @@ public interface PptAnomalyMapper {
                               @Param("typeId") long typeId, @Param("groupId") String groupId);
     int renameBatchMaterialType(@Param("previousName") String previousName, @Param("name") String name);
     boolean materialNotificationsEnabledThisWeek(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now);
-    boolean materialNotificationsAllowed(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now,
-                                         @Param("weekMinute") int weekMinute);
-    List<Long> pendingInitialNoticeVersions(@Param("now") java.time.LocalDateTime now, @Param("weekMinute") int weekMinute);
+    boolean materialOverdueReminderAllowed(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now,
+                                           @Param("weekMinute") int weekMinute);
+    List<Long> pendingInitialNoticeVersions(@Param("now") java.time.LocalDateTime now);
 
-    record NoticeMaterial(String fileName, int versionNo, String versionName) {
+    record NoticeMaterial(String fileName, int versionNo, String versionName, boolean hasEarlierSameStage) {
         public String mailLabel() {
             String stage = "初稿".equals(versionName) || "终稿".equals(versionName)
                     ? versionName : versionNo == 1 ? "初稿" : "终稿";
@@ -157,8 +156,7 @@ public interface PptAnomalyMapper {
                                                   @Param("departments") List<String> departments);
     record CompletionReport(long id, long versionId, String department) {}
     int enqueueCompletionReport(@Param("versionId") long versionId, @Param("department") String department);
-    List<CompletionReport> pendingCompletionReports(@Param("now") java.time.LocalDateTime now,
-                                                    @Param("weekMinute") int weekMinute);
+    List<CompletionReport> pendingCompletionReports(@Param("now") java.time.LocalDateTime now);
     boolean completionReportPending(@Param("id") long id);
     void cancelCompletionReport(@Param("id") long id);
     void markCompletionReportSent(@Param("id") long id, @Param("subject") String subject,

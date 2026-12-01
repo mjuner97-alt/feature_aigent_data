@@ -1074,14 +1074,15 @@ onMounted(async () => {
                 <div class="review-fields">
                   <div v-if="selectedReviewRow.titleMatch" class="review-field">
                     <label id="ppt-review-title-match-label">匹配标题</label>
-                    <small>原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</small>
                     <el-select :model-value="selectedReviewRow.titleCandidateIndex" :disabled="busy"
+                      class="review-title-match-select"
                       aria-labelledby="ppt-review-title-match-label"
                       @update:model-value="(index: number) => selectTitleCandidate(selectedReviewRow!, index)">
                       <el-option v-for="(candidate, index) in selectedReviewRow.titleMatch.candidates" :key="candidate.title"
-                        :label="[candidate.title, candidate.section].filter(Boolean).join(' · ')" :value="index" />
+                        :label="[candidate.section, candidate.title].filter(Boolean).join(' · ')" :value="index" />
                       <el-option label="保留原始标题，手动配置" :value="-1" />
                     </el-select>
+                    <p class="review-field-hint review-original-title">原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</p>
                   </div>
                   <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
@@ -1381,6 +1382,13 @@ onMounted(async () => {
 .review-required::before { content: '*'; color: var(--el-color-danger); margin-right: 4px; }
 .review-field-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .review-field :deep(.el-input__wrapper), .review-field :deep(.el-select__wrapper) { min-height: 36px; box-sizing: border-box; }
+.review-title-match-select {
+  --el-fill-color-blank: #f5f8ff;
+  --el-border-color: #ccd9f2;
+  --el-text-color-regular: #243651;
+  font-weight: 600;
+}
+.review-original-title { overflow-wrap: anywhere; }
 .review-contact-name { padding: 8px 11px; color: #243651; background: #f3f6fb; border-radius: 6px; overflow-wrap: anywhere; }
 .review-contact small { color: #805016; font-size: 12px; }
 .review-title-handlers { grid-template-columns: minmax(0, 1fr); }
