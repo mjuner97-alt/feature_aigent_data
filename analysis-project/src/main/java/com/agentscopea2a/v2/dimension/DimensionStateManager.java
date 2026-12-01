@@ -1806,6 +1806,14 @@ public class DimensionStateManager {
                             return false;
                         }
                     }
+                    // 部门前缀豁免（2026/12/01 回归实证「杭州开发三部个贷应用开发组」+
+                    // alias=个贷应用开发组）：tailEmbedded 判定把「部门名+全长组名 alias」
+                    // 误当尾嵌入杀掉；剥前导部门后 alias 全长命中 = 整组名命中，非嵌入
+                    java.util.regex.Matcher deptHead = EXPLICIT_DEPT.matcher(token);
+                    if (deptHead.find() && deptHead.start() == 0
+                            && token.substring(deptHead.end()).equals(q.substring(start, end))) {
+                        return false;
+                    }
                 }
                 // 治理信号：安全网兜住的组名大概率没配全称 alias 行（配了则最长匹配天然解决，
                 // 不会走到这里），运营据此补配置（docs/history/dimension-alias-config-plan.md §12）

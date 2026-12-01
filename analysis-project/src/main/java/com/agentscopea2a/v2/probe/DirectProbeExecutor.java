@@ -43,11 +43,25 @@ public class DirectProbeExecutor {
     }
 
     /**
+     * Probe 进度回调（2026/12/01，/ai/chat 探测轮实时进度行）：脚本开始执行前回调，
+     * 让前端在长脚本执行期间先看到「已匹配技能…直接执行脚本…」提示（与直接执行轮
+     * 同款进度语义）。回调异常由执行器兜住降级日志，不影响 Probe 本体。
+     */
+    public interface ProbeProgressListener {
+
+        void onScriptStart(String skillName, String scriptId);
+    }
+
+    /**
      * 执行一轮 Probe（PB-2 至多一次由调用方保证：每请求至多调用本方法一次）。
      * 输入 = B 点 Router 判定后的 Plan 集合（Ask Plan 已在缝内豁免，不达此处；
      * 防御性过滤）。
      */
     public ProbeOutcome probe(List<DirectExecutionPlan> plans) {
+        return probe(plans, null);
+    }
+
+    public ProbeOutcome probe(List<DirectExecutionPlan> plans, ProbeProgressListener listener) {
         List<DirectExecutionPlan> input = plans == null ? List.of() : plans;
         // PE-1/NG-11：无 eligible Invocation 不发起任何执行
         List<DirectExecutionPlan> eligible = new ArrayList<>();
@@ -72,13 +86,14 @@ public class DirectProbeExecutor {
 
         ProbeDomainMarkers.enter();
         try {
-            return executeEligible(eligible);
+            return executeEligible(eligible, listener);
         } finally {
             ProbeDomainMarkers.exit();
         }
     }
 
-    private ProbeOutcome executeEligible(List<DirectExecutionPlan> eligible) {
+    private ProbeOutcome executeEligible(List<DirectExecutionPlan> eligible,
+                                         ProbeProgressListener listener) {
         boolean limitReached = eligible.size() > budget.maxInvocations();
         List<ProbeInvocationResult> results = new ArrayList<>();
         boolean anyData = false;
@@ -93,6 +108,13 @@ public class DirectProbeExecutor {
                         plan.params(), ProbeInvocationResult.SKIPPED, null, false,
                         "invocation budget exhausted (" + budget.maxInvocations() + ")"));
                 continue;
+            }
+            if (listener != null) {
+                try {
+                    listener.onScriptStart(plan.skillName(), plan.scriptId());
+                } catch (Exception e) {
+                    log.warn("DirectProbeExecutor: progress listener failed (ignored): {}", e.getMessage());
+                }
             }
             ProbeInvocationResult r = invoke(plan);
             results.add(r);

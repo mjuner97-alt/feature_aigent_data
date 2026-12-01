@@ -710,15 +710,19 @@ public class ChatStreamServiceImpl implements ChatStreamService {
                                    Runnable cleanup) {
         try {
             ctx.hasSentExecuting.set(true);
+            // 脚本开始前实时发「已匹配技能…」进度行（2026/12/01 内网反馈: 长脚本执行期间
+            // 前端要有与直接执行轮同款的第一时间提示）
+            com.agentscopea2a.v2.probe.DirectProbeExecutor.ProbeProgressListener progress =
+                    (skillName, scriptId) -> sendVisibleThinkStatus(ctx, strategy,
+                            "已匹配技能「" + skillName + "」，直接执行脚本 " + scriptId + "…\n");
             com.agentscopea2a.v2.probe.ProbeOutcome outcome = directProbeExecutor == null
                     ? new com.agentscopea2a.v2.probe.ProbeOutcome(
                             com.agentscopea2a.v2.probe.ProbeState.PROBE_NO_DIRECT_PLAN,
                             java.util.List.of(), false)
-                    : directProbeExecutor.probe(plans);
+                    : directProbeExecutor.probe(plans, progress);
             for (com.agentscopea2a.v2.probe.ProbeInvocationResult r : outcome.results()) {
                 boolean hasData = r.hasData();
-                sendVisibleThinkStatus(ctx, strategy, hasData
-                        ? "探测完成：script_exec\n" : "探测未返回数据：script_exec\n");
+                sendVisibleThinkStatus(ctx, strategy, probeCompletionLine(r));
                 String segment = hasData
                         ? fenceStdout(r.stdout())
                         : "探测执行未返回数据（" + r.status()
@@ -757,6 +761,21 @@ public class ChatStreamServiceImpl implements ChatStreamService {
 
     private static String probeSegmentTitle(boolean needSeparator) {
         return (needSeparator ? "\n\n" : "") + "【探测结果】\n";
+    }
+
+    /** 探测单脚本完成行（与直接执行轮同款文案；按六态区分，SKIPPED 维持旧口径）。 */
+    private static String probeCompletionLine(com.agentscopea2a.v2.probe.ProbeInvocationResult r) {
+        String status = r.status();
+        if (com.agentscopea2a.v2.probe.ProbeInvocationResult.EXECUTED.equals(status)) {
+            return "工具执行完成：script_exec\n";
+        }
+        if (com.agentscopea2a.v2.probe.ProbeInvocationResult.FAILED.equals(status)) {
+            return "工具执行失败：script_exec\n";
+        }
+        if (com.agentscopea2a.v2.probe.ProbeInvocationResult.TIMEOUT.equals(status)) {
+            return "探测超时：script_exec\n";
+        }
+        return "探测未返回数据：script_exec\n";
     }
 
     /** 证据束暂存（1A-6/1A-8）：AgentFallbackContext 八项输入 → ProbeEvidenceStore，轮末清理。 */

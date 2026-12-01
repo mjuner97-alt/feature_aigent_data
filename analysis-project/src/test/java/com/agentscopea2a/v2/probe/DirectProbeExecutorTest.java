@@ -43,6 +43,29 @@ class DirectProbeExecutorTest {
     // ------------------------------------------------------------ 六态
 
     @Test
+    void progressListenerFiresBeforeEachScriptStartAndSurvivesListenerException() {
+        succeedOnce(scriptExecTool, "s1", "|DATA|\n表");
+        succeedOnce(scriptExecTool, "s2", "|DATA|\n表");
+        List<String> started = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DirectProbeExecutor.ProbeProgressListener failingThenCollecting =
+                new DirectProbeExecutor.ProbeProgressListener() {
+                    @Override
+                    public void onScriptStart(String skillName, String scriptId) {
+                        if (calls.getAndIncrement() == 0) {
+                            throw new IllegalStateException("first callback injected failure");
+                        }
+                        started.add(skillName + "|" + scriptId);
+                    }
+                };
+        ProbeOutcome r = new DirectProbeExecutor(scriptExecTool, ProbeBudget.DEFAULT)
+                .probe(List.of(plan("s1"), plan("s2")), failingThenCollecting);
+        assertEquals(ProbeState.PROBE_SUCCESS, r.state(), "监听器异常不影响 Probe 本体");
+        // 首次回调异常被兜住, 第二次正常记录 —— 每个脚本执行前都回调
+        assertEquals(List.of("缺陷密度skill|s2"), started);
+    }
+
+    @Test
     void ng11NoPlansSkipsProbeWithoutAnyInvocation() {
         ProbeOutcome r = new DirectProbeExecutor(scriptExecTool, ProbeBudget.DEFAULT)
                 .probe(List.of());
