@@ -727,6 +727,9 @@ public class ChatStreamServiceImpl implements ChatStreamService {
                 String title = probeSegmentTitle(ctx.answerContent.length() > 0);
                 ctx.answerContent.append(title).append(segment);
                 if (hasData) {
+                    // 内网前端 think 事件必须成对出现，未闭合的 think 会吞掉后续内容：
+                    // 探测结果 text 下发前先闭合上面的"探测完成"think（2026/11/30 内网实证）
+                    strategy.sendThink(ctx, ThinkPayload.done(AGENT_RETURN_NAME));
                     // Vue 端 text finish=false 是追加语义（pending 保持）: 探测结果即时下发，
                     // 内网慢模型场景用户提前有数据; Agent 终文由 AgentResultEvent 重置
                     // answerContent 后随终态追加, 不重复。
