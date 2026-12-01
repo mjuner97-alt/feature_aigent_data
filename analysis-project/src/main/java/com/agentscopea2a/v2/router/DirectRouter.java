@@ -171,7 +171,10 @@ public class DirectRouter {
         } else {
             Set<String> terms = domainIndex.coverageTerms();
             for (MetricSignal m : shape.objectives().metrics()) {
-                if (!terms.contains(m.term())) {
+                // coverageTerms 是 normalize 坐标系（MetadataCoverageDomainIndex 统一 normalize），
+                // 指标词须同坐标系比较——selector 存原文关键词（如 "Q1"），恒等比较会把
+                // 大小写敏感词误判出域（2026/11/30 Q1卡口 实证）
+                if (!terms.contains(com.agentscopea2a.v2.skills.SkillTermMatcher.normalize(m.term()))) {
                     outOfDomain.add(m.term());
                 }
             }

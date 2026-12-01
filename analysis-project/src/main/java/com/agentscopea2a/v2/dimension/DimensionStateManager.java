@@ -446,6 +446,21 @@ public class DimensionStateManager {
             default -> matched;
         };
     }
+
+    /**
+     * 部门简称 span 集（normalized 坐标）——Router 残余门消纳用。
+     * 简称经 normalizeDepartment 归一成标准名后，按值字面剥离覆盖不到原文
+     * （「杭州三部」不在「杭州开发三部」子串里），残余门会把简称误判为实义残余
+     * fail-closed 转 Probe（2026/11/30 实证）；提取轨既然按此正则消费了部门轴，
+     * 同一正则的命中段必须计入已消纳。
+     */
+    public static List<int[]> explicitDeptSpans(String text) {
+        List<int[]> out = new ArrayList<>();
+        if (text != null && !text.isEmpty()) {
+            collectSpans(text, EXPLICIT_DEPT, out);
+        }
+        return out;
+    }
     // 应用 F-XXX / FS-XXX / 群组 F-XXX-XXX — 同一正则吃下,后者只是更长。
     // 应用码纯英文+连字符 (F-GCMS / F-ATP-INNER / FS-GBCP-EPL), 不含数字: 否则 "F-FPA4季度"
     // 会贪婪吃进 "4" 把应用名错切成 F-FPA4

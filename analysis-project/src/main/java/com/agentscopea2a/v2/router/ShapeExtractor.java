@@ -2,6 +2,7 @@ package com.agentscopea2a.v2.router;
 
 import com.agentscopea2a.v2.dimension.DimensionKeyConfig;
 import com.agentscopea2a.v2.dimension.DimensionState;
+import com.agentscopea2a.v2.dimension.DimensionStateManager;
 import com.agentscopea2a.v2.skills.DimensionSpanScanner;
 import com.agentscopea2a.v2.skills.DirectSkillExecutor.DirectExecutionPlan;
 import com.agentscopea2a.v2.skills.SkillCandidateSelection;
@@ -113,7 +114,12 @@ public class ShapeExtractor {
         boolean compoundConflict = conflictReason != null;
 
         // ---- 未消纳残余门（拍板 B，PA-33） ----
-        Optional<String> residual = ResidualChecker.check(question, shielded,
+        // 部门简称正则轨（杭州三部→杭州开发三部）的值归一成标准名后按值剥离覆盖不到
+        // 原文简称；提取轨确实消费了部门轴时，把同一正则的命中段计入已消纳
+        List<int[]> residualConsumed = deptNameConsumed(plans)
+                ? concat(shielded, DimensionStateManager.explicitDeptSpans(question))
+                : shielded;
+        Optional<String> residual = ResidualChecker.check(question, residualConsumed,
                 residualStripTerms(selectionTerms, plans));
 
         // ---- 视角 4：关系形态 A–E（PL-6 四路 max()；空来源 ≠ 简单票） ----
@@ -440,6 +446,16 @@ public class ShapeExtractor {
         }
         addDimensionKeyStripTerms(terms, plans);
         return new ArrayList<>(terms);
+    }
+
+    private static boolean deptNameConsumed(List<DirectExecutionPlan> plans) {
+        for (DirectExecutionPlan plan : plans) {
+            if (plan.extraction() != null && plan.extraction().deptName() != null
+                    && !plan.extraction().deptName().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 出场维度键（extraDimensions 键 + 有值类型化键）的词表词剥离。 */

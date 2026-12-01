@@ -209,6 +209,30 @@ class DirectRouterTest {
     }
 
     @Test
+    void f0ShouldCompareMetricTermInNormalizedCoordinate() {
+        // 2026/11/30 Q1卡口实证：coverageTerms 是 normalize 坐标系（"q1"），selector 存
+        // 原文关键词（"Q1"），恒等比较把大小写敏感词误判出域 → PARTIAL 误转 Probe
+        SkillCandidateSelection sel = selection(List.of("q2_1skill"),
+                List.of(hit("q2_1skill", List.of("Q1", "达标率"))), List.of("Q1"));
+        DirectPlanningOutcome outcome = new DirectPlanningOutcome(
+                List.of(plan(extraction(List.of("杭州开发三部"), List.of(), List.of(),
+                                List.of(), List.of("2026年7月份版本"), List.of("Q1", "达标率"),
+                                Map.of("qGate", List.of("Q1"))),
+                        "q2_1skill", "s1",
+                        Map.of("version", List.of("2026年7月份版本"),
+                                "dept", List.of("杭州开发三部")))),
+                sel, PlanOrigin.NEW_REQUEST);
+        DirectRouter.BPointInput in = new DirectRouter.BPointInput(
+                "杭州三部7月Q1的达标率", outcome, true, true,
+                schema("s1", new ParamInfo("version", true, "string"),
+                        new ParamInfo("dept", true, "string")),
+                domain("q1", "达标率"), () -> Optional.empty());
+        RouterDecision d = router(lexicon(Map.of())).decide(in);
+        assertFalse(d.reasonCodes().contains("SIGNAL_OUT_OF_DIRECT_COVERAGE"),
+                "大小写敏感指标词不得误判出域（normalize 同坐标系比较）");
+    }
+
+    @Test
     void f0IndexUnavailableShouldFailClosedToUncertain() {
         DirectRouter.BPointInput in = baseline(baselineSchema(), unavailableDomain());
         RouterDecision d = router(lexicon(Map.of())).decide(in);

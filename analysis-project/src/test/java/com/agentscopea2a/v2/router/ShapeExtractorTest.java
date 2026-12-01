@@ -445,4 +445,56 @@ class ShapeExtractorTest {
         assertTrue(shape.unconsumedResidual());
         assertEquals("投产日期", shape.residualSnippet());
     }
+
+    // ------------------------------------- 部门简称正则轨消纳（2026/11/30 路由误判 Probe 实证）
+
+    @Test
+    void deptAbbreviationShouldNotResidualWhenDeptAxisConsumed() {
+        // 「杭州三部」经 EXPLICIT_DEPT 正则轨归一成标准名「杭州开发三部」，按值字面
+        // 剥离覆盖不到原文简称 → 简称 span 必须计入已消纳（否则残余门误判 UNCERTAIN 转 Probe）
+        ShapeInput in = input("杭州三部7月完成率",
+                selection(List.of("q2_1skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "q2_1skill", 2, false, List.of("完成率"), 6)),
+                        List.of("完成率")),
+                List.of(plan(extraction(List.of("杭州开发三部"), List.of(), List.of(),
+                        List.of(), List.of("2026年7月份版本"), List.of("完成率"), Map.of()),
+                        "q2_1skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = extractor().extract(in);
+        assertFalse(shape.unconsumedResidual(), "部门简称不得计残余");
+        assertEquals("杭州开发三部", shape.dimensionSignals().get(0).values().get(0));
+    }
+
+    @Test
+    void bareDeptSuffixAloneShouldNotResidualWhenDeptAxisConsumed() {
+        // 裸「三部」同样命中 EXPLICIT_DEPT 正则轨（normalizeDepartment → 杭州开发三部）
+        ShapeInput in = input("三部7月完成率",
+                selection(List.of("q2_1skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "q2_1skill", 2, false, List.of("完成率"), 4)),
+                        List.of("完成率")),
+                List.of(plan(extraction(List.of("杭州开发三部"), List.of(), List.of(),
+                        List.of(), List.of("2026年7月份版本"), List.of("完成率"), Map.of()),
+                        "q2_1skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = extractor().extract(in);
+        assertFalse(shape.unconsumedResidual(), "裸部门简称不得计残余");
+    }
+
+    @Test
+    void deptLikeTokenShouldStillResidualWhenDeptAxisNotConsumed() {
+        // 提取轨未消费部门轴（deptName 空）时简称不剥 → 仍计残余（fail-closed 不放宽）
+        ShapeInput in = input("杭州三部7月完成率",
+                selection(List.of("q2_1skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "q2_1skill", 2, false, List.of("完成率"), 6)),
+                        List.of("完成率")),
+                List.of(plan(extraction(List.of(), List.of(), List.of(),
+                        List.of(), List.of("2026年7月份版本"), List.of("完成率"), Map.of()),
+                        "q2_1skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = extractor().extract(in);
+        assertTrue(shape.unconsumedResidual(), "部门轴未消费时简称仍计残余");
+    }
 }
