@@ -19,11 +19,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -52,6 +54,7 @@ public class PptFeedbackNotifier {
             java.nio.file.Path.of("/workspace/ppt-anomaly/notification-html");
     private final PptAnomalyMapper persistence;
     private final NotificationSender sender;
+    private final ObjectProvider<PptReportMailFiles> reportMailFiles;
     private final ObjectMapper json;
     private final DeveloperPlPersonInfoMapper people;
     private final TransactionTemplate transaction;
@@ -66,10 +69,12 @@ public class PptFeedbackNotifier {
 
     /** 装配统一发送器及独立事务模板，初始化通知访问地址。 */
     public PptFeedbackNotifier(PptAnomalyMapper persistence, NotificationSender sender, ObjectMapper json, DeveloperPlPersonInfoMapper people,
+                               ObjectProvider<PptReportMailFiles> reportMailFiles,
                                @Qualifier(GaussConfig.TX_NAME) PlatformTransactionManager transactionManager,
                                @Value("${harness.a2a.csv-download.base-url:http://localhost:${server.port:8080}${server.servlet.context-path:}}") String baseUrl) {
         this.persistence = persistence;
         this.sender = sender;
+        this.reportMailFiles = reportMailFiles;
         this.json = json;
         this.people = people;
         this.transaction = new TransactionTemplate(transactionManager);
@@ -83,8 +88,8 @@ public class PptFeedbackNotifier {
         dispatcher.shutdownNow();
     }
 
-    boolean notificationsEnabledThisWeek(long versionId) {
-        return persistence.materialNotificationsEnabledThisWeek(versionId, LocalDateTime.now(CHINA));
+    private boolean automaticNotificationsEnabled(long versionId) {
+        return persistence.materialNotificationsEnabled(versionId);
     }
 
     private boolean overdueReminderAllowed(long versionId) {
@@ -116,8 +121,7 @@ public class PptFeedbackNotifier {
 
     private void dispatchInitialNotices() {
         try {
-            var now = LocalDateTime.now(CHINA);
-            for (long versionId : persistence.pendingInitialNoticeVersions(now)) {
+            for (long versionId : persistence.pendingInitialNoticeVersions()) {
                 dispatch(versionId, baseUrl);
             }
         } catch (RuntimeException e) {
@@ -127,7 +131,7 @@ public class PptFeedbackNotifier {
 
     /** 由持有版本锁的反馈事务登记已完成部门，提交后再发送。 */
     void enqueueCompletedDepartments(long versionId, List<String> departments) {
-        if (departments.isEmpty() || !notificationsEnabledThisWeek(versionId)) return;
+        if (departments.isEmpty() || !automaticNotificationsEnabled(versionId)) return;
         var findings = persistence.findingDepartmentStatuses(versionId);
         boolean queued = false;
         for (String department : new java.util.LinkedHashSet<>(departments)) {
@@ -149,8 +153,7 @@ public class PptFeedbackNotifier {
     void dispatchCompletionReports() {
         List<PptAnomalyMapper.CompletionReport> reports;
         try {
-            var now = LocalDateTime.now(CHINA);
-            reports = persistence.pendingCompletionReports(now);
+            reports = persistence.pendingCompletionReports();
         } catch (RuntimeException e) {
             log.warn("例会材料完成报告通知扫描失败", e);
             return;
@@ -168,7 +171,7 @@ public class PptFeedbackNotifier {
         long version = report.versionId();
         String department = report.department();
         if (!"ANALYZED".equals(persistence.lockVersion(version)) || !persistence.completionReportPending(report.id())) return;
-        if (!notificationsEnabledThisWeek(version)) return;
+        if (!automaticNotificationsEnabled(version)) return;
         var saved = persistence.reportRecipients(department, report.versionId());
         var to = saved == null ? List.<String>of() : configuredRecipients(saved.toJson());
         var analysis = departmentAnalysis(version, department, true);
@@ -183,8 +186,9 @@ public class PptFeedbackNotifier {
         String body = reportBody(version, label, department, url, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
-        if (!notificationsEnabledThisWeek(version)) return;
-        sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
+        if (!automaticNotificationsEnabled(version)) return;
+        var files = reportMailFiles.getObject().prepare(version, analysis.findingIds(), null);
+        sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
         persistence.markCompletionReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc));
     }
 
@@ -199,8 +203,7 @@ public class PptFeedbackNotifier {
 
     void dispatchAssignmentNotices() {
         try {
-            var now = LocalDateTime.now(CHINA);
-            for (var notice : persistence.pendingAssignmentNotices(now)) sendAssignmentNotice(notice);
+            for (var notice : persistence.pendingAssignmentNotices()) sendAssignmentNotice(notice);
         } catch (RuntimeException e) {
             log.warn("例会事项分派通知扫描失败", e);
         }
@@ -238,7 +241,6 @@ public class PptFeedbackNotifier {
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
                     to, "METRIC", cc);
-            if (!notificationsEnabledThisWeek(notice.versionId())) return;
             try {
                 sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
             } catch (RuntimeException e) {
@@ -302,7 +304,7 @@ public class PptFeedbackNotifier {
     private void dispatch(long versionId, String notificationBaseUrl) {
         List<PptAnomalyMapper.FeedbackNotice> notices;
         try {
-            if (!notificationsEnabledThisWeek(versionId)) return;
+            if (!automaticNotificationsEnabled(versionId)) return;
             notices = persistence.feedbackNotices(versionId);
         } catch (RuntimeException e) {
             log.warn("例会材料通知查询失败，版本 {}", versionId, e);
@@ -330,7 +332,7 @@ public class PptFeedbackNotifier {
         try {
             transaction.executeWithoutResult(status -> {
                 if (!"ANALYZED".equals(persistence.lockVersion(first.versionId()))) return;
-                if (!notificationsEnabledThisWeek(first.versionId())) return;
+                if (!automaticNotificationsEnabled(first.versionId())) return;
                 // 取得版本锁后重新查询，避免并发检查使用已发送的候选记录。
                 var current = persistence.feedbackNotices(first.versionId()).stream()
                         .filter(notice -> "PENDING".equals(notice.kind()))
@@ -357,7 +359,7 @@ public class PptFeedbackNotifier {
                     }
                 }
                 if (!firstTime.isEmpty()) {
-                    if (!notificationsEnabledThisWeek(first.versionId())) {
+                    if (!automaticNotificationsEnabled(first.versionId())) {
                         status.setRollbackOnly();
                         return;
                     }
@@ -518,21 +520,18 @@ public class PptFeedbackNotifier {
 
     void sendManual(long versionId, String materialLabel, String department, List<String> to, List<String> cc, String operator) {
         String url = link(versionId, department, requestBaseUrl());
-        var analysis = departmentAnalysis(versionId, department, true);
-        String subject = reportSubject(materialLabel, department, analysis.pendingCount());
-        String body = reportBody(versionId, materialLabel, department, url, analysis);
-        var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
-                null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
         transaction.executeWithoutResult(status -> {
             if (!"ANALYZED".equals(persistence.lockVersion(versionId))) {
                 throw new IllegalStateException("材料未完成识别");
             }
-            if (!notificationsEnabledThisWeek(versionId)) {
-                throw new org.springframework.web.server.ResponseStatusException(
-                        org.springframework.http.HttpStatus.CONFLICT, "仅可在报告上传当周且通知开启时发送");
-            }
+            var analysis = departmentAnalysis(versionId, department, true);
+            String subject = reportSubject(materialLabel, department, analysis.pendingCount());
+            String body = reportBody(versionId, materialLabel, department, url, analysis);
+            var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
+                    null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
+            var files = reportMailFiles.getObject().prepare(versionId, analysis.findingIds(), operator);
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
-            sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
+            sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
             persistence.recordFeedbackMail(versionId, department, subject, body,
                     recipientJson(to), recipientJson(cc), operator, PptNotificationType.MANUAL_REPORT);
         });
@@ -576,11 +575,14 @@ public class PptFeedbackNotifier {
         }
         long pendingCount = findings.stream().filter(item -> !PptFeedbackMailTable.isAnalyzed(item.status()))
                 .map(PptAnomalyMapper.FindingRow::id).distinct().count();
-        return new DepartmentAnalysis(ids.size(), pendingCount,
+        return new DepartmentAnalysis(ids, pendingCount,
                 PptFeedbackMailTable.render(findings, handlers, names, !hideCompletedPendingColumn || pendingCount > 0));
     }
 
-    private record DepartmentAnalysis(int findingCount, long pendingCount, String table) {
+    private record DepartmentAnalysis(Set<Long> findingIds, long pendingCount, String table) {
+        int findingCount() {
+            return findingIds.size();
+        }
         String attachedTable() {
             return "<p>附关注事项分析情况：</p>" + table;
         }

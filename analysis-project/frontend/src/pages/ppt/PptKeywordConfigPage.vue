@@ -1039,7 +1039,7 @@ async function showMaterialTypeInUse(name: string) {
               <div class="notification-heading">
                 <div>
                   <strong>通知设置</strong>
-                  <span>总开关控制此类型的自动和手动邮件</span>
+                  <span>控制此类型的自动分析通知、完成报告和逾期提醒</span>
                 </div>
                 <el-switch v-model="materialEditorReminder.notificationEnabled" aria-label="通知总开关"
                   inline-prompt active-text="开启" inactive-text="关闭" />

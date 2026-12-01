@@ -268,8 +268,7 @@ async function submitFeedback(editorKey?: string) {
   saving.value = true;
   saveError.value = '';
   try {
-    const failed: PptFinding[] = [];
-    let hasConflict = false;
+    const failed: string[] = [];
     for (const { item, key, handler, explanation, files, baseRevision } of changes) {
       try {
         const result = await saveFeedback(item.id, {
@@ -279,17 +278,14 @@ async function submitFeedback(editorKey?: string) {
         savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
         if (result.findingStatus) updateFindingStatus(item.id, result.findingStatus);
       } catch (cause) {
-        if (cause instanceof PptApiError && cause.status === 409) {
-          conflicts.value.add(key);
-          hasConflict = true;
-        }
-        failed.push(item);
+        const apiError = cause instanceof PptApiError ? cause : undefined;
+        if (apiError?.status === 409) conflicts.value.add(key);
+        const reason = apiError?.message || '提交失败，请重试';
+        failed.push(`${pageList([item])}（${reason}）`);
       }
     }
     if (failed.length) {
-      saveError.value = hasConflict
-        ? `部分反馈已更新或经办人已调整，草稿已保留：${pageList(failed)}。请核对后重试。`
-        : `以下反馈提交失败，草稿已保留：${pageList(failed)}。请重试。`;
+      saveError.value = `草稿已保留：${[...new Set(failed)].join('；')}`;
     } else ElMessage.success(editorKey === undefined ? `已保存 ${changes.length} 条反馈` : '反馈已保存');
   } finally { saving.value = false; }
 }

@@ -1,5 +1,9 @@
 package com.agentscopea2a.v2.skillManager.notification;
 
+import java.nio.file.Path;
+import java.util.List;
+import org.springframework.core.io.Resource;
+
 /**
  * 通知发送 SPI。默认由 {@link StubNotificationSender} 对接内部 HTTP 邮件网关。
  * 长任务通过 FlowNotificationDispatcher 控制模拟或真实发送。
@@ -23,6 +27,11 @@ public interface NotificationSender {
      *                triggerType 标识触发来源以便分支处理）
      */
     void send(NotificationPayload payload);
+
+    record MailFile(String name, Resource resource) {}
+
+    /** Send an email with all files as separate parts. */
+    String sendWithFiles(NotificationPayload payload, List<MailFile> files, Path localDirectory);
 
     /** Build the final request once, before persistence; never include authentication headers. */
     default java.util.Map<String, Object> prepare(NotificationPayload payload) {

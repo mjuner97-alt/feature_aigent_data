@@ -825,7 +825,6 @@ public class PptAnomalyService {
         for (String handler : selected) persistence.addAssignmentHandler(id, handler);
         String previous = write(previousHandlers);
         persistence.recordAssignmentChange(id, revision, previousDepartment, department, previous, write(selected), editor);
-        if (!notifier.notificationsEnabledThisWeek(versionId)) return;
         String event = UUID.randomUUID().toString();
         for (String handler : selected) {
             if (!previousHandlers.contains(handler)) {
@@ -2307,7 +2306,7 @@ public class PptAnomalyService {
         }
     }
 
-    /** 保存当前经办人分栏的反馈，使用同一事项的版本锁串行写入。 */
+    /** 持有版本锁时读取最新反馈，仅更新本次提交的经办人分栏。 */
     @Transactional(GaussConfig.TX_NAME)
     public String saveFeedback(long findingId, FeedbackRequest request, List<MultipartFile> attachments, String userId) {
         Long versionId = persistence.findingVersionId(findingId);
@@ -2322,10 +2321,6 @@ public class PptAnomalyService {
         requireFeedbackSlot(handlers, handler);
         var slots = feedbackSlots(state, handlers);
         String previousValue = slots.get(handler);
-        String revision = request.handler() == null ? feedbackRevision(state) : slotRevision(state, handler, previousValue);
-        if (request.baseRevision() != null && !revision.equals(request.baseRevision())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "反馈已被更新，请核对最新内容后重新提交");
-        }
         boolean confirmed = "CONFIRMED".equalsIgnoreCase(request.judgement());
         if (!confirmed && !"NON_ANOMALY".equalsIgnoreCase(request.judgement())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择确认异常或调整为非异常");

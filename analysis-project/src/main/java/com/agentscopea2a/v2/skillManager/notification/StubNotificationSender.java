@@ -6,10 +6,14 @@ import com.agentscopea2a.mapper.gauss.AiChatRuntimeConfigMapper;
 import com.agentscopea2a.util.HttpClientUtil;
 import com.agentscopea2a.util.SignUtil;
 import com.agentscopea2a.v2.config.AiChatRuntimeConfigKeys;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -19,7 +23,12 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
+import org.springframework.http.MediaTypeFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.client.MultipartBodyBuilder;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.RestClient;
 
 /**
  * Internal HTTP mail gateway adapter (legacy class name retained for compatibility).
@@ -31,11 +40,16 @@ public class StubNotificationSender implements NotificationSender {
     private static final String APP_SECRET = "9dc9a6e7cb8d49d08e0df8464764cd63";
     private static final String APP_KEY = "555147722";
     private static final String DEFAULT_TITLE = "skill job 通知";
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final RestClient FILE_MAIL_CLIENT = fileMailClient();
     private final AiChatRuntimeConfigMapper runtimeConfigMapper;
     private String successCodes = "0,200";
 
     @Value("${skill.notification.mail.url:}")
     private String mailUrl;
+
+    @Value("${skill.notification.mail.files-url:}")
+    private String filesMailUrl;
 
     /**
      * true 继续调用内部 HTTP 邮件网关；false 将通知内容写成本地 HTML 文件。
@@ -98,6 +112,62 @@ public class StubNotificationSender implements NotificationSender {
     @Override
     public String sendPrepared(NotificationPayload payload, Map<String, Object> request, Path localDirectory) {
         return post(request, localDirectory);
+    }
+
+    @Override
+    public String sendWithFiles(NotificationPayload payload, List<MailFile> files, Path localDirectory) {
+        if (files == null || files.isEmpty()) {
+            return sendPrepared(payload, prepareRendered(payload), localDirectory);
+        }
+        Map<String, Object> signIn = prepareRendered(payload);
+        signIn.remove("recipientLinks");
+        signIn.put("toBCCUserList", List.of());
+        if (!httpEnabled) {
+            return localDirectory == null ? "SIMULATED" : writeLocalHtml(signIn, localDirectory);
+        }
+        String timestamp = String.valueOf(System.currentTimeMillis());
+        String sign = new SignUtil().generateSign(timestamp, timestamp, APP_KEY, APP_SECRET);
+        try {
+            var multipart = new MultipartBodyBuilder();
+            multipart.part("signIn", JSON.writeValueAsString(signIn),
+                    new MediaType("text", "plain", StandardCharsets.UTF_8));
+            for (MailFile file : files) {
+                String filename = file.name().replaceAll("[\\p{Cntrl}]", "_");
+                multipart.part("files", file.resource(), MediaTypeFactory.getMediaType(filename)
+                        .orElse(MediaType.APPLICATION_OCTET_STREAM)).filename(filename);
+            }
+            String response = FILE_MAIL_CLIENT.post().uri(filesMailUri())
+                    .header("x-token", AgentToolConstant.DEFAULT_XTOKEN)
+                    .header("x-appkey", APP_KEY)
+                    .header("x-timestamp", timestamp)
+                    .header("x-nonce", timestamp)
+                    .header("x-sign", sign)
+                    .contentType(MediaType.MULTIPART_FORM_DATA)
+                    .body(multipart.build())
+                    .retrieve()
+                    .onStatus(status -> !status.is2xxSuccessful(), (request, error) -> {
+                        throw new IllegalStateException("MailGatewaySendFailed: HTTP " + error.getStatusCode().value());
+                    })
+                    .body(String.class);
+            MailGatewayResponse.requireAccepted(response, successCodes);
+            return response;
+        } catch (MailGatewayResponse.Rejected e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("MailGatewaySendFailed: " + e.getMessage(), e);
+        }
+    }
+
+    private URI filesMailUri() {
+        return URI.create(filesMailUrl == null || filesMailUrl.isBlank()
+                ? AgentToolConstant.DEFAULT_QA_MAIL_URL : filesMailUrl);
+    }
+
+    private static RestClient fileMailClient() {
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        var factory = new JdkClientHttpRequestFactory(client);
+        factory.setReadTimeout(Duration.ofSeconds(60));
+        return RestClient.builder().requestFactory(factory).build();
     }
 
     public void send(String userId, String content) {

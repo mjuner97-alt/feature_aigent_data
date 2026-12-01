@@ -45,13 +45,16 @@ public class PptResultController {
 
     static ResponseEntity<byte[]> wordResponse(PptResultService.Report result, PptResultWordWriter writer, String userId) {
         byte[] bytes = writer.write(result, userId);
-        String name = result.batchName().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
-                + "_v" + result.versionNo() + "_反馈汇总.docx";
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                        .filename(name, StandardCharsets.UTF_8).build().toString())
+                        .filename(wordFileName(result), StandardCharsets.UTF_8).build().toString())
                 .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
                 .body(bytes);
+    }
+
+    static String wordFileName(PptResultService.Report result) {
+        return result.batchName().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
+                + "_v" + result.versionNo() + "_反馈汇总.docx";
     }
 }

@@ -145,14 +145,14 @@
         v.uploaded_at &gt;= DATE_TRUNC('week', CAST(#{now} AS TIMESTAMP))
         AND v.uploaded_at &lt; DATE_TRUNC('week', CAST(#{now} AS TIMESTAMP)) + INTERVAL '7 days'
     </sql>
-    <sql id="notificationEnabledThisWeek">
-        COALESCE(c.notification_enabled,TRUE)=TRUE AND <include refid="uploadedInCurrentWeek"/>
+    <sql id="notificationEnabled">
+        COALESCE(c.notification_enabled,TRUE)=TRUE
     </sql>
-    <select id="materialNotificationsEnabledThisWeek" resultType="boolean">
+    <select id="materialNotificationsEnabled" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version v
             <include refid="feedbackReminderSettingsJoin"/>
-            WHERE v.id=#{versionId} AND <include refid="notificationEnabledThisWeek"/>
+            WHERE v.id=#{versionId} AND <include refid="notificationEnabled"/>
         )
     </select>
     <select id="materialOverdueReminderAllowed" resultType="boolean">
@@ -174,7 +174,7 @@
         (CASE WHEN w.daily THEN MOD(CAST(#{weekMinute} AS INTEGER),1440) ELSE #{weekMinute} END)
     </sql>
     <sql id="overdueReminderAllowedNow">
-        <include refid="notificationEnabledThisWeek"/>
+        <include refid="notificationEnabled"/> AND <include refid="uploadedInCurrentWeek"/>
         AND (
             EXISTS (
                 SELECT 1 FROM digital_qa_ppt_reminder_window w WHERE w.config_id=c.id
@@ -264,10 +264,7 @@
                n.previous_department,n.previous_handlers
         FROM digital_qa_ppt_assignment_notice n
         JOIN digital_qa_ppt_finding f ON f.id=n.finding_id
-        JOIN digital_qa_ppt_material_version v ON v.id=n.version_id
-        <include refid="feedbackReminderSettingsJoin"/>
         WHERE n.status IN ('PENDING','FAILED')
-           AND <include refid="notificationEnabledThisWeek"/>
           AND (n.attempted_at IS NULL OR n.attempted_at &lt; CURRENT_TIMESTAMP - INTERVAL '1 minute')
         ORDER BY n.created_at LIMIT 100
     </select>
@@ -346,7 +343,7 @@
         SELECT DISTINCT v.id
         <include refid="initialNoticeSource"/>
         <include refid="feedbackReminderSettingsJoin"/>
-        WHERE <include refid="initialNoticePending"/> AND <include refid="notificationEnabledThisWeek"/>
+        WHERE <include refid="initialNoticePending"/> AND <include refid="notificationEnabled"/>
         ORDER BY v.id
     </select>
     <select id="feedbackNotices" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackNotice">
@@ -447,7 +444,7 @@
         SELECT m.id,m.version_id,m.department FROM digital_qa_ppt_mail_record m
         JOIN digital_qa_ppt_material_version v ON v.id=m.version_id
         <include refid="feedbackReminderSettingsJoin"/>
-        WHERE m.status='PENDING_REPORT' AND <include refid="notificationEnabledThisWeek"/>
+        WHERE m.status='PENDING_REPORT' AND <include refid="notificationEnabled"/>
         ORDER BY m.id
     </select>
     <select id="completionReportPending" resultType="boolean">
