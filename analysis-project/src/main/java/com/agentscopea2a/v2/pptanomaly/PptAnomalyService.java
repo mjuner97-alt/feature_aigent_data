@@ -1992,7 +1992,11 @@ public class PptAnomalyService {
         boolean uploader = !admin && userId.equals(persistence.versionUploader(versionId));
         var visible = new ArrayList<Finding>();
         var ownerFindings = new ArrayList<Finding>();
-        for (var row : persistence.findings(versionId)) {
+        var rows = persistence.findings(versionId).stream()
+                .sorted(Comparator.comparingInt(PptAnomalyMapper.FindingRow::page)
+                        .thenComparingInt(PptAnomalyMapper.FindingRow::sequence))
+                .toList();
+        for (var row : rows) {
             boolean myFinding = mine.contains(row.id());
             if (admin || myFinding || canSeeFinding(row, userId, uploader, ownDepartments, assignedDepartments)) {
                 visible.add(finding(row, ownDepartments, admin || manager, myFinding));
