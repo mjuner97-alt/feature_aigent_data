@@ -240,6 +240,11 @@ public class QuestionAnalysis {
             extra.put(key, value);
         }
 
+        /** 读取扩展扁平字段（如 CR-04 unknownTeamToken 旗标）；不存在返回 null。 */
+        public Object getAny(String key) {
+            return extra.get(key);
+        }
+
         /** 构建完成时，从扁平字段组装嵌套对象（如果嵌套对象尚未设置） */
         public void build() {
             if (timeDimension == null) {

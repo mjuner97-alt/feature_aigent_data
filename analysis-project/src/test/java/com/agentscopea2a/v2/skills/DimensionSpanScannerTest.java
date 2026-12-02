@@ -66,6 +66,21 @@ class DimensionSpanScannerTest {
     }
 
     @Test
+    void teamTokenDoesNotSwallowFunctionalWordInfixes() {
+        // 1A-10 PA-16: 贪婪回溯曾把「各统计组按缺陷密度排名并列出各组」整段吞成一个
+        // span, 缺陷密度 命中被实体屏蔽判假 → selector 全体出局整轮让位 (GM 唯一 FAIL)。
+        // {2,} 段排除功能词字符后指标词不再被吞。
+        DimensionSpanScanner scanner = new DimensionSpanScanner(List::of, () -> null, 30000);
+        String q = SkillTermMatcher.normalize("11月版本各统计组按缺陷密度排名并列出各组最高的人");
+        List<int[]> spans = scanner.scan(q);
+        int idx = q.indexOf("缺陷密度");
+        assertTrue(idx >= 0);
+        assertFalse(DimensionSpanScanner.inSpans(idx, idx + 4, spans), "缺陷密度 命中不应被组名 span 吞并");
+        int zu = q.indexOf("各统计组");
+        assertTrue(DimensionSpanScanner.inSpans(zu, zu + 4, spans), "各统计组 仍应有 span 覆盖");
+    }
+
+    @Test
     void singleCharWordsAreSkipped() {
         DimensionSpanScanner scanner = new DimensionSpanScanner(
                 () -> List.of(alias(PeerDimensionType.TEAM, "组", "我")), () -> null, 30000);

@@ -24,6 +24,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -907,6 +908,99 @@ class DirectSkillExecutorTest {
         assertEquals(1, pendingMap(executor).size());
     }
 
+    // ==================== 1A-2c S-9 加工信号注入 (Doc 2 §2.2, 拍板①③④) ====================
+
+    private static S9ShapeConfigService s9Service(S9ShapeConfig... rows) {
+        return new S9ShapeConfigService(() -> List.of(rows), null);
+    }
+
+    private static final S9ShapeConfig TOP_N_BINDING = new S9ShapeConfig(1L, "dept_skill", "TOP_N",
+            List.of("最高"), "topN", "dept", true, true, null);
+
+    private void stubTopNPlan(String question, boolean deptPresent) {
+        when(metadataRepository.findActive()).thenReturn(List.of(
+                meta("dept_skill", "script_a", "{\"dept\":\"deptName\",\"version\":\"versionPlan\"}", "达标率")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                deptPresent
+                        ? state(versionTime(List.of("2026年7月份版本")), List.of("杭州开发一部"))
+                        : state(versionTime(List.of("2026年7月份版本")), List.of()));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true},{\"name\":\"version\",\"required\":true},"
+                        + "{\"name\":\"topN\",\"type\":\"number\"}]"));
+    }
+
+    @Test
+    void s9InjectionDisabledKeepsByteIdenticalBehavior() {
+        // NG-19: 注入开关默认关 → 行为与现状逐字节一致 (词命中也不注入)
+        String q = "杭州开发一部 2026年7月份版本 达标率最高的部门";
+        stubTopNPlan(q, true);
+        DirectSkillExecutor executor = newExecutor(true).setS9ShapeConfigService(s9Service(TOP_N_BINDING));
+
+        DirectSkillExecutor.DirectExecutionPlan plan = executor.plan(q, "alice", null);
+
+        assertFalse(plan.needsAsk());
+        assertFalse(plan.params().containsKey("topN"));
+    }
+
+    @Test
+    void s9InjectionFillsMissingValueParamWithDerivedCount() {
+        // 拍板①: 注入归属 param assembly; 拍板④: 词后无数量修饰 → 默认 1, number 型转数值
+        String q = "杭州开发一部 2026年7月份版本 达标率最高的部门";
+        stubTopNPlan(q, true);
+        DirectSkillExecutor executor = newExecutor(true)
+                .setS9ShapeConfigService(s9Service(TOP_N_BINDING)).setS9InjectionEnabled(true);
+
+        DirectSkillExecutor.DirectExecutionPlan plan = executor.plan(q, "alice", null);
+
+        assertFalse(plan.needsAsk());
+        assertEquals("杭州开发一部", plan.params().get("dept"));
+        assertEquals(1L, plan.params().get("topN"));
+    }
+
+    @Test
+    void s9InjectionSkipsWhitelistedOrFilledParams() {
+        // 已有值不覆盖: 问句已带显式 topN 场景等价于参数已存在; 白名单外值参数不注入
+        String q = "杭州开发一部 2026年7月份版本 达标率最高的部门";
+        stubTopNPlan(q, true);
+        S9ShapeConfig binding = new S9ShapeConfig(1L, "dept_skill", "TOP_N",
+                List.of("最高"), "notInSchema", "dept", true, true, null);
+        DirectSkillExecutor executor = newExecutor(true)
+                .setS9ShapeConfigService(s9Service(binding)).setS9InjectionEnabled(true);
+
+        DirectSkillExecutor.DirectExecutionPlan plan = executor.plan(q, "alice", null);
+
+        assertFalse(plan.needsAsk());
+        assertFalse(plan.params().containsKey("notInSchema"));
+        assertFalse(plan.params().containsKey("topN"));
+    }
+
+    @Test
+    void s9SignalCarriedThroughPendingAndInjectedAtRebuild() {
+        // 拍板③: 缺参反问 pending 快照携带 {词,shape,count}, 补参轮重建时并入注入
+        String q = "2026年7月份版本 达标率最高的部门";
+        stubTopNPlan(q, false);
+        when(hookProvider.getIfAvailable()).thenReturn(versionPlanHook);
+        when(versionPlanHook.currentVersions()).thenReturn(List.of("2026年10月份版本"));
+        when(dimensionStateManager.previewState(Mockito.eq("杭州开发二部"), Mockito.isNull())).thenReturn(
+                state(null, List.of("杭州开发二部")));
+        DirectSkillExecutor executor = newExecutor(true)
+                .setS9ShapeConfigService(s9Service(TOP_N_BINDING)).setS9InjectionEnabled(true);
+
+        DirectSkillExecutor.DirectExecutionPlan ask = executor.plan(q, "alice", null, "conv-1");
+        assertTrue(ask.needsAsk());
+        assertEquals(1, pendingMap(executor).size());
+        assertEquals(List.of(new DirectSkillExecutor.S9ShapeSignal("最高", "TOP_N", 1)),
+                pendingMap(executor).values().iterator().next().integrationSignals());
+
+        DirectSkillExecutor.DirectExecutionPlan done =
+                executor.plan("杭州开发二部", "alice", null, "conv-1");
+        assertFalse(done.needsAsk());
+        assertEquals("杭州开发二部", done.params().get("dept"));
+        assertEquals(1L, done.params().get("topN"));
+        assertTrue(pendingMap(executor).isEmpty());
+    }
+
     @Test
     void missingRequiredOutsideMappingStillFallsBackWithSessionKey() {
         // dept 必填但不在 param_mapping 内 (语义未知) → 即使有会话键也回退 LLM (口径 1)
@@ -1474,14 +1568,23 @@ class DirectSkillExecutorTest {
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
 
+        // §5.9 Candidate/Committed 拆分: 规划期只写 Candidate 域, Committed 仍为空
+        DirectSkillExecutor.LastDirectExec candidate = executor.candidateExec("alice", "conv-1");
+        assertEquals(QUESTION, candidate.question());
+        assertEquals("dept_skill", candidate.skillName());
+        assertEquals("script_a", candidate.scriptId());
+        assertEquals("杭州开发一部", candidate.params().get("dept"));
+        assertNull(candidate.resultDigest());
+        assertNull(executor.lastExec("alice", "conv-1"), "规划 ≠ 执行成功: 未提交 Committed");
+
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发一部|98.2%");
         DirectSkillExecutor.LastDirectExec snapshot = executor.lastExec("alice", "conv-1");
         assertEquals(QUESTION, snapshot.question());
         assertEquals("dept_skill", snapshot.skillName());
-        assertEquals("script_a", snapshot.scriptId());
-        assertEquals("杭州开发一部", snapshot.params().get("dept"));
-        assertNull(snapshot.resultDigest());
+        assertNull(executor.candidateExec("alice", "conv-1"), "提交后 Candidate 消费完毕");
         // 会话隔离: 其他会话查不到
         assertNull(executor.lastExec("alice", "conv-2"));
+        assertNull(executor.candidateExec("alice", "conv-2"));
     }
 
     @Test
@@ -1516,7 +1619,7 @@ class DirectSkillExecutorTest {
         stubExecutableDeptPlan(QUESTION);
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
-        long createdAtBefore = executor.lastExec("alice", "conv-1").createdAt();
+        long createdAtBefore = executor.candidateExec("alice", "conv-1").createdAt();
 
         String stdout = "x".repeat(2500);
         executor.recordResult("alice", "conv-1", stdout);
@@ -1536,10 +1639,37 @@ class DirectSkillExecutorTest {
     }
 
     @Test
+    void ng28ProbeDomainMarkerSkipsRecordResultWrite() {
+        // WP-2/WP-4: SKIP 类写点 (正式执行历史) 在 Probe 域统一跳过 (NG-28/ISO-5/ISO-10);
+        // Probe 轮候选不得晋升 Committed (CR-08/ISO-1)
+        stubExecutableDeptPlan(QUESTION);
+        DirectSkillExecutor executor = newExecutor(true);
+        executor.plan(QUESTION, "alice", null, "conv-1");
+
+        com.agentscopea2a.v2.probe.ProbeDomainMarkers.enter();
+        try {
+            executor.recordResult("alice", "conv-1", "probe stdout");
+        } finally {
+            com.agentscopea2a.v2.probe.ProbeDomainMarkers.exit();
+        }
+
+        assertNull(executor.lastExec("alice", "conv-1"),
+                "NG-28: Probe 域内 recordResult 零提交, Committed 不存在");
+        assertNotNull(executor.candidateExec("alice", "conv-1"),
+                "Probe 轮候选留在 Candidate 域, 不晋升也不丢");
+
+        // 正式域不受守卫影响
+        executor.recordResult("alice", "conv-1", "formal stdout");
+        assertEquals("formal stdout", executor.lastExec("alice", "conv-1").resultDigest());
+        assertFalse(com.agentscopea2a.v2.probe.ProbeDomainMarkers.isActive());
+    }
+
+    @Test
     void lastExecTtlExpiryLazilyEvicts() {
         stubExecutableDeptPlan(QUESTION);
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "formal stdout");
 
         var store = lastExecStore(executor);
         store.replaceAll((k, v) -> new DirectSkillExecutor.LastDirectExec(v.question(), v.skillName(),
@@ -1561,6 +1691,7 @@ class DirectSkillExecutorTest {
 
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发一部|98.2%");
 
         DirectSkillExecutor.DirectExecutionPlan t2Plan = executor.plan(t2, "alice", null, "conv-1");
         assertFalse(t2Plan.needsAsk());
@@ -1578,6 +1709,7 @@ class DirectSkillExecutorTest {
 
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发一部|98.2%");
 
         DirectSkillExecutor.DirectExecutionPlan t2Plan = executor.plan(t2, "alice", null, "conv-1");
         assertFalse(t2Plan.needsAsk());
@@ -1591,6 +1723,7 @@ class DirectSkillExecutorTest {
         stubExecutableDeptPlan(QUESTION);
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发一部|98.2%");
 
         when(metadataRepository.findActive()).thenReturn(List.of(
                 meta("other_skill", "script_b", "{\"dept\":\"deptName\"}", "达标率")));
@@ -1732,6 +1865,7 @@ class DirectSkillExecutorTest {
 
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发一部|98.2%");
 
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
                 state(versionTime(List.of("2026年9月份版本")), List.of()));
@@ -2906,6 +3040,7 @@ class DirectSkillExecutorTest {
 
         DirectSkillExecutor executor = newExecutor(true);
         executor.plan(t1, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         DirectSkillExecutor.DirectExecutionPlan t2Plan = executor.plan(t2, "alice", null, "conv-1");
         // stat_group 不补缺 → 必填缺失走反问补参 (而不是把上轮组名悄悄补回来)
@@ -3053,6 +3188,87 @@ class DirectSkillExecutorTest {
         assertEquals(List.of("软负载均衡团队"), plan.extraction().groupName());
         assertEquals("软负载均衡团队", plan.params().get("stat_group"));
         assertEquals("云计算实验室", plan.params().get("dev_dept"));
+    }
+
+    @Test
+    void truthScanSkipsDeptAxisExtractedValueWhenOtherPeerScanHitExists() {
+        // 2026/12/01 内网回归实证: 组真值域混有部门级台账值时, B① 扫描把部门轴本轮已
+        // 提取的「杭州开发四部」补进 groupName, 6 字部门值翻转互斥裁决(最长者胜)误杀
+        // 产品线 → stat_group=[杭州开发四部,银企产品线] 且 product_line 消失。
+        // 扫描还有其他命中时消解部门同名值, 产品线恢复正常。
+        String question = "杭州开发四部银企产品线12月的人均产出";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(
+                Set.of("杭州开发四部", "银企产品线", "个贷汽车场景建设组"));
+        when(ledger.dimensionTruthDictionary("产品线")).thenReturn(Set.of("银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"dev_dept\":\"deptName\",\"stat_group\":\"groupName\",\"product_line\":\"productLine\"}",
+                "人均产出")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                new DimensionState(null, List.of("杭州开发四部"),
+                        new DimensionState.PeerDimension(
+                                DimensionState.PeerDimensionType.PRODUCT_LINE, List.of("银企产品线")),
+                        null));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("银企产品线"), plan.extraction().productLine());
+        assertTrue(plan.extraction().groupName().isEmpty(), "部门同名扫描值消解后组值让位互斥裁决");
+        assertTrue(plan.params().containsKey("product_line"));
+        assertFalse(plan.params().containsKey("stat_group"));
+    }
+
+    @Test
+    void truthScanStillFillsGroupForDeptOnlyQuestionOnMixedGranularityLedger() {
+        // dept-only 问法回归: 扫描仅命中部门同名值（无其他 peer 命中）时保留旧口径,
+        // 混合粒度台账下防必填 stat_group 退化反问
+        String question = "杭州开发四部12月的人均产出";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(
+                Set.of("杭州开发四部", "银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"dev_dept\":\"deptName\",\"stat_group\":\"groupName\"}", "人均产出")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                state(null, List.of("杭州开发四部")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("杭州开发四部"), plan.extraction().groupName());
+        assertEquals("杭州开发四部", plan.params().get("stat_group"));
+    }
+
+    @Test
+    void truthScanCrossKeyClaimKeepsProductLineOverGroupVocabValue() {
+        // 2026/12/02 内网词表实证: 产品线词表 银企=银企产品线 + 统计组词表 银企组=银企产品线
+        // 并存 → 「银企产品线」同时进两轴真值域。用户提的是产品线形态, 组轴仅
+        // 「银企组」alias 轨才识别 —— 跨键同名消解后产品线保留、组轴不认领。
+        String question = "银企产品线的达标率";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(Set.of("银企产品线"));
+        when(ledger.dimensionTruthDictionary("产品线")).thenReturn(Set.of("银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"stat_group\":\"groupName\",\"product_line\":\"productLine\"}", "达标率")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                stateWithPeer(DimensionState.PeerDimensionType.PRODUCT_LINE, List.of("银企产品线")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("银企产品线"), plan.extraction().productLine());
+        assertTrue(plan.extraction().groupName().isEmpty(), "产品线形态的原文命中组轴不认领");
+        assertTrue(plan.params().containsKey("product_line"));
+        assertFalse(plan.params().containsKey("stat_group"));
     }
 
     // ============ 应用码英文形态豁免 B③ (应用退出台账真值校验方案 v2, 2026/11/10) ============
@@ -3344,6 +3560,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         stubFollowupRound(FOLLOWUP_T2, List.of());
         DirectSkillExecutor.DirectExecutionPlan followup =
@@ -3372,6 +3589,7 @@ class DirectSkillExecutorTest {
                         + "{\"name\":\"group\",\"required\":true}]"));
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         DirectSkillExecutor.DirectExecutionPlan first = executor.plan(t1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         assertEquals("车贷组", first.params().get("group"));
 
         // 追问轮: 状态继承了 TEAM 粒度 (模拟状态残留), 本轮显式提及部门 → 重锚抑制清空组
@@ -3398,6 +3616,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         // preview 状态带继承维度, 但问题本身无维度信号 → C3 只看问题新提及, 不看状态继承
         String t2 = "随便聊聊天";
@@ -3413,6 +3632,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         // 有维度信号 (C3 过) 但命中新任务动词 → C4b 安全网拦下
         String t2 = "把二部的数据整理成周报";
@@ -3426,6 +3646,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         // D5 拍板: 对比类回退 LLM (hint result 摘要做对比更稳)
         String t2 = "9月和7月比呢";
@@ -3439,6 +3660,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = FOLLOWUP_T2 + "另外还想请帮我看看很多其他的事情".repeat(4);
         assertTrue(t2.length() > 60);
@@ -3458,6 +3680,7 @@ class DirectSkillExecutorTest {
                         List.of(), List.of(), List.of(), null, null)));
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         // D1 拍板: domain 命中 = 领域点名, 不是纯维度追问 → LLM
         String t2 = "部门例会 9月的呢";
@@ -3480,6 +3703,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true);   // 便捷构造器默认关
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         stubFollowupRound(FOLLOWUP_T2, List.of());
 
         assertNull(executor.plan(FOLLOWUP_T2, "alice", null, "conv1"));
@@ -3490,6 +3714,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         stubFollowupRound(FOLLOWUP_T2, List.of());
         when(usageResolver.findUsableRetrievalNames("alice")).thenReturn(Set.of("other_skill"));
 
@@ -3501,6 +3726,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         stubFollowupRound(FOLLOWUP_T2, List.of());
         when(metadataRepository.findActive()).thenReturn(List.of(
                 meta("other_skill", null, "{\"dept\":\"deptName\"}", "遗留")));
@@ -3513,13 +3739,19 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         stubFollowupRound(FOLLOWUP_T2, List.of());
         executor.plan(FOLLOWUP_T2, "alice", null, "conv1");
 
-        DirectSkillExecutor.LastDirectExec snapshot = executor.lastExec("alice", "conv1");
-        assertEquals(FOLLOWUP_T2, snapshot.question());
-        assertEquals("2026年9月份版本", snapshot.params().get("version"));
+        // §5.9 拆分语义: T2 追问规划只写 Candidate; T2 recordResult 提交后链式轮才继承 T2
+        DirectSkillExecutor.LastDirectExec candidate = executor.candidateExec("alice", "conv1");
+        assertEquals(FOLLOWUP_T2, candidate.question());
+        assertEquals("2026年9月份版本", candidate.params().get("version"));
+        assertEquals(FOLLOWUP_T1, executor.lastExec("alice", "conv1").question());
+
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|97.1%");
+        assertEquals(FOLLOWUP_T2, executor.lastExec("alice", "conv1").question());
     }
 
     @Test
@@ -3527,6 +3759,7 @@ class DirectSkillExecutorTest {
         stubFollowupFirstRound();
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         stubFollowupRound(FOLLOWUP_T2, List.of());
 
         assertNull(executor.plan(FOLLOWUP_T2, "alice", null));   // 3 参旧签名: 无会话键不启用
@@ -3569,6 +3802,7 @@ class DirectSkillExecutorTest {
         assertEquals(List.of("2026年1季度", "2026年2季度", "2026年3季度"),
                 first.params().get("quarter"));
         assertFalse(first.params().containsKey("version"));   // 时间二选一: 季度胜, 版本族抑制
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         stubFollowupDeptOnlyRound("三部的呢", List.of("杭州开发三部"));
         DirectSkillExecutor.DirectExecutionPlan followup =
@@ -3587,7 +3821,8 @@ class DirectSkillExecutorTest {
         when(versionPlanHook.currentVersions()).thenReturn(
                 List.of("2026年10月份版本", "2026年11月份版本", "2026年12月份版本"));
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
-        executor.plan(FOLLOWUP_T1, "alice", null, "conv1");   // 快照 version=2026年7月份版本
+        executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");   // 快照 version=2026年7月份版本
 
         stubFollowupDeptOnlyRound("三部呢", List.of("杭州开发三部"));
         DirectSkillExecutor.DirectExecutionPlan followup =
@@ -3606,6 +3841,7 @@ class DirectSkillExecutorTest {
                         List.of("杭州开发二部")));
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(t1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "三部 10月呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3642,6 +3878,7 @@ class DirectSkillExecutorTest {
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         DirectSkillExecutor.DirectExecutionPlan first =
                 executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         assertEquals("车贷组", first.params().get("group"));
 
         String t2 = "各个组呢";
@@ -3671,6 +3908,7 @@ class DirectSkillExecutorTest {
         enableKeyDictionary(qGateConfig());
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "Q1卡口的呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3689,6 +3927,7 @@ class DirectSkillExecutorTest {
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true)
                 .setFollowupSignalKeys(" qGate , ");
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "Q1卡口的呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3762,6 +4001,7 @@ class DirectSkillExecutorTest {
                         true, null));
         DirectSkillExecutor.DirectExecutionPlan first =
                 executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         assertEquals("车贷组", first.params().get("group"));
 
         String t2 = "各组的呢";
@@ -3786,6 +4026,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("统计组", "统计组")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "各统计组呢";
         stubFamilyFollowupRound(t2, List.of("杭州开发二部"));
@@ -3807,6 +4048,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("各个组", "组维度")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "车贷组各个组呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3834,6 +4076,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("各个部门", "部门维度")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "各个部门呢";
         stubFamilyFollowupRound(t2, List.of("杭州开发二部"));
@@ -3856,6 +4099,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("各个部门", "部门维度")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "杭州开发三部各个部门呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3883,6 +4127,7 @@ class DirectSkillExecutorTest {
                         true, null));
         DirectSkillExecutor.DirectExecutionPlan first =
                 executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
         assertEquals("车贷组", first.params().get("group"));
 
         String t2 = "按自定义切片看呢";
@@ -3927,6 +4172,7 @@ class DirectSkillExecutorTest {
                 .setFamilyConfigRepository(familyConfigRepository(
                         "个人维度", "perName,perNo,perRole", "组维度", "groupName"));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "每个人的呢";
         stubFamilyFollowupRound(t2, List.of("杭州开发二部"));
@@ -3960,6 +4206,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("每个人", "个人维度")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "信贷核心组每个人的呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -3986,6 +4233,7 @@ class DirectSkillExecutorTest {
                         new DimensionKeyConfig.AliasMapping("各个部门", "部门维度")),
                         true, null));
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "杭州开发三部各个部门呢";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -4153,6 +4401,7 @@ class DirectSkillExecutorTest {
                         + "{\"name\":\"drill\",\"required\":false}]"));
         DirectSkillExecutor executor = newExecutor(true).setFollowupDirectEnabled(true);
         executor.plan(FOLLOWUP_T1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发二部|98.2%");
 
         String t2 = "分布情况呢？";
         when(dimensionStateManager.previewState(Mockito.eq(t2), Mockito.isNull())).thenReturn(
@@ -4401,6 +4650,7 @@ class DirectSkillExecutorTest {
         DirectSkillExecutor executor = newExecutorWithLedger(ledger)
                 .setProductLineGroupExpandEnabled(true).setFollowupDirectEnabled(true);
         DirectSkillExecutor.DirectExecutionPlan r1 = executor.plan(t1, "alice", null, "conv1");
+        executor.recordResult("alice", "conv1", null, "dept|达标率\n杭州开发五部|98.2%");
         assertEquals(List.of("技术组", "产品组"), r1.params().get("group"));
 
         String t2 = "那房贷的呢";
@@ -4471,8 +4721,8 @@ class DirectSkillExecutorTest {
         // 拍板③: 展示标题取 short_summary 的【】形态
         assertEquals("【缺陷密度总览】", plans.get(0).displayTitle());
         assertEquals("【未闭环问题自由问数】", plans.get(1).displayTitle());
-        // 拍板⑤: 快照记最后一个执行的 skill
-        assertEquals("weibi_skill", executor.lastExec("alice", "conv-1").skillName());
+        // 拍板⑤: 快照记最后一个执行的 skill (规划期写 Candidate 域)
+        assertEquals("weibi_skill", executor.candidateExec("alice", "conv-1").skillName());
     }
 
     @Test
@@ -4646,8 +4896,8 @@ class DirectSkillExecutorTest {
         assertFalse(plans.get(0).needsAsk());
         assertEquals("group_skill", plans.get(1).skillName());
         assertTrue(plans.get(1).needsAsk());
-        // 快照不受 ask plan 影响: 记最后执行的 exec skill
-        assertEquals("density_skill", executor.lastExec("alice", "conv-1").skillName());
+        // 快照不受 ask plan 影响: 记最后执行的 exec skill (规划期写 Candidate 域)
+        assertEquals("density_skill", executor.candidateExec("alice", "conv-1").skillName());
 
         // 补参轮: pending 消费短路, 只执行缺参 skill
         when(dimensionStateManager.previewState(Mockito.eq("杭州开发一组"), Mockito.isNull())).thenReturn(
@@ -4703,5 +4953,84 @@ class DirectSkillExecutorTest {
         assertTrue(plans.get(0).needsAsk());
         assertTrue(plans.get(1).needsAsk());
         assertNull(executor.lastExec("alice", "conv-1"));  // 无 exec → 无快照
+        assertNull(executor.candidateExec("alice", "conv-1"));  // 纯 ask 轮也无候选
+    }
+
+    // ==================== §5.9 Candidate/Committed 生命周期隔离 (1A-7: CR-08/09/10) ====================
+
+    @Test
+    void cr08ProbeRoundCommittedSnapshotFingerprintUnchanged() {
+        // CR-08 (ISO-2/3): Probe 轮规划候选入 Candidate 域 + Probe 域 recordResult 被守卫,
+        // Committed Snapshot 前后一致
+        stubExecutableDeptPlan(QUESTION);
+        DirectSkillExecutor executor = newExecutor(true);
+        executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "S1 committed stdout");
+        long s1CreatedAt = executor.lastExec("alice", "conv-1").createdAt();
+
+        // Probe 轮: 规划期合法前写候选 + Probe 域回填被 WP-4 守卫
+        executor.plan(QUESTION, "alice", null, "conv-1");
+        com.agentscopea2a.v2.probe.ProbeDomainMarkers.enter();
+        try {
+            executor.recordResult("alice", "conv-1", "probe stdout");
+        } finally {
+            com.agentscopea2a.v2.probe.ProbeDomainMarkers.exit();
+        }
+
+        DirectSkillExecutor.LastDirectExec committed = executor.lastExec("alice", "conv-1");
+        assertEquals("S1 committed stdout", committed.resultDigest());
+        assertEquals(QUESTION, committed.question());
+        assertEquals(s1CreatedAt, committed.createdAt());
+        assertNotNull(executor.candidateExec("alice", "conv-1"),
+                "Probe 轮候选留 Candidate 域, 不晋升 Committed (ISO-1)");
+        assertFalse(com.agentscopea2a.v2.probe.ProbeDomainMarkers.isActive());
+    }
+
+    @Test
+    void cr09YieldCandidateNotPromotedAndTurn3InheritsCommittedOnly() {
+        // CR-09 + S1→S2→Turn3 污染测试: S2 规划写候选后整轮让位 (未执行),
+        // Turn3 继承的是 Committed S1 的参数, 未执行候选不可被当作成功历史
+        stubExecutableDeptPlan(QUESTION);
+        DirectSkillExecutor executor = newExecutor(true);
+        // S1: 正式成功执行 (dept=一部)
+        executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "S1 committed");
+
+        // S2: 不同部门的规划写候选后让位 (无 recordResult = Yield/失败)
+        String s2q = "杭州开发二部 2026年7月份版本 达标率多少";
+        when(dimensionStateManager.previewState(Mockito.eq(s2q), Mockito.isNull())).thenReturn(
+                state(null, List.of("杭州开发二部")));
+        executor.plan(s2q, "alice", null, "conv-1");
+        assertEquals("杭州开发二部", executor.candidateExec("alice", "conv-1").params().get("dept"));
+
+        // Turn3: lastExec 只暴露 Committed; 同 skill 缺部门轮继承 S1 (一部) 而非 S2 候选 (二部)
+        String t3 = "2026年9月份版本 达标率多少";
+        when(dimensionStateManager.previewState(Mockito.eq(t3), Mockito.isNull())).thenReturn(
+                state(null, List.of()));
+        DirectSkillExecutor.DirectExecutionPlan t3Plan = executor.plan(t3, "alice", null, "conv-1");
+        assertEquals("杭州开发一部", t3Plan.params().get("dept"),
+                "Turn3 不得继承未执行候选 S2 的参数 (§5.9 风险 7)");
+        assertEquals("S1 committed", executor.lastExec("alice", "conv-1").resultDigest());
+    }
+
+    @Test
+    void cr10CommittedReplacedOnlyByFormalSuccessfulExecution() {
+        // CR-10 (状态表第 2/3 行): 候选生成后失败/让位 → 原有 Committed 保留;
+        // 正式成功执行 → 提交替换 + TTL 刷新 + Candidate 消费
+        stubExecutableDeptPlan(QUESTION);
+        DirectSkillExecutor executor = newExecutor(true);
+        executor.plan(QUESTION, "alice", null, "conv-1");
+        executor.recordResult("alice", "conv-1", null, "S1 committed");
+        long s1CreatedAt = executor.lastExec("alice", "conv-1").createdAt();
+
+        executor.plan(QUESTION, "alice", null, "conv-1");   // S2 候选, 执行失败无 recordResult
+        assertEquals("S1 committed", executor.lastExec("alice", "conv-1").resultDigest(),
+                "执行失败不得把候选提交为成功历史 (§5.9 不变量 7)");
+
+        executor.recordResult("alice", "conv-1", null, "S2 formal stdout");
+        DirectSkillExecutor.LastDirectExec committed = executor.lastExec("alice", "conv-1");
+        assertEquals("S2 formal stdout", committed.resultDigest());
+        assertTrue(committed.createdAt() >= s1CreatedAt);
+        assertNull(executor.candidateExec("alice", "conv-1"), "提交即消费候选");
     }
 }

@@ -142,7 +142,9 @@ public class HarnessAgentPartsConfig {
             ObjectProvider<VerificationHook> verificationHookProvider,
             ObjectProvider<AiChatRestToolCallTrackingToDbHook> traceCollectorHookProvider,
             ObjectProvider<com.agentscopea2a.v2.hooks.LastDirectExecContextHook>
-                    lastDirectExecContextHookProvider) {
+                    lastDirectExecContextHookProvider,
+            ObjectProvider<com.agentscopea2a.v2.hooks.EvidenceInjectionHook>
+                    evidenceInjectionHookProvider) {
         List<Hook> hooks = new ArrayList<>(10);
         ArtifactHandoffHook handoff = artifactHandoffHookProvider.getIfAvailable();
         if (handoff != null) {
@@ -211,6 +213,13 @@ public class HarnessAgentPartsConfig {
         if (lastDirectExec != null) {
             hooks.add(lastDirectExec);
             log.info("HarnessAgentPartsConfig: LastDirectExecContextHook wired (priority=-44)");
+        }
+        // 1A-8: Probe 证据注入 (仅 Probe-then-Agent 轮有 store 条目, 其余轮 no-op)
+        com.agentscopea2a.v2.hooks.EvidenceInjectionHook evidenceInjection =
+                evidenceInjectionHookProvider.getIfAvailable();
+        if (evidenceInjection != null) {
+            hooks.add(evidenceInjection);
+            log.info("HarnessAgentPartsConfig: EvidenceInjectionHook wired (priority=-43)");
         }
         ArithMentalMathDetectorHook arithDetector = arithMentalMathDetectorProvider.getIfAvailable();
         if (arithDetector != null) {

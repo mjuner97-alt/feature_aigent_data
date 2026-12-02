@@ -420,6 +420,14 @@ export default function ChatPanel({
             e.toolCallId === update.toolCallId
               ? { ...e, toolOutput: update.toolOutput }
               : e));
+        } else if (evt.type === 'answerPartial') {
+          // Probe round early rendering: append the probe segment to the main
+          // bubble immediately (non-terminal). The final done event replaces the
+          // whole text with the full answer — do NOT break here, the stream
+          // continues with agent events after this.
+          setMessages(prev => prev.map(m => m.id === replyMsg.id
+            ? { ...m, text: m.text + evt.text }
+            : m));
         } else if (evt.type === 'done') {
           // Mark main reply + all subagent bubbles as not pending.
           // Replace main reply text with the final answer text from the done

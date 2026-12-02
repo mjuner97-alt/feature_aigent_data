@@ -88,6 +88,7 @@ const ActivityRow = React.memo(function ActivityRow({ evt }: { evt: ProcessEvent
   const hasOutput = evt.toolOutput != null && evt.toolOutput.length > 0;
   const showCollapsible = hasInput || hasOutput;
   const isDimensionExtract = evt.eventType === 'dimension_extract';
+  const routeInfo = isDimensionExtract ? parseRouteInfo(evt.toolInput) : null;
 
   return (
     <div style={{
@@ -111,6 +112,7 @@ const ActivityRow = React.memo(function ActivityRow({ evt }: { evt: ProcessEvent
       {isDimensionExtract && evt.toolInput != null && evt.toolInput.length > 0 && (
         <details style={S.ioDetails} open>
           <summary style={S.ioSummary}>🔍 维度解析参数</summary>
+          {routeInfo != null && <RouteBadge route={routeInfo} />}
           <pre style={S.ioPre}>{evt.toolInput}</pre>
         </details>
       )}
@@ -140,6 +142,88 @@ const ActivityRow = React.memo(function ActivityRow({ evt }: { evt: ProcessEvent
     && a.agentNameRaw === b.agentNameRaw
     && a.agentRole === b.agentRole;
 });
+
+/**
+ * Route decision summary inside a dimension_extract payload ("route" key,
+ * emitted by V2ChatStreamServiceImpl when DirectRouteSeam adjudicated the
+ * round). Shows why the round went direct / probe / agent fallback —
+ * route code + coverage + reason codes + blocked F-2 items + negative hits.
+ */
+interface RouteInfo {
+  verdict?: string;
+  code?: string;
+  coverage?: string;
+  reasons?: string[];
+  summary?: string;
+  f2Blocked?: { name?: string; state?: string; basis?: string }[];
+  negatives?: { nCode?: string; reasonCode?: string; detail?: string }[];
+  gaps?: { code?: string; detail?: string }[];
+  origin?: string;
+  elapsedMs?: number;
+}
+
+function parseRouteInfo(toolInput: string | null | undefined): RouteInfo | null {
+  if (toolInput == null || toolInput.length === 0) return null;
+  try {
+    const parsed = JSON.parse(toolInput) as { route?: RouteInfo };
+    return parsed && parsed.route ? parsed.route : null;
+  } catch {
+    return null;
+  }
+}
+
+const ROUTE_VERDICT_LABEL: Record<string, string> = {
+  DIRECT: '直执',
+  PROBE: '先探测',
+  AGENT: '落穿Agent',
+  LEGACY_PLANS: '旧链路',
+};
+
+const ROUTE_VERDICT_COLOR: Record<string, { bg: string; fg: string }> = {
+  DIRECT: { bg: '#dcfce7', fg: '#166534' },
+  PROBE: { bg: '#fef3c7', fg: '#92400e' },
+  AGENT: { bg: '#e0e2db', fg: '#3f3f46' },
+};
+
+function RouteBadge({ route }: { route: RouteInfo }) {
+  const color = ROUTE_VERDICT_COLOR[route.verdict ?? ''] ?? ROUTE_VERDICT_COLOR.AGENT;
+  const parts: string[] = [];
+  if (route.code) parts.push(route.code);
+  if (route.coverage) parts.push(route.coverage);
+  if (route.reasons && route.reasons.length > 0) parts.push(route.reasons.join(','));
+  const f2 = (route.f2Blocked ?? []).map((b) => b.name).filter(Boolean);
+  if (f2.length > 0) parts.push('F2阻断:' + f2.join(','));
+  const negs = (route.negatives ?? []).map((n) => n.nCode).filter(Boolean);
+  if (negs.length > 0) parts.push('负向:' + negs.join(','));
+  return (
+    <div style={{ display: 'flex', gap: 6, alignItems: 'center', margin: '2px 0', flexWrap: 'wrap' }}>
+      <span style={{
+        background: color.bg,
+        color: color.fg,
+        borderRadius: 10,
+        padding: '1px 8px',
+        fontSize: '0.7rem',
+        fontWeight: 700,
+        flexShrink: 0,
+      }}>
+        路由: {ROUTE_VERDICT_LABEL[route.verdict ?? ''] ?? route.verdict}
+      </span>
+      <span style={{
+        fontFamily: 'ui-monospace, monospace',
+        fontSize: '0.68rem',
+        color: '#64748b',
+        wordBreak: 'break-all',
+      }}>
+        {parts.join(' · ')}
+      </span>
+      {route.summary && (
+        <span style={{ fontSize: '0.72rem', color: '#334155', width: '100%' }}>
+          {route.summary}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /**
  * Collapsible tool input/output panel. Renders two <details> elements

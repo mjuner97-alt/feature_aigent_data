@@ -27,6 +27,12 @@ import {
   type DimensionFamily,
 } from '../api/dimensionFamily';
 import { getSignalKeys, saveSignalKeys, type SignalKeysResponse } from '../api/dimensionSignalKeys';
+import {
+  getResidualStripWords,
+  reloadResidualStripWords,
+  saveResidualStripWords,
+  type StripWordsResponse,
+} from '../api/residualStripWords';
 
 /** 词表可维护的白名单内置键 (与后端 DimensionKeyConfigRepository.VOCAB_EDITABLE_BUILTIN_KEYS 同源,
  *  我X方案 §8.3: 8 键 — regex 型条目需页面可编辑, 副作用=同义词词表同步解锁) */
@@ -84,10 +90,11 @@ const rows = ref<DimensionKey[]>([]);
 const keyword = ref('');
 const showDisabled = ref(false);
 
-/** 三 Tab 布局 (类似 Skill 配置页): 维度键字典 / 维度家族映射 / 维度信号的动态键白名单 */
+/** 四 Tab 布局 (类似 Skill 配置页): 维度键字典 / 维度家族映射 / 维度信号的动态键白名单 / 残留门通用排除词 */
 const activeTab = ref('keys');
 const familyLoaded = ref(false);
 const signalKeysLoaded = ref(false);
+const stripWordsLoaded = ref(false);
 
 /** 维度家族映射 (同级维度消解方案 §3.2, D1 拍板): 词表值 → dim 家族,
  *  追问轮提及维度但无值时按家族删快照参数。family 是代码闭集, 下拉限定。 */
@@ -119,6 +126,10 @@ const signalKeyOptions = computed(() => {
   rows.value.forEach(r => known.add(r.key));
   return Array.from(known).map(k => ({ value: k, label: k }));
 });
+
+/** 残留门通用排除词 (2026/12/02 第四 Tab): 管理员维护的全局剥离词, 残留门无条件消纳 */
+const stripWordsRows = ref<string[]>([]);
+const stripWordsSaving = ref(false);
 
 function emptyFamilyForm() {
   return { value: '', families: [] as string[], enabled: true, remark: '' };
@@ -194,6 +205,34 @@ async function loadSignalKeys() {
 function onTabChange(name: string | number) {
   if (String(name) === 'family' && !familyLoaded.value) loadFamily();
   if (String(name) === 'signalKeys' && !signalKeysLoaded.value) loadSignalKeys();
+  if (String(name) === 'stripWords' && !stripWordsLoaded.value) loadStripWords();
+}
+
+async function loadStripWords() {
+  loading.value = true;
+  try {
+    const resp: StripWordsResponse = await getResidualStripWords();
+    stripWordsRows.value = resp.words || [];
+    stripWordsLoaded.value = true;
+  } catch (error: any) {
+    ElMessage.error(error.message || '加载失败');
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function saveStripWords() {
+  stripWordsSaving.value = true;
+  try {
+    const resp = await saveResidualStripWords(stripWordsRows.value);
+    stripWordsRows.value = resp.words || [];
+    await reloadResidualStripWords().catch(() => undefined);
+    ElMessage.success('已保存并立即生效 (TTL 快照已失效, 跨重启持久化)');
+  } catch (error: any) {
+    ElMessageBox.alert(error.message || '保存失败', '操作失败', { type: 'error' });
+  } finally {
+    stripWordsSaving.value = false;
+  }
 }
 
 async function saveSignalKeysSetting() {
@@ -397,7 +436,7 @@ onMounted(load);
     <div class="header">
       <div>
         <h2>维度配置</h2>
-        <div class="subtitle">维度键字典 / 维度家族映射 / 追问信号动态键白名单</div>
+        <div class="subtitle">维度键字典 / 维度家族映射 / 追问信号动态键白名单 / 残留门通用排除词</div>
       </div>
     </div>
     <el-tabs v-model="activeTab" @tab-change="onTabChange">
@@ -501,6 +540,21 @@ onMounted(load);
       </el-select>
       <el-button v-if="admin" size="small" type="primary" :loading="signalKeysSaving"
                  @click="saveSignalKeysSetting">保存白名单</el-button>
+    </div>
+    </el-tab-pane>
+
+    <el-tab-pane label="残留门通用排除词" name="stripWords">
+    <div class="tab-header">
+      <div class="subtitle">
+        直接执行路由的残留门检查中, 这些词被无条件视为已消纳 (不要求任何维度键出场);
+        用于脚本未配 drillDown/dimension 等键时的变体词兜底 (如 杭研 / 杭州三部 / fmbm 类裸码)。
+        ⚠️ 只配确认无害的口语变体词 — 配了真实业务词会把本该转 Probe 探测的问题放成直执
+      </div>
+      <el-select v-model="stripWordsRows" multiple filterable allow-create default-first-option
+                 :disabled="!admin" placeholder="输入排除词后回车, 如 杭研" style="width: 420px" size="small">
+      </el-select>
+      <el-button v-if="admin" size="small" type="primary" :loading="stripWordsSaving"
+                 @click="saveStripWords">保存排除词</el-button>
     </div>
     </el-tab-pane>
     </el-tabs>
