@@ -38,17 +38,28 @@ export async function getPptSentMailPage(page: number, batchId?: number, version
 const headers=()=>({'X-User-Id':localStorage.getItem('skill-user-id')||'demo-user'});
 /** 在认证请求头中声明 JSON 请求正文类型。 */
 const jsonHeaders=()=>({...headers(),'Content-Type':'application/json'});
-/** 读取服务端判定的材料管理、全量配置、板块与标题以及部门维护权限。 */
-export async function pptAnomalyPermissions() {
-  // 督办关系调整会影响部门权限，每次查询均读取最新结果。
-  return parse<{
-    canManageMaterials: boolean;
-    canManageAllConfigurations: boolean;
-    canManageBoardsAndTitles: boolean;
-    departments: string[];
-    editableDepartments: string[];
-  }>(
-    await fetch(`${base}/permissions`, { headers: headers(), cache: 'no-store' }));
+interface PptAnomalyPermissions {
+  canManageMaterials: boolean;
+  canManageAllConfigurations: boolean;
+  canManageBoardsAndTitles: boolean;
+  departments: string[];
+  editableDepartments: string[];
+}
+
+const pendingPermissions = new Map<string, Promise<PptAnomalyPermissions>>();
+
+/** 侧栏和页面共享进行中的权限请求，待请求完成后，下一次调用重新读取服务端权限。 */
+export function pptAnomalyPermissions() {
+  const requestHeaders = headers();
+  const userId = requestHeaders['X-User-Id'];
+  const pending = pendingPermissions.get(userId);
+  if (pending) return pending;
+
+  const request = fetch(`${base}/permissions`, { headers: requestHeaders, cache: 'no-store' })
+    .then(response => parse<PptAnomalyPermissions>(response))
+    .finally(() => pendingPermissions.delete(userId));
+  pendingPermissions.set(userId, request);
+  return request;
 }
 
 /** 组织督办人的身份、台账归属和配置的督办部门。 */
@@ -351,6 +362,13 @@ export async function saveFindingHandlers(versionId: number, findingId: number, 
 
 export class PptApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
+}
+
+/** 参数配置只展示可供用户处理的接口提示，其他失败使用操作对应的文案。 */
+export function pptConfigErrorMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof PptApiError) || error.status < 400 || error.status >= 500 || typeof error.message !== 'string') return fallback;
+  const message = error.message.trim();
+  return /^(?:Excel\s+)?\p{Script=Han}/u.test(message) && message !== '请求失败' ? message : fallback;
 }
 /** 统一解析接口响应，处理登录状态和业务错误。 */
 async function parse<T>(response: Response): Promise<T> {

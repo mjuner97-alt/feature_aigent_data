@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { deletePptReportRecipients, listPptMaterialTypes, listPptReportConfigurations, listPptReportDepartments, savePptReportRecipients, searchPptReportPeople,
+import { deletePptReportRecipients, listPptReportConfigurations, listPptReportDepartments, pptConfigErrorMessage, savePptReportRecipients, searchPptReportPeople,
   type PptReportConfiguration, type PptReportRecipients } from '../../api/pptAnomaly';
 import PptListFilterBar from './PptListFilterBar.vue';
 import PptPeoplePreview from './PptPeoplePreview.vue';
 import MailRecipientDialog from '../MailRecipientDialog.vue';
 
+defineProps<{ materialTypes: string[]; materialTypesLoading: boolean }>();
+
 const rows = ref<PptReportConfiguration[]>([]);
 const department = ref('');
 const materialType = defineModel<string>('materialType', { default: '' });
-const types = ref<string[]>([]);
 const departments = ref<Awaited<ReturnType<typeof listPptReportDepartments>>>([]);
 const adding = ref(false);
 const newTypes = ref<string[]>([]);
@@ -39,14 +40,13 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    const [configurations, options, materialTypes] = await Promise.all([
-      listPptReportConfigurations(), listPptReportDepartments(), listPptMaterialTypes(),
+    const [configurations, options] = await Promise.all([
+      listPptReportConfigurations(), listPptReportDepartments(),
     ]);
     rows.value = configurations;
     departments.value = options;
-    types.value = materialTypes.map(type => type.name);
-  } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : '读取部门配置失败';
+  } catch {
+    error.value = '报告通知配置加载失败，请重试';
   } finally {
     loading.value = false;
   }
@@ -96,7 +96,7 @@ async function save(value: PptReportRecipients) {
     editing.value = false;
     ElMessage.success('报告通知配置已保存');
   } catch (failure) {
-    saveError.value = failure instanceof Error ? failure.message : '保存失败，请重试';
+    saveError.value = pptConfigErrorMessage(failure, '报告通知配置保存失败，请重试');
   } finally {
     saving.value = false;
   }
@@ -112,7 +112,7 @@ async function remove(row: PptReportConfiguration) {
     ElMessage.success('报告通知配置已删除');
   } catch (failure) {
     if (failure !== 'cancel' && failure !== 'close') {
-      ElMessage.error(failure instanceof Error ? failure.message : '删除失败');
+      ElMessage.warning(pptConfigErrorMessage(failure, '报告通知配置删除失败，请重试'));
     }
   }
 }
@@ -128,8 +128,8 @@ onMounted(load);
   <section class="report-config" v-loading="loading">
     <PptListFilterBar>
       <el-select v-model="materialType" filterable clearable aria-label="筛选材料类型"
-        placeholder="全部材料类型" class="ppt-filter-select">
-        <el-option v-for="name in types" :key="name" :label="name" :value="name" />
+        placeholder="全部材料类型" class="ppt-filter-select" :loading="materialTypesLoading">
+        <el-option v-for="name in materialTypes" :key="name" :label="name" :value="name" />
       </el-select>
       <el-select v-model="department" filterable clearable aria-label="筛选部门"
         placeholder="全部部门" class="ppt-filter-select">
@@ -137,7 +137,7 @@ onMounted(load);
       </el-select>
       <el-button v-if="departments.some(row => row.editable)" type="primary" @click="add">新增</el-button>
     </PptListFilterBar>
-    <el-alert v-if="error" type="error" :title="error" :closable="false">
+    <el-alert v-if="error" type="warning" :title="error" :closable="false">
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
     <el-table v-else :data="visibleRows" :row-key="rowKey" empty-text="暂无报告通知配置">
@@ -170,8 +170,8 @@ onMounted(load);
           </el-select>
         </el-form-item>
         <el-form-item label="材料类型" required>
-          <el-select v-model="newTypes" multiple filterable placeholder="请选择材料类型">
-            <el-option v-for="name in types" :key="name" :label="name" :value="name" />
+          <el-select v-model="newTypes" multiple filterable placeholder="请选择材料类型" :loading="materialTypesLoading">
+            <el-option v-for="name in materialTypes" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
         <el-button native-type="submit" type="primary" :disabled="!newTypes.length || !newDepartment">管理收件人</el-button>
@@ -179,11 +179,12 @@ onMounted(load);
     </el-dialog>
     <MailRecipientDialog v-if="editingRow" v-model:open="editing" mode="config" v-bind="editingRow.recipients"
       :description="`为${editingRow.department}设置默认收件人和抄送人。`"
-      :search-users="searchPeople" :submitting="saving" :error="saveError" @confirm="save">
+      :search-users="searchPeople" :submitting="saving" @confirm="save">
+      <el-alert v-if="saveError" :title="saveError" type="warning" :closable="false" />
       <el-form label-position="top" :disabled="saving">
         <el-form-item label="材料类型" required>
-          <el-select v-model="editedTypes" multiple filterable :teleported="false" placeholder="请选择材料类型">
-            <el-option v-for="name in types" :key="name" :label="name" :value="name" />
+          <el-select v-model="editedTypes" multiple filterable :teleported="false" placeholder="请选择材料类型" :loading="materialTypesLoading">
+            <el-option v-for="name in materialTypes" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
       </el-form>

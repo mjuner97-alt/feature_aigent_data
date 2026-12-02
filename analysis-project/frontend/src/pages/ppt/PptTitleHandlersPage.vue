@@ -5,7 +5,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { Plus } from '@element-plus/icons-vue';
-import { listPptTitleHandlers, updatePptTitleHandler, reusePptTitleHandlers, pptAnomalyPermissions, type PptPerson } from '../../api/pptAnomaly';
+import { listPptTitleHandlers, updatePptTitleHandler, reusePptTitleHandlers, pptAnomalyPermissions, pptConfigErrorMessage, type PptPerson } from '../../api/pptAnomaly';
 import { searchSkillUsers, type SkillUserSearchItem } from '../../api/skill';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
 
@@ -52,7 +52,7 @@ async function applyReuse(sourceTitle: string) {
     handlers.value = updated;
     reuseOpen.value = false;
     ElMessage.success('已追加复用经办人，已有人员自动去重');
-  } catch (cause) { reuseError.value = cause instanceof Error ? cause.message : '复用失败，请重试。'; }
+  } catch (cause) { reuseError.value = pptConfigErrorMessage(cause, '经办人复用失败，请重试。'); }
   finally { saving.value = false; }
 }
 let searchRequestId = 0;
@@ -161,7 +161,7 @@ async function updateHandler(userId: string, method: 'POST' | 'DELETE') {
       </el-button>
       </div>
     </header>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <el-table v-if="title" :data="handlers" empty-text="暂无经办人">
       <el-table-column prop="department" label="部门" min-width="150" />
       <el-table-column label="姓名（userID）" min-width="200">
@@ -175,7 +175,7 @@ async function updateHandler(userId: string, method: 'POST' | 'DELETE') {
     </el-table>
     <el-empty v-else description="请从标题配置选择一个标题" />
     <PptTitleHandlerReuseDialog v-model="reuseOpen" :title="title" :material-type="materialType" :existing-ids="handlerIds"
-      :saving="saving" :error="reuseError" note="将来源标题的经办人追加到当前标题，已有人员自动去重。仅影响后续导入。"
+      :saving="saving" :error="reuseError" notice-type="warning" note="将来源标题的经办人追加到当前标题，已有人员自动去重。仅影响后续导入。"
       @apply="applyReuse" @select="reuseError = ''" />
     <el-dialog v-model="addOpen" title="新增经办人" width="min(600px, 94vw)" destroy-on-close
       :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving">
@@ -183,7 +183,7 @@ async function updateHandler(userId: string, method: 'POST' | 'DELETE') {
         <el-input v-model="keyword" clearable placeholder="输入姓名或 userID" aria-label="搜索经办人" :disabled="saving" @input="scheduleSearch" />
         <el-button type="primary" native-type="submit" :loading="searching" :disabled="saving || !keyword.trim()">搜索</el-button>
       </form>
-      <el-alert v-if="searchError" :title="searchError" type="error" :closable="false" />
+      <el-alert v-if="searchError" :title="searchError" type="warning" :closable="false" />
       <el-table v-if="searched && (!searchError || results.length)" v-loading="searching || saving" :data="results" row-key="userId" empty-text="未找到匹配的人员">
         <el-table-column prop="department" label="部门" min-width="120" />
         <el-table-column label="姓名（userID）" min-width="165">

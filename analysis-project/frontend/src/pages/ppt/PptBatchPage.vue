@@ -54,10 +54,13 @@ const batchSearch = ref('');
 const materialTypeFilter = ref('');
 const file = ref<File>();
 const previewPdf = ref<File>();
+const pptFileInput = ref<HTMLInputElement>();
 const previewPdfInput = ref<HTMLInputElement>();
-function clearPreviewPdf() {
-  previewPdf.value = undefined;
-  if (previewPdfInput.value) previewPdfInput.value.value = '';
+function readSelectedFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const selected = input.files?.[0];
+  input.value = '';
+  return selected;
 }
 const reviewTarget = ref<number>();
 const reviewError = ref('');
@@ -984,18 +987,28 @@ onMounted(async () => {
           <div class="file-picker" :class="{ 'has-file': file }">
             <el-icon class="upload-icon"><UploadFilled /></el-icon>
             <div class="file-picker-body">
-              <input type="file" accept=".pptx" aria-label="PPT 文件" aria-describedby="ppt-file-hint" :disabled="busy"
-                @change="file = ($event.target as HTMLInputElement).files?.[0]" />
-              <div id="ppt-file-hint" class="file-hint">{{ file?.name || '支持 .pptx 格式' }}</div>
+              <input ref="pptFileInput" type="file" accept=".pptx" hidden :disabled="busy"
+                @change="file = readSelectedFile($event) ?? file" />
+              <div class="file-picker-row">
+                <button type="button" class="file-picker-button" aria-label="选择文件（PPT）"
+                  aria-describedby="ppt-file-hint" :disabled="busy" @click="pptFileInput?.click()">选择文件</button>
+                <span class="file-picker-name" aria-live="polite">{{ file?.name || '未选择文件' }}</span>
+              </div>
+              <div id="ppt-file-hint" class="file-hint">支持 .pptx 格式</div>
             </div>
           </div>
         </el-form-item>
         <el-form-item label="预览 PDF（可选）">
           <div>
-            <input ref="previewPdfInput" type="file" accept=".pdf,application/pdf" aria-label="预览 PDF（可选）" :disabled="busy"
-              @change="previewPdf = ($event.target as HTMLInputElement).files?.[0]" />
-            <p class="file-hint">请从同一份 PPT 导出完整 PDF，页数和顺序须一致，最大 50 MB。PDF 用于预览，PPT 用于识别。</p>
-            <el-button v-if="previewPdf" link type="primary" :disabled="busy" @click="clearPreviewPdf">取消 PDF，使用 PPT 预览</el-button>
+            <input ref="previewPdfInput" type="file" accept=".pdf,application/pdf" hidden :disabled="busy"
+              @change="previewPdf = readSelectedFile($event) ?? previewPdf" />
+            <div class="file-picker-row">
+              <button type="button" class="file-picker-button" aria-label="选择文件（预览 PDF）"
+                aria-describedby="preview-pdf-hint" :disabled="busy" @click="previewPdfInput?.click()">选择文件</button>
+              <span class="file-picker-name" aria-live="polite">{{ previewPdf?.name || '未选择文件' }}</span>
+            </div>
+            <p id="preview-pdf-hint" class="file-hint">请从同一份 PPT 导出完整 PDF，页数和顺序须一致，最大 50 MB。PDF 用于预览，PPT 用于识别。</p>
+            <el-button v-if="previewPdf" link type="primary" :disabled="busy" @click="previewPdf = undefined">取消 PDF，使用 PPT 预览</el-button>
           </div>
         </el-form-item>
         <div class="dialog-actions">
@@ -1218,20 +1231,24 @@ onMounted(async () => {
     <el-dialog v-model="handlerListOpen" title="标题经办人" class="ppt-dialog" width="min(520px, 94vw)"
       align-center append-to-body :close-on-click-modal="false">
       <div class="review-handler-list-content">
+        <p class="review-handler-list-title">{{ handlerListTitle }}</p>
         <ul v-if="handlerListIds.length" class="review-handler-list">
           <li v-for="id in handlerListIds" :key="id">
             <div class="review-handler-list-person">
-              <span>{{ boardContactLabel(id) }}</span>
-              <span class="review-handler-list-department">{{ handlerListDepartments.get(id) || '部门未登记' }}</span>
+              <strong>{{ boardContactName(id) }}</strong>
+              <div class="review-handler-list-details">
+                <span>{{ handlerListDepartments.get(id) || '部门未登记' }}</span>
+                <span v-if="boardContactName(id) !== id">{{ id }}</span>
+              </div>
             </div>
             <span v-if="savedTitleHandlers.get(handlerListKey)?.includes(id)" class="review-handler-list-status">已配置</span>
-            <el-button v-else link type="danger" :disabled="busy" :aria-label="`移除 ${boardContactName(id)}`"
+            <el-button v-else plain size="small" type="danger" class="review-handler-list-remove"
+              :disabled="busy" :aria-label="`移除 ${boardContactName(id)}`"
               @click="removeDraftHandler(id)">移除</el-button>
           </li>
         </ul>
-        <p v-else role="status">暂无经办人。</p>
+        <p v-else class="review-handler-list-empty" role="status">暂无经办人</p>
       </div>
-      <template #footer><el-button @click="handlerListOpen = false">关闭</el-button></template>
     </el-dialog>
     <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :existing-ids="reuseExistingIds"
       :saving="busy" note="将来源标题的经办人追加到当前标题，已有人员自动去重。名单随导入一起提交。"
@@ -1421,17 +1438,25 @@ onMounted(async () => {
 :global(.ppt-review-handler-dropdown .el-select-dropdown__item.is-selected::after) { right: 12px; }
 .review-handler-option { display: grid; gap: 2px; min-width: 0; }
 .review-handler-option > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.review-handler-option span, .review-handler-list-status, .review-handler-list-department { color: #52627a; font-size: 12px; }
-.review-handler-list-content > p { margin: 0; color: #52627a; }
+.review-handler-option span { color: #52627a; font-size: 12px; }
+.review-handler-list-content { display: grid; gap: 12px; }
+.review-handler-list-title { margin: 0; color: #344663; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .review-handler-list {
-  max-height: min(320px, 48dvh); overflow: auto; margin: 0; padding: 0; list-style: none;
+  max-height: min(360px, 48dvh); overflow: auto; margin: 0; padding: 0;
+  border: 1px solid #e3eaf4; border-radius: 10px; list-style: none;
 }
 .review-handler-list li {
   display: flex; justify-content: space-between; align-items: center; gap: 12px;
-  min-height: 36px; padding: 6px 8px; border-bottom: 1px solid #e9eef6;
+  padding: 10px 12px;
 }
-.review-handler-list-person { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
-.review-handler-list-status { flex-shrink: 0; }
+.review-handler-list li + li { border-top: 1px solid #e9eef6; }
+.review-handler-list-person { display: grid; gap: 3px; min-width: 0; color: #273953; line-height: 1.45; overflow-wrap: anywhere; }
+.review-handler-list-person strong { font-size: 14px; font-weight: 650; }
+.review-handler-list-details { display: flex; flex-wrap: wrap; gap: 2px 10px; color: #52627a; font-size: 12px; }
+.review-handler-list-details span { min-width: 0; }
+.review-handler-list-status { flex: none; padding: 3px 8px; border-radius: 6px; background: #edf3fc; color: #2855a5; font-size: 12px; white-space: nowrap; }
+.review-handler-list-remove { flex: none; }
+.review-handler-list-empty { margin: 0; padding: 20px 12px; border-radius: 10px; background: #f5f8fd; color: #52627a; text-align: center; }
 .board-contact-picker :deep(.el-tag) { max-width: 100%; height: auto; min-height: 24px; padding-block: 3px; }
 .board-contact-picker :deep(.el-tag__content) { white-space: normal; overflow-wrap: anywhere; }
 .board-contact-hint { width: 100%; margin: 5px 0 0; color: #52627a; font-size: 12px; line-height: 1.5; }
@@ -1489,10 +1514,11 @@ onMounted(async () => {
 .file-picker:focus-within, .file-picker.has-file { border-color: #2855c4; }
 .file-picker-body { flex: 1; min-width: 0; }
 .upload-icon { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 9px; color: #2855c4; background: #e6eeff; font-size: 19px; }
-.file-picker input { display: block; width: 100%; color: #314661; font: inherit; }
-.file-picker input::file-selector-button { margin-right: 8px; padding: 5px 10px; border: 1px solid #c3d2ee; border-radius: 6px; background: #fff; color: #2049b0; cursor: pointer; font: inherit; line-height: 1.35; }
-.file-picker input:not(:disabled)::file-selector-button:hover { background: #e6eeff; }
-.file-picker input:disabled::file-selector-button { cursor: not-allowed; opacity: .65; }
+.file-picker-row { display: flex; align-items: center; gap: 8px; }
+.file-picker-button { flex: none; padding: 5px 10px; border: 1px solid #c3d2ee; border-radius: 6px; background: #fff; color: #2049b0; cursor: pointer; font: inherit; line-height: 1.35; }
+.file-picker-button:not(:disabled):hover { background: #e6eeff; }
+.file-picker-button:disabled { cursor: not-allowed; opacity: .65; }
+.file-picker-name { min-width: 0; color: #314661; line-height: 1.35; overflow-wrap: anywhere; }
 .file-hint { margin-top: 4px; color: #52627a; font-size: 12px; line-height: 1.5; }
 @media (max-width: 640px) {
   .page-header h2 { font-size: 24px; }

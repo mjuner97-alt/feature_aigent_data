@@ -4,19 +4,18 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import PptListFilterBar from './PptListFilterBar.vue';
 import PptInlineIgnoreRules from './PptInlineIgnoreRules.vue';
 import {
-  listPptMaterialIgnoreRules, listPptMaterialTypes, listPptReportDepartments, listPptScopedDepartmentSettings,
+  listPptMaterialIgnoreRules, listPptReportDepartments, listPptScopedDepartmentSettings, pptConfigErrorMessage,
   searchPptDirectoryPeople, updatePptScopedDepartmentSettings,
   type PptMaterialIgnoreRule, type PptPerson, type PptScopedDepartmentSettings,
 } from '../../api/pptAnomaly';
 
-const props = defineProps<{ canManageAllConfigurations: boolean }>();
+const props = defineProps<{ canManageAllConfigurations: boolean; materialTypes: string[]; materialTypesLoading: boolean }>();
 const emit = defineEmits<{ changed: [] }>();
 const departments = ref<string[]>([]);
 const editableDepartments = ref<string[]>([]);
 const pendingKeywordHandlers = ref(new Map<string, boolean>());
 const department = ref('');
 const typeFilter = defineModel<string>('materialType', { default: '' });
-const typeOptions = ref<string[]>([]);
 const scopedSettings = ref<PptScopedDepartmentSettings[]>([]);
 type DepartmentRow = {
   name: string;
@@ -79,18 +78,16 @@ async function load() {
   loading.value = true;
   loadError.value = '';
   try {
-    const [options, types, scoped] = await Promise.all([
-      listPptReportDepartments(),
-      listPptMaterialTypes(), listPptScopedDepartmentSettings(),
+    const [options, scoped] = await Promise.all([
+      listPptReportDepartments(), listPptScopedDepartmentSettings(),
     ]);
-    typeOptions.value = types.map(item => item.name);
     scopedSettings.value = scoped;
     departments.value = [...new Set([
       ...options.map(item => item.name), ...scoped.map(row => row.department),
     ])].sort();
     editableDepartments.value = options.filter(item => item.editable).map(item => item.name);
-  } catch (cause) {
-    loadError.value = cause instanceof Error ? cause.message : '部门配置加载失败';
+  } catch {
+    loadError.value = '部门配置加载失败，请重试';
   } finally {
     loading.value = false;
   }
@@ -183,7 +180,7 @@ async function save() {
     await load();
     ElMessage.success('部门配置已保存');
   } catch (cause) {
-    saveError.value = cause instanceof Error ? cause.message : '部门配置保存失败';
+    saveError.value = pptConfigErrorMessage(cause, '部门配置保存失败，请重试');
   } finally {
     saving.value = false;
   }
@@ -199,7 +196,7 @@ async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
     const saved = scopedSettings.value.find(item => item.department === name && item.materialType === materialType);
     if (saved) saved.keywordHandlers = enabled;
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '关键字经办人开关保存失败');
+    ElMessage.warning(pptConfigErrorMessage(cause, '关键字经办人开关保存失败，请重试'));
   } finally {
     pendingKeywordHandlers.value.delete(key);
   }
@@ -219,7 +216,7 @@ async function remove({ name, materialType }: DepartmentRow) {
     ElMessage.success('部门配置已删除');
   } catch (cause) {
     if (cause !== 'cancel' && cause !== 'close') {
-      ElMessage.error(cause instanceof Error ? cause.message : '部门配置删除失败');
+      ElMessage.warning(pptConfigErrorMessage(cause, '部门配置删除失败，请重试'));
       await load();
     }
   } finally {
@@ -234,8 +231,8 @@ onMounted(load);
   <section v-loading="loading" class="supervisor-settings">
     <PptListFilterBar>
       <el-select v-model="typeFilter" filterable clearable aria-label="筛选材料类型"
-        placeholder="全部材料类型" class="ppt-filter-select" :disabled="loading || !!loadError">
-        <el-option v-for="name in typeOptions" :key="name" :label="name" :value="name" />
+        placeholder="全部材料类型" class="ppt-filter-select" :disabled="loading || !!loadError" :loading="materialTypesLoading">
+        <el-option v-for="name in materialTypes" :key="name" :label="name" :value="name" />
       </el-select>
       <el-select v-model="department" filterable clearable aria-label="筛选部门"
         placeholder="全部部门" class="ppt-filter-select" :disabled="loading || !!loadError">
@@ -245,7 +242,7 @@ onMounted(load);
         新增
       </el-button>
     </PptListFilterBar>
-    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false">
+    <el-alert v-if="loadError" :title="loadError" type="warning" :closable="false">
       <el-button link type="primary" @click="load">重新加载</el-button>
     </el-alert>
     <el-table v-else :data="visibleDepartments" :row-key="rowKey" empty-text="暂无部门配置">
@@ -266,6 +263,7 @@ onMounted(load);
       <el-table-column label="关键字经办人" width="145">
         <template #default="{ row }">
           <el-switch v-if="row.name" :model-value="pendingKeywordHandlers.get(rowKey(row)) ?? row.keywordHandlers"
+            size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭"
             :aria-label="`${row.name}关键字经办人`" :loading="pendingKeywordHandlers.has(rowKey(row))"
             :disabled="!canMaintain(row.name) || deleting"
             @change="toggleKeywordHandlers(row, $event === true)" />
@@ -290,10 +288,11 @@ onMounted(load);
       :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving"
       @closed="sourceRequest++; searchId++">
       <el-form id="ppt-department-settings-form" label-position="top" :disabled="saving" @submit.prevent="save">
-        <el-alert v-if="saveError" :title="saveError" type="error" :closable="false" />
+        <el-alert v-if="saveError" :title="saveError" type="warning" :closable="false" />
         <el-form-item label="材料类型" required>
-          <el-select v-model="selectedType" filterable :disabled="editing" placeholder="请选择材料类型" @change="loadEditor">
-            <el-option v-for="name in typeOptions" :key="name" :label="name" :value="name" />
+          <el-select v-model="selectedType" filterable :disabled="editing" placeholder="请选择材料类型"
+            :loading="materialTypesLoading" @change="loadEditor">
+            <el-option v-for="name in materialTypes" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
         <el-form-item label="部门" required>
@@ -302,12 +301,13 @@ onMounted(load);
             <el-option v-for="name in editableDepartments" :key="name" :label="name" :value="name" />
           </el-select>
         </el-form-item>
-        <el-form-item label="组织督办人" :error="searchError">
+        <el-form-item label="组织督办人">
           <el-select v-model="selected" multiple filterable remote :reserve-keyword="false" :remote-method="search"
             :loading="searching" :disabled="!selectedType || !selectedDepartment || !editableDepartments.includes(selectedDepartment)"
             placeholder="输入姓名或统一认证号搜索">
             <el-option v-for="person in personOptions" :key="person.userId" :value="person.userId" :label="personLabel(person)" />
           </el-select>
+          <el-alert v-if="searchError" :title="searchError" type="warning" :closable="false" />
         </el-form-item>
         <PptInlineIgnoreRules v-if="selectedType" :model-value="materialRules" title="材料类型忽略规则"
           :state="ruleState" readonly empty-text="当前材料类型暂无忽略规则。">

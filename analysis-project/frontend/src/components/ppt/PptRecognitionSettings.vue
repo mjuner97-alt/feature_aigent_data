@@ -4,7 +4,7 @@ import { Plus } from '@element-plus/icons-vue';
 import { listPptTitleScanRules, pptManualRecognitionOptions, pptRecognitionModes as modes,
   type PptRecognitionScope, type PptTitleScanRule } from '../../api/pptAnomaly';
 
-const props = defineProps<{ originalTitle?: string; materialType?: string; initialRules?: PptTitleScanRule[]; editable: boolean }>();
+const props = defineProps<{ originalTitle?: string; materialType?: string; initialRules?: PptTitleScanRule[]; editable: boolean; noticeType?: 'warning' | 'error' }>();
 const scope = defineModel<PptRecognitionScope>({ required: true });
 
 type ScanRule = PptTitleScanRule;
@@ -39,8 +39,8 @@ async function loadScanRules() {
   rulesLoadError.value = '';
   try {
     initializeRules(await listPptTitleScanRules(props.originalTitle, props.materialType));
-  } catch (error) {
-    rulesLoadError.value = String(error);
+  } catch {
+    rulesLoadError.value = '关键字规则加载失败，请重试';
   } finally {
     rulesLoading.value = false;
   }
@@ -101,7 +101,7 @@ defineExpose({ loading: rulesLoading, prepareSave });
     </el-radio-group>
     <span v-else-if="rulesLoading" role="status">正在加载识别设置…</span>
     <template v-else-if="rulesLoadError">
-      <el-alert :title="rulesLoadError" type="error" :closable="false" />
+      <el-alert :title="rulesLoadError" :type="noticeType ?? 'error'" :closable="false" />
       <el-button link type="primary" @click="loadScanRules">重新加载识别设置</el-button>
     </template>
   </el-form-item>
@@ -122,7 +122,7 @@ defineExpose({ loading: rulesLoading, prepareSave });
   </template>
   <section v-else-if="rulesReady" class="scan-settings-body" aria-label="关键字规则" @input="rulesValidationError = ''">
     <p class="scan-settings-hint">所有已填写的关键字都出现时，才应用该规则。未命中时使用{{ modes[scope.scope] }}。命中多条规则时，在上传确认页选择识别范围。</p>
-    <el-alert v-if="rulesValidationError" :title="rulesValidationError" type="error" :closable="false" />
+    <el-alert v-if="rulesValidationError" :title="rulesValidationError" :type="noticeType ?? 'error'" :closable="false" />
     <fieldset v-for="(rule, index) in scanRules" :key="rule.name" class="scan-rule">
       <legend>规则 {{ index + 1 }}</legend>
       <el-form-item label="命中规则时的识别范围" required>

@@ -4,7 +4,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, PptApiError, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
+import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, PptApiError, pptAnomalyPermissions, pptConfigErrorMessage, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
 import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
 import { Clock, Document, Download, Plus, Search, UploadFilled, User } from '@element-plus/icons-vue';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -113,7 +113,7 @@ async function updateNotificationSwitch(id: number, field: 'enabled' | 'notifica
     if (active.value === 'material-type') await load();
   } catch (error) {
     reminderSettings.value[id] = current;
-    ElMessage.error(String(error));
+    ElMessage.warning(pptConfigErrorMessage(error, '通知开关保存失败，请重试'));
   } finally {
     savingReminderRows.delete(id);
   }
@@ -211,8 +211,8 @@ async function searchPeople(keyword: string) {
   try {
     const result = await searchPptPeople(term);
     if (id === peopleRequestId && editorOpen.value) people.value = result;
-  } catch (error) {
-    if (id === peopleRequestId && editorOpen.value) ElMessage.error(String(error));
+  } catch {
+    if (id === peopleRequestId && editorOpen.value) ElMessage.warning('人员搜索失败，请重试');
   } finally {
     if (id === peopleRequestId) peopleLoading.value = false;
   }
@@ -223,18 +223,31 @@ const form = ref<Entry>({ name: '', target: '' });
 const keywordMaterialTypes = ref<string[]>([]);
 const keywordMaterialTypesLoading = ref(false);
 const keywordMaterialTypesError = ref(false);
+let keywordMaterialTypesLoaded = false;
+let keywordMaterialTypesRequest = 0;
 
 async function loadKeywordMaterialTypes() {
-  if (keywordMaterialTypesLoading.value) return;
+  if (keywordMaterialTypesLoaded || keywordMaterialTypesLoading.value) return;
+  const requestId = ++keywordMaterialTypesRequest;
   keywordMaterialTypesLoading.value = true;
   keywordMaterialTypesError.value = false;
   try {
-    keywordMaterialTypes.value = (await listPptMaterialTypes()).map(type => type.name);
+    const types = await listPptMaterialTypes();
+    if (requestId !== keywordMaterialTypesRequest) return;
+    keywordMaterialTypes.value = types.map(type => type.name);
+    keywordMaterialTypesLoaded = true;
   } catch {
-    keywordMaterialTypesError.value = true;
+    if (requestId === keywordMaterialTypesRequest) keywordMaterialTypesError.value = true;
   } finally {
-    keywordMaterialTypesLoading.value = false;
+    if (requestId === keywordMaterialTypesRequest) keywordMaterialTypesLoading.value = false;
   }
+}
+
+function invalidateKeywordMaterialTypes() {
+  keywordMaterialTypesRequest++;
+  keywordMaterialTypesLoaded = false;
+  keywordMaterialTypesLoading.value = false;
+  if (active.value !== 'material-type') void loadKeywordMaterialTypes();
 }
 const departmentHandlerPeople = ref<PptPerson[]>([]);
 const departmentHandlerIds = computed(() => new Set(departmentHandlerPeople.value.map(person => person.userId)));
@@ -352,7 +365,7 @@ async function request(path: string, init?: RequestInit) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new PptApiError(response.status, error.message || `请求失败（${response.status}）`);
+    throw new PptApiError(response.status, typeof error?.message === 'string' ? error.message : '');
   }
   return response;
 }
@@ -390,7 +403,7 @@ async function importDepartmentKeywords() {
     if (page.value === 1) await load();
     else page.value = 1;
   } catch (error) {
-    importError.value = error instanceof Error ? error.message : '导入失败，请重试';
+    importError.value = pptConfigErrorMessage(error, '部门关键字导入失败，请重试');
   } finally {
     importing.value = false;
   }
@@ -433,12 +446,13 @@ async function load() {
       }
     }
     total.value = result.total;
-  } catch (error) {
+  } catch {
     if (id === requestId) {
       rows.value = [];
       titleRows.value = [];
+      boardRows.value = [];
       total.value = 0;
-      ElMessage.error(String(error));
+      ElMessage.warning('配置列表加载失败，请重新筛选');
     }
   } finally {
     if (id === requestId) loading.value = false;
@@ -645,8 +659,8 @@ async function loadSections() {
     }
     if (!sections.value.some(board => board.name === titleForm.value.section)) titleForm.value.section = '';
     sectionsReady.value = true;
-  } catch (error) {
-    ElMessage.error(String(error));
+  } catch {
+    if (id === sectionRequestId && editorOpen.value && editKind.value === 'section') ElMessage.warning('所属板块加载失败，请重试');
   } finally {
     if (id === sectionRequestId) sectionsLoading.value = false;
   }
@@ -717,15 +731,14 @@ async function save() {
     await request(path, {
       method: !isTitle && !isBoard && entry.id ? 'PUT' : 'POST', body: JSON.stringify(payload),
     });
+    if (isMaterialType) invalidateKeywordMaterialTypes();
     editorOpen.value = false;
     ElMessage.success('已保存');
     await load();
   } catch (error) {
-    if (isTitle && error instanceof PptApiError && error.status === 409 && error.message === '已有相同的页面标题') {
-      ElMessage.warning('存在相同的页面标题');
-      return;
-    }
-    ElMessage.error(String(error));
+    const message = pptConfigErrorMessage(error, '配置保存失败，请重试');
+    ElMessage.warning(message === '已有相同的页面标题' && isTitle ? '存在相同的页面标题'
+      : message === '已有相同的配置键' && isMaterialType ? '已存在同名材料类型' : message);
   } finally {
     saving.value = false;
   }
@@ -746,7 +759,7 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
         return;
       }
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : String(error));
+      ElMessage.warning(pptConfigErrorMessage(error, '无法确认材料类型是否被引用，请重试'));
       return;
     }
   }
@@ -761,11 +774,12 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
     await request(kind === 'board' ? '/boards?' + new URLSearchParams({ name: entry.name, materialType: (entry as BoardRow).materialType })
       : kind === 'section' ? '/titles?' + new URLSearchParams({ name: entry.name, materialType: (entry as TitleRow).materialType })
       : `/${kind}/${(entry as Entry).id}`, { method: 'DELETE' });
+    if (kind === 'material-type') invalidateKeywordMaterialTypes();
     if (active.value !== kind) return;
     if ((kind === 'board' ? boardRows.value.length : kind === 'section' ? titleRows.value.length : rows.value.length) === 1 && page.value > 1) page.value--;
     else await load();
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : String(error));
+    ElMessage.warning(pptConfigErrorMessage(error, '配置删除失败，请重试'));
   }
 }
 
@@ -790,9 +804,13 @@ async function showMaterialTypeInUse(name: string) {
         <p v-if="active === 'feedback-supervisors'">在「部门配置」启用“关键字经办人”开关后，会优先按照关键字经办人进行分解；“关键字经办人”开关关闭或找不到关键字经办人的情况下，分解到具体的标题经办人。</p>
         <p v-else>在「部门配置」启用关键字经办人后，识别会合并命中关键字的指定经办人。开关关闭或命中词没有可用经办人时，使用标题下该部门的默认经办人。</p>
       </div>
+      <el-button v-if="(active === 'report-notification' || active === 'feedback-supervisors') && keywordMaterialTypesError"
+        link type="primary" @click="loadKeywordMaterialTypes">重新加载材料类型</el-button>
+      <PptReportNotificationConfig v-if="active === 'report-notification'" v-model:material-type="materialTypeFilter"
+        :material-types="keywordMaterialTypes" :material-types-loading="keywordMaterialTypesLoading" />
       <!-- 督办关系增减可能改变当前账号的可维护部门。 -->
-      <PptReportNotificationConfig v-if="active === 'report-notification'" v-model:material-type="materialTypeFilter" />
       <PptFeedbackSupervisorConfig v-else-if="active === 'feedback-supervisors'" v-model:material-type="materialTypeFilter"
+        :material-types="keywordMaterialTypes" :material-types-loading="keywordMaterialTypesLoading"
         :can-manage-all-configurations="canManageAllConfigurations" @changed="loadPermissions" />
       <el-config-provider v-else size="small">
         <form class="config-filters" @submit.prevent="search">
@@ -887,6 +905,7 @@ async function showMaterialTypeInUse(name: string) {
           <el-table-column v-if="active === 'material-type'" label="通知总开关" width="108" align="center">
             <template #default="{ row }">
               <el-switch v-if="reminderSettings[row.id]" :model-value="reminderSettings[row.id]?.notificationEnabled !== false"
+                size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭"
                 :loading="savingReminderRows.has(row.id)" :disabled="!canMaintainActive"
                 :aria-label="`${row.name}通知总开关`"
                 @change="(value: unknown) => updateNotificationSwitch(row.id, 'notificationEnabled', value === true)" />
@@ -896,6 +915,7 @@ async function showMaterialTypeInUse(name: string) {
           <el-table-column v-if="active === 'material-type'" label="自动逾期提醒" width="118" align="center">
             <template #default="{ row }">
               <el-switch v-if="reminderSettings[row.id]" :model-value="reminderSettings[row.id]?.enabled"
+                size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭"
                 :loading="savingReminderRows.has(row.id)" :disabled="!canMaintainActive || reminderSettings[row.id]?.notificationEnabled === false"
                 :aria-label="`${row.name}自动逾期提醒`"
                 @change="(value: unknown) => updateNotificationSwitch(row.id, 'enabled', value === true)" />
@@ -907,7 +927,7 @@ async function showMaterialTypeInUse(name: string) {
           <el-table-column v-if="active === 'department'" prop="target" label="部门" min-width="160" />
           <el-table-column v-if="active === 'department'" label="关键字经办人" min-width="230">
             <template #default="{ row }">
-              <PptPeoplePreview :people="row.handlers ?? []" :title="`${row.name} · 关键字经办人`" empty-text="标题兜底" />
+              <PptPeoplePreview :people="row.handlers ?? []" :title="`${row.name} · 关键字经办人`" empty-text="" />
             </template>
           </el-table-column>
           <el-table-column label="更新时间" width="168" class-name="config-date">
@@ -952,7 +972,7 @@ async function showMaterialTypeInUse(name: string) {
             {{ importFile?.name || '支持 .xlsx 和 .xls 格式' }}
           </span>
         </label>
-        <el-alert v-if="importError" :title="importError" type="error" :closable="false" />
+        <el-alert v-if="importError" :title="importError" type="warning" :closable="false" />
       </div>
       <template #footer>
         <el-button :disabled="importing" @click="importOpen = false">取消</el-button>
@@ -1002,7 +1022,7 @@ async function showMaterialTypeInUse(name: string) {
             <span aria-live="polite">{{ selectedBoard?.owner ? contactLabel(selectedBoard.owner, selectedBoard.ownerName ?? undefined) : '—' }}</span>
           </el-form-item>
           <PptRecognitionSettings v-if="editorOpen" ref="recognitionEditor" v-model="recognitionScope"
-            :original-title="titleForm.originalName" :material-type="titleForm.materialType" :editable="canMaintainEditor" />
+            :original-title="titleForm.originalName" :material-type="titleForm.materialType" :editable="canMaintainEditor" notice-type="warning" />
           <el-form-item v-if="titleForm.originalName === undefined" label="标题经办人">
             <div class="title-handler-editor">
               <el-select v-model="titleForm.handlerUserIds" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople"
@@ -1047,7 +1067,7 @@ async function showMaterialTypeInUse(name: string) {
                   <span>控制此类型的自动分析通知、完成报告和逾期提醒</span>
                 </div>
                 <el-switch v-model="materialEditorReminder.notificationEnabled" aria-label="通知总开关"
-                  inline-prompt active-text="开启" inactive-text="关闭" />
+                  size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭" />
               </div>
               <div class="reminder-editor-fields">
                 <div class="notification-period">
@@ -1153,7 +1173,7 @@ async function showMaterialTypeInUse(name: string) {
       </template>
     </el-dialog>
     <PptTitleHandlerReuseDialog v-model="titleHandlerReuseOpen" title="" :material-type="titleForm.materialTypes[0] || titleForm.materialType" :existing-ids="new Set(titleForm.handlerUserIds)"
-      :saving="saving" :error="titleHandlerReuseError"
+      :saving="saving" :error="titleHandlerReuseError" notice-type="warning"
       note="选择一个已配置经办人的标题，将其人员追加到当前新标题。已有人员会自动去重。"
       @apply="applyTitleHandlerReuse" @select="titleHandlerReuseError = ''" />
   </section>
@@ -1287,8 +1307,8 @@ h2 { margin: 0 0 14px; font-size: 22px; color: #142441; }
   background: #fff;
 }
 .reminder-window.can-remove { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
-.invalid-notice-window { border-color: var(--el-color-danger-light-5); }
-.notice-window-error { grid-column: 1 / -1; color: var(--el-color-danger-dark-2); font-size: 12px; }
+.invalid-notice-window { border-color: var(--el-color-warning-light-5); }
+.notice-window-error { grid-column: 1 / -1; color: var(--el-color-warning-dark-2); font-size: 12px; }
 .notification-period-actions { flex-wrap: wrap; }
 .el-pagination { margin-top: 10px; justify-content: flex-end; flex-wrap: wrap; }
 .title-board-empty { display: grid; width: 100%; gap: 4px; margin-top: 6px; color: #52627a; line-height: 1.5; }

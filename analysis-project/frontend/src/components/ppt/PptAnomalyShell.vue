@@ -22,8 +22,8 @@ onMounted(async () => {
 
 <template>
   <div class="section-shell ppt-anomaly-shell">
-    <aside class="nav" aria-label="材料分解导航">
-      <div class="logo"><el-icon><Document /></el-icon>材料分解</div>
+    <aside class="nav" aria-label="材料分析导航">
+      <div class="logo"><el-icon><Document /></el-icon>材料分析</div>
       <RouterLink v-for="item in visibleNav" :key="item.label" :to="item.to" class="nav-item">
         <el-icon><component :is="item.icon" /></el-icon>
         {{ item.label }}

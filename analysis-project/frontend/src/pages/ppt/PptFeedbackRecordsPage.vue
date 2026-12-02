@@ -130,12 +130,13 @@ const recipients = computed(() => {
   });
 });
 const filtered = computed(() => recipients.value.filter(row =>
-  (!batch.value || row.batchId === batch.value) && (!version.value || row.versionId === version.value)
+  row.total > 0
+  && (!batch.value || row.batchId === batch.value) && (!version.value || row.versionId === version.value)
   && (!department.value || row.departments.includes(department.value))
   && (!progress.value
     || (progress.value === 'unassigned' && row.unassigned)
     || (progress.value === 'archived' && row.archived > 0)
-    || (progress.value === 'done' && row.total > 0 && row.completed === row.total)
+    || (progress.value === 'done' && row.completed === row.total)
     || (progress.value === 'pending' && row.completed < row.total)),
 ));
 const visible = computed(() => filtered.value.slice((pageNumber.value - 1) * pageSize, pageNumber.value * pageSize));
@@ -308,8 +309,7 @@ onMounted(load);
       </el-table-column>
       <el-table-column label="反馈进度" width="125">
         <template #default="{ row }">
-          <div v-if="row.total || !row.archived">{{ row.completed }}/{{ row.total }}</div>
-          <div v-if="row.archived" class="archived-count">{{ row.archived }} 条已移出</div>
+          {{ row.completed }}/{{ row.total }}
         </template>
       </el-table-column>
       <el-table-column label="操作" width="130" fixed="right">
@@ -357,7 +357,6 @@ h2 { margin: 0; color: #142441; font-size: 24px; }
 .page-details { padding-inline: 12px; box-sizing: border-box; }
 .record-actions { display: flex; align-items: center; gap: 16px; flex-wrap: nowrap; white-space: nowrap; }
 .record-actions :deep(.el-button) { margin-left: 0; flex-shrink: 0; }
-.archived-count { color: #586577; font-size: 12px; }
 .archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }
 .archived-feedback :deep(img) { display: block; max-width: 100%; height: auto; margin: 8px 0; }
 .el-pagination { margin-top: 12px; justify-content: flex-end; }

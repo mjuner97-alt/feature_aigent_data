@@ -372,7 +372,22 @@ public class PptAnomalyService {
     }
 
     DirectoryPerson contactGroup(String value) {
-        var members = contactIds(value).stream().map(this::ledgerPerson).filter(Objects::nonNull).toList();
+        return contactGroup(value, this::ledgerPerson);
+    }
+
+    Map<String, String> contactGroupNames(List<String> groups) {
+        var uniqueGroups = groups.stream().filter(Objects::nonNull).distinct().toList();
+        var directory = ledgerPeople(uniqueGroups.stream().flatMap(group -> contactIds(group).stream()).toList());
+        Map<String, String> names = new HashMap<>();
+        for (String group : uniqueGroups) {
+            var contact = contactGroup(group, directory::get);
+            if (contact != null) names.put(group, contact.name());
+        }
+        return names;
+    }
+
+    private DirectoryPerson contactGroup(String value, java.util.function.Function<String, DirectoryPerson> lookup) {
+        var members = contactIds(value).stream().map(lookup).filter(Objects::nonNull).toList();
         if (members.isEmpty()) return null;
         return new DirectoryPerson(members.stream().map(DirectoryPerson::userId).collect(java.util.stream.Collectors.joining(",")),
                 members.stream().map(DirectoryPerson::name).collect(java.util.stream.Collectors.joining("、")),

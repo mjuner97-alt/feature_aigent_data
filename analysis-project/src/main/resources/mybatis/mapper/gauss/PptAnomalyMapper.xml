@@ -424,8 +424,14 @@
         SELECT COUNT(*) <include refid="sentMailHistory"/> <include refid="sentMailSelection"/>
     </select>
     <select id="sentMailFilters" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SentMailFilter">
-        SELECT DISTINCT b.id AS batch_id,b.name AS batch_name,v.id AS version_id,v.version_no
-        <include refid="sentMailHistory"/>
+        SELECT b.id AS batch_id,b.name AS batch_name,v.id AS version_id,v.version_no
+        FROM digital_qa_ppt_material_version v
+        JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        WHERE v.id IN (
+            SELECT m.version_id FROM digital_qa_ppt_mail_record m
+            WHERE m.status='SENT' AND m.sent_at IS NOT NULL
+            <include refid="mailDepartmentScope"/>
+        )
         ORDER BY b.id DESC,v.version_no DESC,v.id DESC
     </select>
     <select id="feedbackMailRecords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackMailRecord">
@@ -513,8 +519,7 @@
                </choose> AS notified_at,
                CASE WHEN v.id=f.version_id AND f.status IN ('CONFIRMED','ADJUSTED','NOT_MATCHED') THEN (
                    SELECT MAX(note.created_at) FROM digital_qa_ppt_finding_feedback note
-                   WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision AND (r.recipient IS NULL OR note.user_id=r.recipient
-                       OR (assigned.user_id IS NOT NULL AND f.status IN ('CONFIRMED','ADJUSTED','NOT_MATCHED')))
+                   WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision
                ) END AS feedback_at
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
@@ -526,11 +531,10 @@
         JOIN recipients r ON r.version_id=v.id
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
         LEFT JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-        LEFT JOIN digital_qa_ppt_finding_recipient assigned ON assigned.finding_id=f.id AND assigned.user_id=r.recipient
         <if test="notices">
             LEFT JOIN digital_qa_ppt_feedback_notice n ON n.version_id=r.version_id
                 AND n.finding_id=r.finding_id AND n.recipient=r.recipient
-                AND ((n.kind='PENDING' AND v.id=f.version_id AND assigned.user_id IS NOT NULL
+                AND ((n.kind='PENDING' AND v.id=f.version_id AND r.recipient IS NOT NULL
                       AND n.assignment_revision=f.assignment_revision)
                      OR (n.kind='RESOLVED' AND n.assignment_revision=0))
         </if>

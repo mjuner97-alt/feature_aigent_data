@@ -4,7 +4,7 @@ import type { Options } from '@popperjs/core';
 import { listPptTitleHandlerSources, listPptTitleHandlers, type PptPerson } from '../../api/pptAnomaly';
 
 const open = defineModel<boolean>({ required: true });
-const props = defineProps<{ title: string; materialType?: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string }>();
+const props = defineProps<{ title: string; materialType?: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string; noticeType?: 'warning' | 'error' }>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
 const sources = ref<string[]>([]);
 const sourceTitle = ref('');
@@ -84,7 +84,7 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
           <el-option v-for="name in sources" :key="name" :label="name" :value="name" />
         </el-select>
       </div>
-      <el-alert v-if="loadError || error" :title="loadError || error" type="error" :closable="false" />
+      <el-alert v-if="loadError || error" :title="loadError || error" :type="noticeType ?? 'error'" :closable="false" />
       <section v-if="sourceTitle && !loadError" class="reuse-preview" aria-labelledby="handler-preview-title">
         <h3 id="handler-preview-title">经办人预览</h3>
         <el-table v-loading="loadingHandlers" :data="sourceHandlers" empty-text="来源标题暂无经办人">

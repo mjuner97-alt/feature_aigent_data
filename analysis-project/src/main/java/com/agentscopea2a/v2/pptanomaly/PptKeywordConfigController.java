@@ -759,7 +759,7 @@ public class PptKeywordConfigController {
         var links = persistence.sharedConfigTypes("title");
         var matches = configScopes(materialType).entrySet().stream()
                 .flatMap(scope -> titleRows(scope.getValue(), scope.getKey()).stream())
-                .map(row -> new TitleRow(row.name(), row.section(), row.scope(), row.contact(), row.ownerName(),
+                .map(row -> new TitleRow(row.name(), row.section(), row.scope(), row.contact(), null,
                         row.materialType(), PptConfigMaterialTypes.visibleTypes(links, row.name(), row.materialType())))
                 .filter(row -> !materialType.isBlank() || row.materialTypes().isEmpty()
                         || row.materialType().equals(row.materialTypes().get(0)))
@@ -770,7 +770,12 @@ public class PptKeywordConfigController {
                 .sorted(Comparator.comparing(PptKeywordConfigController::titleUpdatedAt,
                         Comparator.nullsLast(Comparator.reverseOrder())).thenComparing(TitleRow::name))
                 .toList();
-        return new TitlePage(matches.stream().skip(((long) page - 1) * size).limit(size).toList(), matches.size());
+        var pageRows = matches.stream().skip(((long) page - 1) * size).limit(size).toList();
+        var ownerNames = service.contactGroupNames(pageRows.stream().map(TitleRow::contact)
+                .filter(java.util.Objects::nonNull).map(Entry::target).toList());
+        var items = pageRows.stream().map(row -> new TitleRow(row.name(), row.section(), row.scope(), row.contact(),
+                row.contact() == null ? null : ownerNames.get(row.contact().target()), row.materialType(), row.materialTypes())).toList();
+        return new TitlePage(items, matches.size());
     }
 
     private List<TitleRow> titleRows(long typeId, String materialType) {
@@ -782,8 +787,7 @@ public class PptKeywordConfigController {
         return names.stream().map(name -> {
             Entry section = sections.get(name);
             Entry contact = section == null ? null : contacts.get(section.target());
-            var owner = contact == null ? null : service.contactGroup(contact.target());
-            return new TitleRow(name, section, scopes.get(name), contact, owner == null ? null : owner.name(), materialType, List.of());
+            return new TitleRow(name, section, scopes.get(name), contact, null, materialType, List.of());
         }).toList();
     }
 
@@ -876,21 +880,28 @@ public class PptKeywordConfigController {
     @GetMapping("/section-options")
     public List<SectionOption> sectionOptions(@RequestParam(defaultValue = "") String materialType,
                                                @RequestParam(defaultValue = "false") boolean legacy) {
-        if (legacy) return boardRows(0, "");
+        if (legacy) return withBoardOwnerNames(boardRows(0, ""));
         var links = persistence.sharedConfigTypes("board");
         var scopedBoards = configScopes(materialType).entrySet().stream()
                 .flatMap(scope -> boardRows(scope.getValue(), scope.getKey()).stream()).toList();
         var countsByName = scopedBoards.stream().collect(java.util.stream.Collectors.groupingBy(SectionOption::name));
-        return scopedBoards.stream()
+        var visibleBoards = scopedBoards.stream()
                 .map(row -> {
                     var types = PptConfigMaterialTypes.visibleTypes(links, row.name(), row.materialType());
                     long titleCount = types.size() <= 1 || !materialType.isBlank() ? row.titleCount()
                             : countsByName.get(row.name()).stream().filter(board -> types.contains(board.materialType()))
                             .mapToLong(SectionOption::titleCount).sum();
-                    return new SectionOption(row.name(), row.owner(), row.ownerName(), titleCount, row.materialType(), types);
+                    return new SectionOption(row.name(), row.owner(), null, titleCount, row.materialType(), types);
                 })
                 .filter(row -> !materialType.isBlank() || row.materialTypes().isEmpty()
                         || row.materialType().equals(row.materialTypes().get(0))).toList();
+        return withBoardOwnerNames(visibleBoards);
+    }
+
+    private List<SectionOption> withBoardOwnerNames(List<SectionOption> boards) {
+        var ownerNames = service.contactGroupNames(boards.stream().map(SectionOption::owner).toList());
+        return boards.stream().map(row -> new SectionOption(row.name(), row.owner(), ownerNames.get(row.owner()),
+                row.titleCount(), row.materialType(), row.materialTypes())).toList();
     }
 
     private List<SectionOption> boardRows(long typeId, String materialType) {
@@ -900,8 +911,7 @@ public class PptKeywordConfigController {
         return persistence.sections(typeId).stream().map(name -> {
             var contact = contacts.get(name);
             String owner = contact == null ? null : contact.target();
-            var person = owner == null ? null : service.contactGroup(owner);
-            return new SectionOption(name, owner, person == null ? null : person.name(), titleCounts.getOrDefault(name, 0L), materialType, List.of());
+            return new SectionOption(name, owner, null, titleCounts.getOrDefault(name, 0L), materialType, List.of());
         }).toList();
     }
 
