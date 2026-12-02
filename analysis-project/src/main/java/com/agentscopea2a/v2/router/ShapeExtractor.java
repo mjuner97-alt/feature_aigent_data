@@ -40,23 +40,33 @@ public class ShapeExtractor {
     private final S9SpanScanner s9Scanner = new S9SpanScanner();
     /** 残余门变体消纳开关（残余门变体消纳方案.md 方案A，默认 OFF 行为不变）。 */
     private final boolean variantSpanConsumeEnabled;
+    /** 残留门通用排除词（管理页第四 Tab 配置；null = 无，空列表 = 行为不变）。 */
+    private final Supplier<List<String>> genericStripTermsSupplier;
 
     public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon) {
-        this(spanScanner, s9Lexicon, null, false);
+        this(spanScanner, s9Lexicon, null, false, null);
     }
 
     public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                           Supplier<List<DimensionKeyConfig>> dimensionKeySupplier) {
-        this(spanScanner, s9Lexicon, dimensionKeySupplier, false);
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, false, null);
     }
 
     public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                           Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
                           boolean variantSpanConsumeEnabled) {
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, variantSpanConsumeEnabled, null);
+    }
+
+    public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
+                          Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+                          boolean variantSpanConsumeEnabled,
+                          Supplier<List<String>> genericStripTermsSupplier) {
         this.spanScanner = spanScanner;
         this.s9Lexicon = s9Lexicon;
         this.dimensionKeySupplier = dimensionKeySupplier;
         this.variantSpanConsumeEnabled = variantSpanConsumeEnabled;
+        this.genericStripTermsSupplier = genericStripTermsSupplier;
     }
 
     /**
@@ -459,7 +469,34 @@ public class ShapeExtractor {
             }
         }
         addDimensionKeyStripTerms(terms, plans);
+        addGenericStripTerms(terms);
         return new ArrayList<>(terms);
+    }
+
+    /**
+     * 残留门通用排除词（管理页配置，2026/12/02）：管理员显式声明的「该词不算残余」，
+     * 无条件并入剥离词集（不要求维度键出场）。fail-open：supplier 异常视为空集。
+     */
+    private void addGenericStripTerms(Set<String> terms) {
+        if (genericStripTermsSupplier == null) {
+            return;
+        }
+        List<String> words;
+        try {
+            words = genericStripTermsSupplier.get();
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (words == null) {
+            return;
+        }
+        for (String w : words) {
+            if (w == null) continue;
+            String t = SkillTermMatcher.normalize(w);
+            if (t != null && t.length() >= 2) {
+                terms.add(t);
+            }
+        }
     }
 
     private static boolean deptNameConsumed(List<DirectExecutionPlan> plans) {

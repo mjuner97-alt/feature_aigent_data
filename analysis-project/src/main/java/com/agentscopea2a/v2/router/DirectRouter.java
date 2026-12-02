@@ -70,9 +70,17 @@ public class DirectRouter {
     public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                         Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
                         boolean variantSpanConsumeEnabled) {
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, variantSpanConsumeEnabled, null);
+    }
+
+    /** @param genericStripTermsSupplier 残留门通用排除词（管理页配置；null = 无） */
+    public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
+                        Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+                        boolean variantSpanConsumeEnabled,
+                        Supplier<List<String>> genericStripTermsSupplier) {
         this.s9Lexicon = s9Lexicon;
         this.shapeExtractor = new ShapeExtractor(spanScanner, s9Lexicon, dimensionKeySupplier,
-                variantSpanConsumeEnabled);
+                variantSpanConsumeEnabled, genericStripTermsSupplier);
     }
 
     /** B 点主输入（全部只读事实；归一化文本为 span 坐标基准）。 */

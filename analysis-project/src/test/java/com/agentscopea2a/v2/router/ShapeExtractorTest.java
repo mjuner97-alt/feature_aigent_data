@@ -598,4 +598,87 @@ class ShapeExtractorTest {
         RequestShape shape = variantExtractor(keys, true).extract(in);
         assertFalse(shape.unconsumedResidual(), "出场键词表词段不得计残余");
     }
+
+    // ------------------------------------- 残留门通用排除词（管理页第四 Tab，2026/12/02）
+
+    /** 通用排除词提取器（dimensionKeySupplier 可空，键不出场场景）。 */
+    private static ShapeExtractor genericExtractor(List<String> genericWords) {
+        DimensionSpanScanner scanner =
+                new DimensionSpanScanner(() -> List.of(), () -> null, 60_000L);
+        return new ShapeExtractor(scanner, lexicon(), null, false,
+                genericWords == null ? null : () -> genericWords);
+    }
+
+    /** 无键出场的杭研问句（方案A 键驱动消纳覆盖不到的形态：脚本没配 dimension/drillDown 键）。 */
+    private static ShapeInput hangyanInput() {
+        return input("杭研的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 6)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of(), List.of(),
+                        List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+    }
+
+    @Test
+    void genericStripWordShouldConsumeResidual() {
+        // 管理员配置「杭研」→ 无条件剥离，键不出场也消纳
+        RequestShape shape = genericExtractor(List.of("杭研")).extract(hangyanInput());
+        assertFalse(shape.unconsumedResidual(), "通用排除词应无条件剥离");
+    }
+
+    @Test
+    void genericStripWordAbsentShouldStillResidual() {
+        // 未配置（null supplier）/空列表 = 行为与现状一致，杭研仍计残余
+        ShapeExtractor noSupplier = genericExtractor(null);
+        ShapeExtractor emptyList = genericExtractor(List.of());
+        for (ShapeExtractor ex : List.of(noSupplier, emptyList)) {
+            RequestShape shape = ex.extract(hangyanInput());
+            assertTrue(shape.unconsumedResidual(), "未配置排除词时不得放宽");
+            assertEquals("杭研", shape.residualSnippet());
+        }
+    }
+
+    @Test
+    void genericStripWordShouldNormalize() {
+        // 配置词带空格/大写 → normalize（lowercase+trim）后与 normalized 问句同坐标系命中
+        ShapeInput in = input("fmbm的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 6)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of(), List.of(),
+                        List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = genericExtractor(List.of(" Fmbm ")).extract(in);
+        assertFalse(shape.unconsumedResidual(), "排除词应经 normalize 后剥离");
+    }
+
+    @Test
+    void genericStripWordShouldNotMaskTrueResidual() {
+        // 排除词只剥自身命中段：真残余（加班时长）不受放宽
+        ShapeInput in = input("杭研和加班时长的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 10)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of(), List.of(),
+                        List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = genericExtractor(List.of("杭研")).extract(in);
+        assertTrue(shape.unconsumedResidual(), "排除词外的真残余仍应触发");
+        assertEquals("加班时长", shape.residualSnippet());
+    }
+
+    @Test
+    void genericStripWordShortEntryShouldBeIgnored() {
+        // normalize 后不足 2 字的条目不入剥离词集（防剥离面过大）
+        ShapeExtractor ex = genericExtractor(List.of("a", "杭"));
+        RequestShape shape = ex.extract(hangyanInput());
+        assertTrue(shape.unconsumedResidual(), "过短排除词不得生效");
+    }
 }

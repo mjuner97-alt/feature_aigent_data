@@ -170,6 +170,18 @@ public class V2DimensionConfig {
         return new com.agentscopea2a.v2.dimension.DimensionSignalConfigRepository(dataSource);
     }
 
+    /**
+     * 残留门通用排除词存储（前端维度键字典页第四 Tab 可编辑）：单行 config_key=
+     * generic_strip_words，保存全局排除词 CSV；读在直接路由热路径上，TTL 快照同
+     * dimension_family_config 模式。
+     */
+    @Bean
+    public com.agentscopea2a.v2.dimension.ResidualStripConfigRepository residualStripConfigRepository(
+            @Qualifier("gaussCustomerDataSource") DataSource dataSource,
+            @Value("${harness.a2a.dimension.residual-strip-cache-ttl-millis:300000}") long cacheTtlMillis) {
+        return new com.agentscopea2a.v2.dimension.ResidualStripConfigRepository(dataSource, cacheTtlMillis);
+    }
+
     @Bean
     public DimensionStateMiddleware dimensionStateMiddleware(
             DimensionStateManager dimensionStateManager,
