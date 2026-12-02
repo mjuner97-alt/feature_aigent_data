@@ -279,11 +279,12 @@ public class V2SkillConfig {
     public com.agentscopea2a.v2.router.DirectRouter directRouter(
             DimensionSpanScanner dimensionSpanScanner,
             com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService,
-            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider) {
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider,
+            @Value("${harness.a2a.router.variant-span-consume.enabled:false}") boolean variantSpanConsumeEnabled) {
         com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository repo =
                 dimensionKeyRepoProvider.getIfAvailable();
         return new com.agentscopea2a.v2.router.DirectRouter(dimensionSpanScanner, s9ShapeConfigService,
-                repo == null ? null : repo::findAllEnabled);
+                repo == null ? null : repo::findAllEnabled, variantSpanConsumeEnabled);
     }
 
     /** F-0 覆盖域词表 (I-2 禁硬编码): S-4 skill 层级关键词 ∪ S-3 tool 目录标签。 */

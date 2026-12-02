@@ -461,6 +461,43 @@ public class DimensionStateManager {
         }
         return out;
     }
+
+    /**
+     * 裸应用码变体 span 集（normalized 坐标）——Router 残余门消纳用
+     * （docs/202611/残余门变体消纳方案.md 方案A）。「FMBM」裸码被 BARE_APP 归一补
+     * F- 前缀成 F-FMBM 后，按值剥离覆盖不到原文形态（2026/12/02 内网实证：
+     * 残留「fmbm」误判 fail-closed 转 Probe）；提取轨本轮消费了 appName 时
+     * （调用点绑定 extraction.appName 非空），同一正则的命中段计入已消纳。
+     * 屏蔽集与 {@link #bareAppCodes} 一致（无 alias 屏蔽——静态调用点无 alias
+     * 上下文），由 appName 消费绑定 + BARE_APP_STOP 兜误命中。
+     */
+    public static List<int[]> bareAppSpans(String text) {
+        List<int[]> out = new ArrayList<>();
+        if (text == null || text.isEmpty()) {
+            return out;
+        }
+        List<int[]> spans = new ArrayList<>();
+        for (Pattern p : List.of(TIME_MASK_SPAN, EXPLICIT_DEPT, EXPLICIT_APP,
+                EXPLICIT_REQUIREMENT, EXPLICIT_SUB_REQUIREMENT, EXPLICIT_PROJECT_NO,
+                EXPLICIT_TEAM, EXPLICIT_PRODUCT_LINE)) {
+            collectSpans(text, p, spans);
+        }
+        Matcher m = BARE_APP.matcher(maskSpanUnion(text, spans));
+        while (m.find()) {
+            String code = m.group().toUpperCase(Locale.ROOT);
+            boolean stop = false;
+            for (String seg : code.split("-")) {
+                if (BARE_APP_STOP.contains(seg)) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (!stop) {
+                out.add(new int[] {m.start(), m.end()});
+            }
+        }
+        return out;
+    }
     // 应用 F-XXX / FS-XXX / 群组 F-XXX-XXX — 同一正则吃下,后者只是更长。
     // 应用码纯英文+连字符 (F-GCMS / F-ATP-INNER / FS-GBCP-EPL), 不含数字: 否则 "F-FPA4季度"
     // 会贪婪吃进 "4" 把应用名错切成 F-FPA4

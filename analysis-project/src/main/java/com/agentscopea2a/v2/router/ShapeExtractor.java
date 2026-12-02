@@ -38,16 +38,25 @@ public class ShapeExtractor {
     private final S9Lexicon s9Lexicon;
     private final Supplier<List<DimensionKeyConfig>> dimensionKeySupplier;
     private final S9SpanScanner s9Scanner = new S9SpanScanner();
+    /** 残余门变体消纳开关（残余门变体消纳方案.md 方案A，默认 OFF 行为不变）。 */
+    private final boolean variantSpanConsumeEnabled;
 
     public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon) {
-        this(spanScanner, s9Lexicon, null);
+        this(spanScanner, s9Lexicon, null, false);
     }
 
     public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                           Supplier<List<DimensionKeyConfig>> dimensionKeySupplier) {
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, false);
+    }
+
+    public ShapeExtractor(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
+                          Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+                          boolean variantSpanConsumeEnabled) {
         this.spanScanner = spanScanner;
         this.s9Lexicon = s9Lexicon;
         this.dimensionKeySupplier = dimensionKeySupplier;
+        this.variantSpanConsumeEnabled = variantSpanConsumeEnabled;
     }
 
     /**
@@ -119,6 +128,11 @@ public class ShapeExtractor {
         List<int[]> residualConsumed = deptNameConsumed(plans)
                 ? concat(shielded, DimensionStateManager.explicitDeptSpans(question))
                 : shielded;
+        // 变体消纳（残余门变体消纳方案.md 方案A，开关默认 OFF）：提取消费了哪些键，
+        // 就把对应键的变体原文命中段计入已消纳（裸应用码段/出场键词表词段）
+        if (variantSpanConsumeEnabled) {
+            residualConsumed = concat(residualConsumed, variantConsumeSpans(question, plans));
+        }
         Optional<String> residual = ResidualChecker.check(question, residualConsumed,
                 residualStripTerms(selectionTerms, plans));
 
@@ -460,31 +474,18 @@ public class ShapeExtractor {
 
     /** 出场维度键（extraDimensions 键 + 有值类型化键）的词表词剥离。 */
     private void addDimensionKeyStripTerms(Set<String> terms, List<DirectExecutionPlan> plans) {
+        terms.addAll(dimensionKeyVocabTerms(plans));
+    }
+
+    /** 出场维度键的词表词集（D-11 同源：非内置键 label + 明文 synonym alias）。 */
+    private Set<String> dimensionKeyVocabTerms(List<DirectExecutionPlan> plans) {
+        Set<String> terms = new LinkedHashSet<>();
         if (dimensionKeySupplier == null) {
-            return;
+            return terms;
         }
-        Set<String> firedKeys = new LinkedHashSet<>();
-        for (DirectExecutionPlan plan : plans) {
-            if (plan.extraction() == null) {
-                continue;
-            }
-            var ex = plan.extraction();
-            firedKeys.addAll(ex.extraDimensions().keySet());
-            markTypedKey(firedKeys, "versionPlan", ex.versionPlan());
-            markTypedKey(firedKeys, "vestQuarter", ex.vestQuarter());
-            markTypedKey(firedKeys, "deptName", ex.deptName());
-            markTypedKey(firedKeys, "groupName", ex.groupName());
-            markTypedKey(firedKeys, "appName", ex.appName());
-            markTypedKey(firedKeys, "productLine", ex.productLine());
-            markTypedKey(firedKeys, "itemNo", ex.itemNo());
-            markTypedKey(firedKeys, "subItemNo", ex.subItemNo());
-            markTypedKey(firedKeys, "projectNo", ex.projectNo());
-            markTypedKey(firedKeys, "perName", ex.perName());
-            markTypedKey(firedKeys, "perNo", ex.perNo());
-            markTypedKey(firedKeys, "perRole", ex.perRole());
-        }
+        Set<String> firedKeys = firedExtractionKeys(plans);
         if (firedKeys.isEmpty()) {
-            return;
+            return terms;
         }
         try {
             for (DimensionKeyConfig cfg : dimensionKeySupplier.get()) {
@@ -510,6 +511,69 @@ public class ShapeExtractor {
         } catch (RuntimeException e) {
             // fail-open：词表读失败不剥（残余门照常跑，慢不错）
         }
+        return terms;
+    }
+
+    /** 当轮提取消费的维度键全集（extraDimensions 键 + 有值类型化内置键）。 */
+    private static Set<String> firedExtractionKeys(List<DirectExecutionPlan> plans) {
+        Set<String> firedKeys = new LinkedHashSet<>();
+        for (DirectExecutionPlan plan : plans) {
+            if (plan.extraction() == null) {
+                continue;
+            }
+            var ex = plan.extraction();
+            firedKeys.addAll(ex.extraDimensions().keySet());
+            markTypedKey(firedKeys, "versionPlan", ex.versionPlan());
+            markTypedKey(firedKeys, "vestQuarter", ex.vestQuarter());
+            markTypedKey(firedKeys, "deptName", ex.deptName());
+            markTypedKey(firedKeys, "groupName", ex.groupName());
+            markTypedKey(firedKeys, "appName", ex.appName());
+            markTypedKey(firedKeys, "productLine", ex.productLine());
+            markTypedKey(firedKeys, "itemNo", ex.itemNo());
+            markTypedKey(firedKeys, "subItemNo", ex.subItemNo());
+            markTypedKey(firedKeys, "projectNo", ex.projectNo());
+            markTypedKey(firedKeys, "perName", ex.perName());
+            markTypedKey(firedKeys, "perNo", ex.perNo());
+            markTypedKey(firedKeys, "perRole", ex.perRole());
+        }
+        return firedKeys;
+    }
+
+    /**
+     * 变体消纳 span 集（残余门变体消纳方案.md 方案A）：
+     * appName 消费 → 裸应用码段（FMBM→F-FMBM 形态差）；出场键词表词 → 原文命中段
+     * （杭研→杭研维度等 alias 形态差）。键未消费的键不出 span —— 真残余不受影响。
+     */
+    private List<int[]> variantConsumeSpans(String question, List<DirectExecutionPlan> plans) {
+        List<int[]> spans = new ArrayList<>();
+        if (question == null || question.isEmpty() || plans.isEmpty()) {
+            return spans;
+        }
+        Set<String> firedKeys = firedExtractionKeys(plans);
+        if (firedKeys.contains("appName")) {
+            spans.addAll(DimensionStateManager.bareAppSpans(question));
+        }
+        spans.addAll(termHitSpans(question, dimensionKeyVocabTerms(plans)));
+        return spans;
+    }
+
+    /** 词表词在原文的全部命中段（normalized 坐标，与 ResidualChecker strip 同坐标系）。 */
+    private static List<int[]> termHitSpans(String question, java.util.Collection<String> terms) {
+        List<int[]> out = new ArrayList<>();
+        if (question == null || question.isEmpty()) {
+            return out;
+        }
+        for (String t : terms) {
+            if (t == null || t.isEmpty()) {
+                continue;
+            }
+            int idx = question.indexOf(t);
+            while (idx >= 0) {
+                out.add(new int[] {idx, idx + t.length()});
+                idx = question.indexOf(t, idx + 1);
+            }
+        }
+        return out;
     }
 
     private static void markTypedKey(Set<String> firedKeys, String key, List<String> values) {

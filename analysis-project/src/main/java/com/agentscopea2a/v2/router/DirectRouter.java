@@ -63,8 +63,16 @@ public class DirectRouter {
     /** @param dimensionKeySupplier 维度键词表（残余剥离词扩展用；null = 不扩展） */
     public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                         Supplier<List<DimensionKeyConfig>> dimensionKeySupplier) {
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, false);
+    }
+
+    /** @param variantSpanConsumeEnabled 残余门变体消纳开关（方案A，false = 行为不变） */
+    public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
+                        Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+                        boolean variantSpanConsumeEnabled) {
         this.s9Lexicon = s9Lexicon;
-        this.shapeExtractor = new ShapeExtractor(spanScanner, s9Lexicon, dimensionKeySupplier);
+        this.shapeExtractor = new ShapeExtractor(spanScanner, s9Lexicon, dimensionKeySupplier,
+                variantSpanConsumeEnabled);
     }
 
     /** B 点主输入（全部只读事实；归一化文本为 span 坐标基准）。 */

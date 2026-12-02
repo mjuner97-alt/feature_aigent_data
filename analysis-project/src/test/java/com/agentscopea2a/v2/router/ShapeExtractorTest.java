@@ -497,4 +497,105 @@ class ShapeExtractorTest {
         RequestShape shape = extractor().extract(in);
         assertTrue(shape.unconsumedResidual(), "部门轴未消费时简称仍计残余");
     }
+
+    // ------------------------------------- 变体消纳（残余门变体消纳方案.md 方案A）
+
+    /** 变体消纳开关可调提取器（dimensionKeySupplier 可空）。 */
+    private static ShapeExtractor variantExtractor(List<DimensionKeyConfig> keys,
+                                                   boolean variantSpanConsumeEnabled) {
+        DimensionSpanScanner scanner =
+                new DimensionSpanScanner(() -> List.of(), () -> null, 60_000L);
+        return new ShapeExtractor(scanner, lexicon(), () -> keys, variantSpanConsumeEnabled);
+    }
+
+    @Test
+    void bareAppVariantSpanShouldConsumeWhenFlagOn() {
+        // FMBM→F-FMBM 形态差：appName 轨消费后，裸码命中段消纳，不再误判残余
+        ShapeInput in = input("fmbm的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 5)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of("F-FMBM"),
+                        List.of(), List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape on = variantExtractor(null, true).extract(in);
+        assertFalse(on.unconsumedResidual(), "appName 轨消费的裸码变体段不得计残余");
+        RequestShape off = variantExtractor(null, false).extract(in);
+        assertTrue(off.unconsumedResidual(), "开关 OFF 时行为不变（裸码仍计残余）");
+        assertEquals("fmbm", off.residualSnippet());
+    }
+
+    @Test
+    void trueResidualShouldStillFireWithFlagOn() {
+        // 负例：未消费的「加班时长」在 flag ON 下仍计残余（fail-closed 不放宽）
+        ShapeInput in = input("fmbm和加班时长的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 10)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of("F-FMBM"),
+                        List.of(), List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = variantExtractor(null, true).extract(in);
+        assertTrue(shape.unconsumedResidual(), "真残余不得被变体消纳洗白");
+        assertEquals("加班时长", shape.residualSnippet());
+    }
+
+    @Test
+    void bareAppStopwordShouldNotBeConsumed() {
+        // BARE_APP_STOP 技术词（sql）不补 F- 前缀也不消纳 → 仍计残余
+        ShapeInput in = input("fmbm和sql的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 8)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of("F-FMBM"),
+                        List.of(), List.of(), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = variantExtractor(null, true).extract(in);
+        assertTrue(shape.unconsumedResidual(), "技术词不得被消纳");
+        assertEquals("sql", shape.residualSnippet());
+    }
+
+    @Test
+    void deptVariantShouldConsumeWhenFlagOn() {
+        // 部门简称 span 消纳收编进键驱动提供器后行为等价（回归）
+        ShapeInput in = input("杭州三部7月完成率",
+                selection(List.of("q2_1skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "q2_1skill", 2, false, List.of("完成率"), 6)),
+                        List.of("完成率")),
+                List.of(plan(extraction(List.of("杭州开发三部"), List.of(), List.of(),
+                        List.of(), List.of("2026年7月份版本"), List.of("完成率"), Map.of()),
+                        "q2_1skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = variantExtractor(null, true).extract(in);
+        assertFalse(shape.unconsumedResidual(), "flag ON 部门简称消纳行为不变");
+    }
+
+    @Test
+    void firedKeyAliasSpanShouldConsumeWhenFlagOn() {
+        // 出场键词表词（杭研）按段消纳：与 D-11 剥离词双保险，行为等价不放大
+        List<DimensionKeyConfig> keys = List.of(
+                new DimensionKeyConfig(23L, "dimension", "统计维度", false,
+                        List.of(new DimensionKeyConfig.AliasMapping("杭研", "部门", null)), true, null),
+                new DimensionKeyConfig(24L, "drillDown", "下钻维度", false,
+                        List.of(new DimensionKeyConfig.AliasMapping("杭研", "杭研维度", null)), true, null));
+        ShapeInput in = input("杭研的缺陷密度",
+                selection(List.of("缺陷密度skill"),
+                        List.of(new SkillCandidateSelection.LevelTrackHit(
+                                "缺陷密度skill", 2, false, List.of("缺陷密度"), 6)),
+                        List.of("缺陷密度")),
+                List.of(plan(extraction(List.of(), List.of(), List.of(), List.of(),
+                        List.of(), List.of("缺陷密度"),
+                        Map.of("dimension", List.of("部门"), "drillDown", List.of("杭研维度"))),
+                        "缺陷密度skill", "s1", Map.of())),
+                Optional.empty());
+        RequestShape shape = variantExtractor(keys, true).extract(in);
+        assertFalse(shape.unconsumedResidual(), "出场键词表词段不得计残余");
+    }
 }
