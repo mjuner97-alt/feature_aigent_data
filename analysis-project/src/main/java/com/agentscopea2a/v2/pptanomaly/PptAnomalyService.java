@@ -1294,12 +1294,14 @@ public class PptAnomalyService {
         var pages = new ArrayList<PptAnomalyMapper.PageAssignment>();
         var originalTitles = new LinkedHashMap<Integer, String>();
         var pageTexts = new LinkedHashMap<Integer, String>();
+        var chapters = new HashMap<Integer, Integer>();
         var titleMatches = new LinkedHashMap<Integer, ImportTitleMatch>();
         var recognitionByPage = new LinkedHashMap<Integer, ImportRecognition>();
         try (InputStream input = file.getInputStream()) {
-            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter) -> {
                 originalTitles.put(page, originalTitle);
                 pageTexts.put(page, pageText);
+                if (chapter != null) chapters.put(page, chapter);
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null) recognitionByPage.put(page, recognition);
                 String section = match == null ? titles.getOrDefault(title, titles.get(unnumberedTitle(title)))
@@ -1315,11 +1317,11 @@ public class PptAnomalyService {
                 ? List.<String>of() : persistence.keywordDepartmentsForMaterialType(materialType);
         Set<Integer> ignored;
         if (departments.isEmpty()) {
-            ignored = PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, materialIgnoreRules(materialType));
+            ignored = PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, chapters, materialIgnoreRules(materialType));
         } else {
             ignored = new HashSet<>(originalTitles.keySet());
             for (var rules : effectiveDepartmentIgnoreRules(materialType, departments).values()) {
-                ignored.retainAll(PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, rules));
+                ignored.retainAll(PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, chapters, rules));
                 if (ignored.isEmpty()) break;
             }
         }
@@ -1401,7 +1403,7 @@ public class PptAnomalyService {
         pages.forEach(page -> savedTitles.put(page.page(), page.title()));
         var titles = importTitleSections(previousPages, typeId);
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
-            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+            parseSlides(typeId, input, previousPages, Map.of(), false, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter) -> {
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null && title.equals(savedTitles.get(page))) recognitionByPage.put(page, recognition);
             });
@@ -1658,7 +1660,7 @@ public class PptAnomalyService {
         }
         if (!corrections.isEmpty()) {
             try (InputStream input = originalFile(versionId).resource().getInputStream()) {
-                parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), corrections, true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
+                parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), corrections, true, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter) ->
                         persistence.updatePageRecognition(versionId, page, title, write(texts), mode.name()));
             } catch (IOException e) {
                 throw new IllegalStateException("重新提取 PPT 页面失败", e);
@@ -1862,12 +1864,14 @@ public class PptAnomalyService {
 
         var originalTitles = new HashMap<Integer, String>();
         var pageTexts = new HashMap<Integer, String>();
+        var chapters = new HashMap<Integer, Integer>();
         // 使用原始 PPT 的全页文本及全部页码，跳过的章节首页仍参与判断章节边界。
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
             parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), false,
-                    (page, title, texts, mode, match, recognition, originalTitle, pageText) -> {
+                    (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter) -> {
                         originalTitles.put(page, originalTitle);
                         pageTexts.put(page, pageText);
+                        if (chapter != null) chapters.put(page, chapter);
                     });
         } catch (IOException e) {
             throw new IllegalStateException("读取部门忽略规则所需的 PPT 原始内容失败", e);
@@ -1875,7 +1879,7 @@ public class PptAnomalyService {
         var pages = persistence.pageAssignments(versionId);
         Map<String, Set<Integer>> ignored = new HashMap<>();
         rulesByDepartment.forEach((department, rules) -> ignored.put(department,
-                PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, rules)));
+                PptMaterialIgnoreRule.ignoredPages(pages, originalTitles, pageTexts, chapters, rules)));
         return ignored;
     }
 
@@ -2602,7 +2606,7 @@ public class PptAnomalyService {
     /** 按数据库配置提取页面正文及指定表格内容。 */
     private void parseSlides(long versionId, InputStream input) throws IOException {
         long typeId = versionMaterialScope(versionId);
-        parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), true, (page, title, texts, mode, match, recognition, originalTitle, pageText) ->
+        parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), true, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter) ->
                 persistence.createSlide(versionId, page, title, write(texts), "UNAVAILABLE", mode.name()));
     }
 
@@ -2611,7 +2615,7 @@ public class PptAnomalyService {
     private interface ParsedPageConsumer {
         /** 接收单页解析结果，交由调用方保存或构造导入预览。 */
         void accept(int page, String title, List<String> texts, PageMode mode, ImportTitleMatch titleMatch,
-                    ImportRecognition recognition, String originalTitle, String pageText);
+                    ImportRecognition recognition, String originalTitle, String pageText, Integer chapter);
     }
 
     private List<PageRule> configuredPageRules(Set<String> configuredTitles, long typeId) {
@@ -2656,10 +2660,11 @@ public class PptAnomalyService {
                 page++;
                 var correction = corrections.get(page);
                 if (!corrections.isEmpty() && correction == null) continue;
-                String originalTitle = inferSlideTitle(slide, show.getPageSize().getHeight(), configuredTitles);
+                var heading = inferSlideHeading(slide, show.getPageSize().getHeight());
+                String originalTitle = heading.title();
                 String pageText = pageFeatureText(slide);
                 if (correction == null && isContentsTitle(originalTitle)) {
-                    consumer.accept(page, "目录", List.of(), PageMode.OUT_OF_SCOPE, null, null, originalTitle, pageText);
+                    consumer.accept(page, "目录", List.of(), PageMode.OUT_OF_SCOPE, null, null, originalTitle, pageText, heading.chapter());
                     continue;
                 }
                 String titleText = correction == null ? originalTitle : correction.title().strip();
@@ -2691,7 +2696,7 @@ public class PptAnomalyService {
                 }
                 if (!extractTexts || rule.mode() == PageMode.OUT_OF_SCOPE || rule.mode() == PageMode.NO_SCAN
                         || rule.mode() == PageMode.RULE_CONFLICT) {
-                    consumer.accept(page, title, List.of(), rule.mode(), titleMatch, recognition, originalTitle, pageText);
+                    consumer.accept(page, title, List.of(), rule.mode(), titleMatch, recognition, originalTitle, pageText, heading.chapter());
                     continue;
                 }
                 List<String> texts = new ArrayList<>();
@@ -2711,7 +2716,7 @@ public class PptAnomalyService {
                                 .ifPresent(first -> appendTableRows(first.table(), 1, Integer.MAX_VALUE, texts));
                     }
                     if (preserveOriginal) texts.add(0, originalTitle);
-                    consumer.accept(page, title, texts, rule.mode(), titleMatch, recognition, originalTitle, pageText);
+                    consumer.accept(page, title, texts, rule.mode(), titleMatch, recognition, originalTitle, pageText, heading.chapter());
                     continue;
                 }
                 boolean titleConsumed = false;
@@ -2736,7 +2741,7 @@ public class PptAnomalyService {
                     }
                 }
                 if (preserveOriginal && !texts.contains(originalTitle)) texts.add(0, originalTitle);
-                consumer.accept(page, title, texts, rule.mode(), titleMatch, recognition, originalTitle, pageText);
+                consumer.accept(page, title, texts, rule.mode(), titleMatch, recognition, originalTitle, pageText, heading.chapter());
             }
         }
     }
@@ -2801,7 +2806,9 @@ public class PptAnomalyService {
         return "目录".equals(compact);
     }
 
-    private record TitleCandidate(String text, double y, double fontSize, boolean placeholder) {
+    private record SlideHeading(String title, Integer chapter) {}
+
+    private record TitleCandidate(String text, double x, double y, double fontSize, boolean placeholder) {
         double score(double slideHeight) {
             return fontSize - y / slideHeight * 30 + (placeholder ? 30 : 0);
         }
@@ -2812,9 +2819,14 @@ public class PptAnomalyService {
 
     /** 按视觉位置优先提取页首第一行，同一行内再优先编号标题及标题占位符。 */
     static String inferSlideTitle(XSLFSlide slide, double slideHeight, Set<String> configuredTitles) {
+        return inferSlideHeading(slide, slideHeight).title();
+    }
+
+    private static SlideHeading inferSlideHeading(XSLFSlide slide, double slideHeight) {
         List<TitleCandidate> candidates = new ArrayList<>();
-        collectTitleCandidates(slide.getShapes(), 0, 1, slideHeight, candidates);
-        if (candidates.isEmpty()) return "";
+        List<TitleCandidate> chapterNumbers = new ArrayList<>();
+        collectTitleCandidates(slide.getShapes(), new AffineTransform(), slideHeight, candidates, chapterNumbers);
+        if (candidates.isEmpty()) return new SlideHeading("", null);
         double firstY = candidates.stream().mapToDouble(TitleCandidate::y).min().orElse(0);
         // 编号可能与标题分框，不能让位置更低的大字号正文抢走页首标题。
         double rowTolerance = Math.max(3, slideHeight * 0.015);
@@ -2822,28 +2834,47 @@ public class PptAnomalyService {
         var numbered = firstRow.stream()
                 .filter(candidate -> NUMBERED_HEADING.matcher(candidate.text()).matches())
                 .min(java.util.Comparator.comparingDouble(TitleCandidate::y));
-        if (numbered.isPresent()) return numbered.get().text();
-        return firstRow.stream()
+        var title = numbered.orElseGet(() -> firstRow.stream()
                 .max(java.util.Comparator.comparingDouble((TitleCandidate candidate) -> candidate.score(slideHeight))
                         .thenComparingDouble(candidate -> -candidate.y()))
-                .map(TitleCandidate::text).orElse("");
+                .orElseThrow());
+        Integer chapter = PptMaterialIgnoreRule.chapterNumber(title.text());
+        if (chapter == null) {
+            // 编号可以是组合图形里独立的艺术字，只从页首标题同一行左侧补读。
+            chapter = chapterNumbers.stream()
+                    .filter(number -> number.x() < title.x() && Math.abs(number.y() - title.y()) <= rowTolerance)
+                    .max(Comparator.comparingDouble(TitleCandidate::x))
+                    .map(number -> PptMaterialIgnoreRule.chapterNumber(number.text()))
+                    .orElse(null);
+        }
+        return new SlideHeading(title.text(), chapter);
     }
 
-    private static void collectTitleCandidates(List<XSLFShape> shapes, double offset, double scale,
-                                               double slideHeight, List<TitleCandidate> candidates) {
+    private static void collectTitleCandidates(List<XSLFShape> shapes, AffineTransform position,
+                                               double slideHeight, List<TitleCandidate> candidates,
+                                               List<TitleCandidate> chapterNumbers) {
         for (XSLFShape shape : shapes) {
             if (shape instanceof XSLFGroupShape group) {
                 var outer = group.getAnchor();
                 var inner = group.getInteriorAnchor();
                 if (inner.getHeight() <= 0) continue;
-                double childScale = scale * outer.getHeight() / inner.getHeight();
-                double childOffset = offset + scale * outer.getY() - childScale * inner.getY();
-                collectTitleCandidates(group.getShapes(), childOffset, childScale, slideHeight, candidates);
+                var childPosition = new AffineTransform(position);
+                childPosition.translate(outer.getX(), outer.getY());
+                childPosition.scale(inner.getWidth() > 0 ? outer.getWidth() / inner.getWidth() : 1,
+                        outer.getHeight() / inner.getHeight());
+                childPosition.translate(-inner.getX(), -inner.getY());
+                collectTitleCandidates(group.getShapes(), childPosition, slideHeight, candidates, chapterNumbers);
             } else if (shape instanceof XSLFTextShape textShape && textShape.getText() != null) {
-                double y = offset + scale * textShape.getAnchor().getY();
+                var anchor = textShape.getAnchor();
+                var origin = position.transform(new Point2D.Double(anchor.getX(), anchor.getY()), null);
+                double y = origin.getY();
                 if (y < 0 || y >= slideHeight / 2) continue;
                 String text = textShape.getText().replaceFirst("^[\\p{javaWhitespace}\\p{Zs}\\ufeff]+", "");
                 String firstLine = text.split("\\R", 2)[0].strip();
+                if (PptMaterialIgnoreRule.isStandaloneChapterNumber(firstLine)) {
+                    chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, 0, false));
+                    continue;
+                }
                 boolean numbered = NUMBERED_HEADING.matcher(firstLine).matches();
                 text = firstLine;
                 if (text.isBlank() || (!numbered && text.length() > 160)
@@ -2855,10 +2886,10 @@ public class PptAnomalyService {
                 for (var paragraph : textShape.getTextParagraphs()) {
                     for (var run : paragraph.getTextRuns()) {
                         Double size = run.getFontSize();
-                        if (size != null) fontSize = Math.max(fontSize, size * Math.abs(scale));
+                        if (size != null) fontSize = Math.max(fontSize, size * Math.abs(position.getScaleY()));
                     }
                 }
-                candidates.add(new TitleCandidate(text, y, fontSize == 0 ? 18 : fontSize, placeholder));
+                candidates.add(new TitleCandidate(text, origin.getX(), y, fontSize == 0 ? 18 : fontSize, placeholder));
             }
         }
     }

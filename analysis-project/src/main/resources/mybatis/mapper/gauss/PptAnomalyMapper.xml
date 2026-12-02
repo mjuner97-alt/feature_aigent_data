@@ -782,7 +782,8 @@
             SELECT MAX(note.id) FROM digital_qa_ppt_finding_feedback note
             WHERE note.finding_id=p.id AND note.assignment_revision=p.assignment_revision
         )
-        WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND p.status IN ('CONFIRMED','ADJUSTED')
+        WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+          AND p.status IN ('PENDING_FEEDBACK','UNASSIGNED','CONFIRMED','ADJUSTED')
           AND length(r.explanation) &gt; 0
           AND length(<include refid="feedbackTitleKey"><property name="title" value="f.title"/></include>) &gt; 0
           AND NOT EXISTS (
@@ -818,7 +819,8 @@
         SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.title, p.chapter,
                t.department_key AS department, r.explanation, r.created_at, r.handler_feedback
         FROM previous_version pv
-        JOIN digital_qa_ppt_finding p ON p.version_id=pv.id AND p.status IN ('CONFIRMED','ADJUSTED')
+        JOIN digital_qa_ppt_finding p ON p.version_id=pv.id
+            AND p.status IN ('PENDING_FEEDBACK','UNASSIGNED','CONFIRMED','ADJUSTED')
         JOIN digital_qa_ppt_slide s ON s.id=p.slide_id
         CROSS JOIN target t
         JOIN digital_qa_ppt_finding_feedback r ON r.id=(
@@ -873,7 +875,7 @@
                 AND r.assignment_revision=prior_finding.assignment_revision
             <!-- 双向唯一才允许继承，已有反馈的目标事项保持原记录。 -->
             WHERE c.candidate_count=1 AND c.destination_count=1
-              AND prior_finding.status IN ('CONFIRMED','ADJUSTED')
+              AND prior_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED','CONFIRMED','ADJUSTED')
               AND current_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND current_finding.assignment_revision=0
               AND NOT EXISTS (SELECT 1 FROM digital_qa_ppt_finding_feedback own WHERE own.finding_id=c.finding_id)
         )

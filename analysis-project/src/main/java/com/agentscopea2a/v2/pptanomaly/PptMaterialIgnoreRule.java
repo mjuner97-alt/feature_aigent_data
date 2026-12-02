@@ -9,7 +9,12 @@ import java.util.regex.Pattern;
 
 /** 共用材料类型与部门的页面、章节忽略规则。 */
 final class PptMaterialIgnoreRule {
-    private static final Pattern CHAPTER = Pattern.compile("^\\s*(?:第\\s*)?([0-9]+|[一二三四五六七八九十百零]+)(?:章)?(?:[.．、\\-－\\s]|$)");
+    private static final String CHAPTER_DASHES = "\\-－–—‑";
+    private static final Pattern CHAPTER = Pattern.compile(
+            "^\\s*(?:第\\s*)?([0-9０-９]+|[一二三四五六七八九十百零]+)(?:章)?(?:[.．、"
+                    + CHAPTER_DASHES + "\\s]|$)");
+    private static final Pattern STANDALONE_NUMBER = Pattern.compile(
+            "[0-9０-９]{1,3}(?:[\\p{Zs}\\t]*[" + CHAPTER_DASHES + "][\\p{Zs}\\t]*[0-9０-９]+)+");
 
     private PptMaterialIgnoreRule() {}
 
@@ -22,14 +27,15 @@ final class PptMaterialIgnoreRule {
     }
 
     static Set<Integer> ignoredPages(List<PptAnomalyMapper.PageAssignment> pages, Map<Integer, String> originalTitles,
-                                     Map<Integer, String> pageTexts, List<? extends PptAnomalyMapper.IgnoreRule> rules) {
+                                     Map<Integer, String> pageTexts, Map<Integer, Integer> chapters,
+                                     List<? extends PptAnomalyMapper.IgnoreRule> rules) {
         if (rules == null || rules.isEmpty()) return Set.of();
         Set<Integer> result = new HashSet<>();
         boolean skipSection = false;
         for (var page : pages) {
             String originalTitle = originalTitles.getOrDefault(page.page(), "");
             String pageText = pageTexts.getOrDefault(page.page(), "");
-            Integer chapter = chapterNumber(originalTitle);
+            Integer chapter = chapters.get(page.page());
             if (chapter != null) {
                 skipSection = rules.stream().anyMatch(rule -> rule.enabled() && "CHAPTER".equals(rule.ruleType())
                         && "SECTION".equals(rule.ruleScope()) && matchesChapter(rule.ruleValue(), chapter));
@@ -57,6 +63,10 @@ final class PptMaterialIgnoreRule {
     private static boolean matchesChapter(String value, Integer chapter) {
         try { return chapter != null && Integer.parseInt(value) == chapter; }
         catch (NumberFormatException e) { return false; }
+    }
+
+    static boolean isStandaloneChapterNumber(String text) {
+        return STANDALONE_NUMBER.matcher(text).matches();
     }
 
     static Integer chapterNumber(String title) {
