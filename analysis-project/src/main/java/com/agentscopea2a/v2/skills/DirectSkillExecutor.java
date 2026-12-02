@@ -2834,6 +2834,8 @@ public class DirectSkillExecutor {
         }
         Map<String, List<String>> merged = new LinkedHashMap<>();
         Map<String, Boolean> scanHit = new LinkedHashMap<>();
+        List<String> deptExtracted = extraction.deptName() == null
+                ? List.of() : extraction.deptName();
         for (String key : TRUTH_MUTEX_PRIORITY) {
             Set<String> truthSet = truthSetFor(resolver, key);
             List<String> current = valuesOf(extraction, key);
@@ -2857,11 +2859,47 @@ public class DirectSkillExecutor {
                 }
             }
             List<String> scanned = resolver.scanTruthValues(question, truthSet);
+            // 2026/12/01 回归实证: 组真值域混有部门级台账值时, 扫描会把部门轴本轮已
+            // 提取的部门名补进 peer 轴 (「杭州开发四部银企产品线」→ groupName=
+            // [杭州开发四部,银企产品线]), 6 字部门值翻转互斥裁决(最长者胜)误杀产品线。
+            // 部门轴已消费该提及 → 扫描还有其他命中时消解部门同名值; dept-only 问法
+            // 保留旧口径 (混合粒度台账下防必填 stat_group 退化反问)。
+            boolean hasNonDeptScan = scanned.stream().anyMatch(v ->
+                    deptExtracted.stream().noneMatch(d -> d.equalsIgnoreCase(v)));
             List<String> scannedKept = new ArrayList<>();
             for (String v : scanned) {
                 // 2026-11-11 拍板: 扫描值是同键既有提取值的真子串 → 消解不加
                 // (「F-DTX-OPS」文句中, 台账值 F-DTX 的子串命中被 F-DTX-OPS 吸收)
                 if (validated.stream().anyMatch(u -> isProperSubstringCI(v, u))) {
+                    continue;
+                }
+                if (hasNonDeptScan && deptExtracted.stream().anyMatch(d -> d.equalsIgnoreCase(v))) {
+                    log.info("DirectSkillExecutor: Ledger truth scan dropped key={} value={} "
+                            + "(部门轴本轮已提取, 消解防互斥误杀)", key, v);
+                    continue;
+                }
+                // 2026/12/02 跨键同名消解: 词表「银企组=银企产品线」型配置把标准值带进组
+                // 真值域, 而同一字符串也是产品线轴标准值 —— 原文命中的是产品线形态, 组轴
+                // 不再认领 (仅「银企组」alias 轨才识别为统计组)。先处理的键按互斥优先序
+                // (productLine>groupName>appName) 先占, 后续键的扫描命中被消解。
+                boolean claimed = false;
+                for (String otherKey : TRUTH_MUTEX_PRIORITY) {
+                    if (otherKey.equals(key)) {
+                        continue;
+                    }
+                    List<String> claimedValues = new ArrayList<>(valuesOf(extraction, otherKey));
+                    List<String> mergedOther = merged.get(otherKey);
+                    if (mergedOther != null) {
+                        claimedValues.addAll(mergedOther);
+                    }
+                    if (claimedValues.stream().anyMatch(u -> u.equalsIgnoreCase(v))) {
+                        claimed = true;
+                        break;
+                    }
+                }
+                if (claimed) {
+                    log.info("DirectSkillExecutor: Ledger truth scan dropped key={} value={} "
+                            + "(已被其他互斥轴认领, 跨键消解)", key, v);
                     continue;
                 }
                 scannedKept.add(v);

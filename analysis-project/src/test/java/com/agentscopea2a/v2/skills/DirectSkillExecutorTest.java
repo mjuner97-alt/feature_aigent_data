@@ -3190,6 +3190,87 @@ class DirectSkillExecutorTest {
         assertEquals("云计算实验室", plan.params().get("dev_dept"));
     }
 
+    @Test
+    void truthScanSkipsDeptAxisExtractedValueWhenOtherPeerScanHitExists() {
+        // 2026/12/01 内网回归实证: 组真值域混有部门级台账值时, B① 扫描把部门轴本轮已
+        // 提取的「杭州开发四部」补进 groupName, 6 字部门值翻转互斥裁决(最长者胜)误杀
+        // 产品线 → stat_group=[杭州开发四部,银企产品线] 且 product_line 消失。
+        // 扫描还有其他命中时消解部门同名值, 产品线恢复正常。
+        String question = "杭州开发四部银企产品线12月的人均产出";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(
+                Set.of("杭州开发四部", "银企产品线", "个贷汽车场景建设组"));
+        when(ledger.dimensionTruthDictionary("产品线")).thenReturn(Set.of("银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"dev_dept\":\"deptName\",\"stat_group\":\"groupName\",\"product_line\":\"productLine\"}",
+                "人均产出")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                new DimensionState(null, List.of("杭州开发四部"),
+                        new DimensionState.PeerDimension(
+                                DimensionState.PeerDimensionType.PRODUCT_LINE, List.of("银企产品线")),
+                        null));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("银企产品线"), plan.extraction().productLine());
+        assertTrue(plan.extraction().groupName().isEmpty(), "部门同名扫描值消解后组值让位互斥裁决");
+        assertTrue(plan.params().containsKey("product_line"));
+        assertFalse(plan.params().containsKey("stat_group"));
+    }
+
+    @Test
+    void truthScanStillFillsGroupForDeptOnlyQuestionOnMixedGranularityLedger() {
+        // dept-only 问法回归: 扫描仅命中部门同名值（无其他 peer 命中）时保留旧口径,
+        // 混合粒度台账下防必填 stat_group 退化反问
+        String question = "杭州开发四部12月的人均产出";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(
+                Set.of("杭州开发四部", "银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"dev_dept\":\"deptName\",\"stat_group\":\"groupName\"}", "人均产出")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                state(null, List.of("杭州开发四部")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("杭州开发四部"), plan.extraction().groupName());
+        assertEquals("杭州开发四部", plan.params().get("stat_group"));
+    }
+
+    @Test
+    void truthScanCrossKeyClaimKeepsProductLineOverGroupVocabValue() {
+        // 2026/12/02 内网词表实证: 产品线词表 银企=银企产品线 + 统计组词表 银企组=银企产品线
+        // 并存 → 「银企产品线」同时进两轴真值域。用户提的是产品线形态, 组轴仅
+        // 「银企组」alias 轨才识别 —— 跨键同名消解后产品线保留、组轴不认领。
+        String question = "银企产品线的达标率";
+        com.agentscopea2a.v2.dimension.PersonLedgerRepository ledger =
+                mock(com.agentscopea2a.v2.dimension.PersonLedgerRepository.class);
+        when(ledger.dimensionTruthDictionary("统计组")).thenReturn(Set.of("银企产品线"));
+        when(ledger.dimensionTruthDictionary("产品线")).thenReturn(Set.of("银企产品线"));
+        when(metadataRepository.findActive()).thenReturn(List.of(meta("dept_skill", "script_a",
+                "{\"stat_group\":\"groupName\",\"product_line\":\"productLine\"}", "达标率")));
+        allowAll("alice");
+        when(dimensionStateManager.previewState(Mockito.eq(question), Mockito.isNull())).thenReturn(
+                stateWithPeer(DimensionState.PeerDimensionType.PRODUCT_LINE, List.of("银企产品线")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(null));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithLedger(ledger).plan(question, "alice", null);
+
+        assertEquals(List.of("银企产品线"), plan.extraction().productLine());
+        assertTrue(plan.extraction().groupName().isEmpty(), "产品线形态的原文命中组轴不认领");
+        assertTrue(plan.params().containsKey("product_line"));
+        assertFalse(plan.params().containsKey("stat_group"));
+    }
+
     // ============ 应用码英文形态豁免 B③ (应用退出台账真值校验方案 v2, 2026/11/10) ============
 
     @Test

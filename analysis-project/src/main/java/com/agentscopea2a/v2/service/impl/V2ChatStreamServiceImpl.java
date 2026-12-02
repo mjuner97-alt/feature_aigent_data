@@ -33,8 +33,11 @@ import com.agentscopea2a.v2.hooks.ScriptExecOutputExtractor;
 import com.agentscopea2a.v2.hooks.ToolCallTrackingHook;
 import com.agentscopea2a.v2.memory.EpisodicMemory;
 import com.agentscopea2a.v2.runner.HarnessA2aRunnerV2;
+import com.agentscopea2a.v2.router.CoverageGap;
 import com.agentscopea2a.v2.router.DirectRouteSeam;
+import com.agentscopea2a.v2.router.RouteCode;
 import com.agentscopea2a.v2.router.RouterDecision;
+import com.agentscopea2a.v2.router.TriState;
 import com.agentscopea2a.v2.service.V2ChatStreamService;
 import com.agentscopea2a.v2.skills.DirectSkillExecutor;
 import com.agentscopea2a.v2.tools.ScriptExecTool;
@@ -508,7 +511,7 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                         // 补参 pending 在 DirectSkillExecutor 内; 下一轮回答由 plan() 消费后执行。
                         log.info("Direct skill execution missing-params ask: sessionId={} skill={} missing={}",
                                 conversationId, plan.skillName(), plan.missingAsk());
-                        sendDimensionExtractEvent(streamCtx, plan);
+                        sendDimensionExtractEvent(streamCtx, plan, routed.orElse(null));
                         strategy.sendText(streamCtx, TextPayload.chunk(
                                 DirectSkillExecutor.askPrompt(plan), true));
                         emitter.complete();
@@ -517,7 +520,7 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                     }
                     log.info("Direct skill execution short-circuit: sessionId={} skill={} scriptId={}",
                             conversationId, plan.skillName(), plan.scriptId());
-                    sendDimensionExtractEvent(streamCtx, plan);
+                    sendDimensionExtractEvent(streamCtx, plan, routed.orElse(null));
                     Mono.fromRunnable(() -> runDirectExecution(streamCtx, strategy, plan, cleanup))
                             .subscribeOn(Schedulers.boundedElastic())
                             .subscribe();
@@ -529,7 +532,7 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                         conversationId,
                         plans.stream().map(DirectSkillExecutor.DirectExecutionPlan::skillName).toList());
                 for (DirectSkillExecutor.DirectExecutionPlan p : plans) {
-                    sendDimensionExtractEvent(streamCtx, p);
+                    sendDimensionExtractEvent(streamCtx, p, routed.orElse(null));
                 }
                 Mono.fromRunnable(() -> runDirectExecutionMulti(streamCtx, strategy, plans, cleanup))
                         .subscribeOn(Schedulers.boundedElastic())
@@ -607,7 +610,7 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                         || plan.scriptId().isBlank()) {
                     continue;
                 }
-                sendDimensionExtractEvent(ctx, plan);
+                sendDimensionExtractEvent(ctx, plan, routed);
                 strategy.sendThink(ctx, ThinkPayload.progress("已匹配技能「"
                         + plan.skillName() + "」，直接执行脚本 " + plan.scriptId() + "…"));
             }
@@ -752,7 +755,8 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
      * 不带 toolCallId —— 避免被 tool_result_end 的按 id 合并策略吞掉该行。
      */
     private void sendDimensionExtractEvent(StreamContext ctx,
-                                           DirectSkillExecutor.DirectExecutionPlan plan) {
+                                           DirectSkillExecutor.DirectExecutionPlan plan,
+                                           DirectRouteSeam.Result routed) {
         try {
             java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
             payload.put("skill", plan.skillName());
@@ -766,6 +770,10 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                 // 全量维度键解析值 (含 skill 未映射的动态键/后缀键), 调试对比提取是否正确
                 payload.put("resolved", directSkillExecutor.resolvedValues(plan.extraction()));
             }
+            java.util.Map<String, Object> routeInfo = routeDecisionPayload(routed);
+            if (routeInfo != null) {
+                payload.put("route", routeInfo);
+            }
             AiChatResult event = AiChatResult.builder()
                     .code(0).eventType("dimension_extract")
                     .lineResult("🔍 维度解析：" + plan.skillName()
@@ -776,6 +784,125 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
             safeSendEvent(ctx.emitter, "dimension_extract", event);
         } catch (Exception e) {
             log.warn("dimension_extract 事件发送失败: sessionId={}", ctx.conversationId, e);
+        }
+    }
+
+    /**
+     * 路由判决摘要（路由诊断用）：verdict/code/coverage/reasons + F-2 阻断项 + 负向命中。
+     * 仅 DirectRouteSeam 判决轮（routed.decision() 非空）携带；LEGACY_PLANS（flag OFF）不注入。
+     */
+    private static java.util.Map<String, Object> routeDecisionPayload(DirectRouteSeam.Result routed) {
+        if (routed == null || routed.decision() == null || routed.verdict() == DirectRouteSeam.Verdict.LEGACY_PLANS) {
+            return null;
+        }
+        RouterDecision decision = routed.decision();
+        java.util.Map<String, Object> route = new java.util.LinkedHashMap<>();
+        route.put("verdict", routed.verdict().name());
+        route.put("code", decision.code() == null ? null : decision.code().name());
+        route.put("coverage", decision.coverage() == null || decision.coverage().state() == null
+                ? null : decision.coverage().state().name());
+        route.put("reasons", decision.reasonCodes());
+        route.put("origin", decision.origin() == null ? null : decision.origin().name());
+        route.put("elapsedMs", decision.elapsedMs());
+        // F-2 十项准入中非 PASS 项（阻断/不确定），诊断直执为何没走
+        java.util.List<java.util.Map<String, Object>> f2Blocked = new java.util.ArrayList<>();
+        for (RouterDecision.F2Item item : decision.f2Items()) {
+            if (item.state() != TriState.PASS) {
+                java.util.Map<String, Object> f2 = new java.util.LinkedHashMap<>();
+                f2.put("name", item.name());
+                f2.put("state", item.state() == null ? null : item.state().name());
+                f2.put("basis", item.basis());
+                f2Blocked.add(f2);
+            }
+        }
+        if (!f2Blocked.isEmpty()) {
+            route.put("f2Blocked", f2Blocked);
+        }
+        // 覆盖缺口明细 + 一句话人读归因（残留词等），前端徽标下直出
+        java.util.List<CoverageGap> gaps = decision.coverage() == null
+                ? java.util.List.of() : decision.coverage().gaps();
+        if (gaps != null && !gaps.isEmpty()) {
+            java.util.List<java.util.Map<String, Object>> gapList = new java.util.ArrayList<>();
+            for (CoverageGap gap : gaps) {
+                java.util.Map<String, Object> g = new java.util.LinkedHashMap<>();
+                g.put("code", gap.code());
+                g.put("detail", gap.detail());
+                gapList.add(g);
+            }
+            route.put("gaps", gapList);
+        }
+        route.put("summary", humanRouteSummary(routed.verdict(), decision, gaps, f2Blocked));
+        if (decision.negativeHits() != null && !decision.negativeHits().isEmpty()) {
+            java.util.List<java.util.Map<String, Object>> negatives = new java.util.ArrayList<>();
+            for (RouterDecision.NegativeHit hit : decision.negativeHits()) {
+                java.util.Map<String, Object> neg = new java.util.LinkedHashMap<>();
+                neg.put("nCode", hit.nCode());
+                neg.put("reasonCode", hit.reasonCode());
+                neg.put("detail", hit.detail());
+                negatives.add(neg);
+            }
+            route.put("negatives", negatives);
+        }
+        return route;
+    }
+
+    /** 路由判决的一句话人读归因：DIRECT = 通过原因；PROBE/AGENT = 未走直执的具体缺口。 */
+    private static String humanRouteSummary(DirectRouteSeam.Verdict verdict, RouterDecision decision,
+                                            java.util.List<CoverageGap> gaps,
+                                            java.util.List<java.util.Map<String, Object>> f2Blocked) {
+        StringBuilder sb = new StringBuilder();
+        if (decision.code() == RouteCode.DIRECT_FAST_PATH) {
+            sb.append("判定直执：请求的指标与维度全部被识别消化");
+        } else {
+            sb.append("未走直执：");
+            if (gaps != null && !gaps.isEmpty()) {
+                java.util.List<String> parts = new java.util.ArrayList<>();
+                for (CoverageGap gap : gaps) {
+                    parts.add(gapHumanText(gap));
+                }
+                sb.append(String.join("；", parts));
+            } else if (!f2Blocked.isEmpty()) {
+                java.util.List<String> parts = new java.util.ArrayList<>();
+                for (java.util.Map<String, Object> f2 : f2Blocked) {
+                    Object name = f2.get("name");
+                    Object basis = f2.get("basis");
+                    parts.add(name + (basis == null ? "" : "（" + basis + "）"));
+                }
+                sb.append(String.join("；", parts));
+            } else if (decision.reasonCodes() != null && !decision.reasonCodes().isEmpty()) {
+                sb.append(String.join("；", decision.reasonCodes()));
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 缺口码 → 人读文本；UNCONSUMED_RESIDUAL 的 detail 直接带残留词原文。 */
+    private static String gapHumanText(CoverageGap gap) {
+        String detail = gap.detail() == null ? "" : gap.detail();
+        switch (gap.code() == null ? "" : gap.code()) {
+            case "UNCONSUMED_RESIDUAL": {
+                String snippet = detail.contains(": ") && detail.startsWith("unconsumed residual")
+                        ? detail.substring(detail.indexOf(": ") + 2) : detail;
+                return "问题中有识别不了的残留文本「" + snippet + "」（不在任何维度/指标词表内）";
+            }
+            case "PLAN_COVERAGE_UNSUPPORTED":
+                return "请求超出已命中技能的直接执行能力";
+            case "COMPOUND_BRANCH_SHAPE_MISMATCH":
+                return "复合请求的两个分支形态不一致";
+            case "SIGNAL_OUT_OF_DIRECT_COVERAGE":
+                return "指标不在直接执行覆盖域内：" + detail;
+            case "MULTI_METRIC_PARTIAL_COVERAGE":
+                return "多指标仅部分被技能覆盖：" + detail;
+            case "DRILL_DOWN_UNEXPRESSED":
+                return "下钻意图存在但未明确指出按什么下钻";
+            case "ANAPHORA_RESOLUTION_FAILED":
+                return "指代词无法解析：" + detail;
+            case "CAPABILITY_UNDECLARED":
+                return "请求要求的参数/能力技能未声明：" + detail;
+            case "INVOCATION_PLAN_MISMATCH":
+                return "指标与技能脚本不匹配：" + detail;
+            default:
+                return detail.isEmpty() ? "形态不确定" : detail;
         }
     }
 
