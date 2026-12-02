@@ -234,7 +234,10 @@ public class V2SkillConfig {
             @Value("${harness.a2a.skill-direct-exec.multi.enabled:false}")
             boolean multiExecEnabled,
             com.agentscopea2a.v2.dimension.DimensionFamilyConfigRepository dimensionFamilyConfigRepository,
-            com.agentscopea2a.v2.dimension.DimensionSignalConfigRepository dimensionSignalConfigRepository) {
+            com.agentscopea2a.v2.dimension.DimensionSignalConfigRepository dimensionSignalConfigRepository,
+            com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService,
+            @Value("${harness.a2a.skill-direct-exec.s9-injection.enabled:false}")
+            boolean s9InjectionEnabled) {
         // DB 持久化白名单（管理页第三 Tab）优先于 application.properties 默认值
         String signalKeysFromDb = dimensionSignalConfigRepository.loadFollowupSignalKeys();
         if (signalKeysFromDb != null) {
@@ -266,7 +269,96 @@ public class V2SkillConfig {
                 .setDistributionDrillEnabled(distributionDrillEnabled)
                 .setProductLineGroupExpandEnabled(productLineGroupExpandEnabled)
                 .setMultiExecEnabled(multiExecEnabled)
-                .setFamilyConfigRepository(dimensionFamilyConfigRepository);
+                .setFamilyConfigRepository(dimensionFamilyConfigRepository)
+                .setS9ShapeConfigService(s9ShapeConfigService)
+                .setS9InjectionEnabled(s9InjectionEnabled);
+    }
+
+    /** S-9 Router 判决口 (拍板 C1 单一数据源双消费方): 与 param assembly 注入共用同一服务实例。 */
+    @Bean
+    public com.agentscopea2a.v2.router.DirectRouter directRouter(
+            DimensionSpanScanner dimensionSpanScanner,
+            com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService,
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider,
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.ResidualStripConfigRepository> residualStripRepoProvider,
+            @Value("${harness.a2a.router.variant-span-consume.enabled:false}") boolean variantSpanConsumeEnabled,
+            @Value("${harness.a2a.router.legacy-mix-demote-on-carry.enabled:false}") boolean legacyMixDemoteOnCarryEnabled) {
+        com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository repo =
+                dimensionKeyRepoProvider.getIfAvailable();
+        com.agentscopea2a.v2.dimension.ResidualStripConfigRepository stripRepo =
+                residualStripRepoProvider.getIfAvailable();
+        return new com.agentscopea2a.v2.router.DirectRouter(dimensionSpanScanner, s9ShapeConfigService,
+                repo == null ? null : repo::findAllEnabled, variantSpanConsumeEnabled,
+                stripRepo == null ? null : stripRepo::loadStripWords, legacyMixDemoteOnCarryEnabled);
+    }
+
+    /** F-0 覆盖域词表 (I-2 禁硬编码): S-4 skill 层级关键词 ∪ S-3 tool 目录标签。 */
+    @Bean
+    public com.agentscopea2a.v2.router.CoverageDomainIndex directRouteCoverageDomainIndex(
+            SkillRoutingMetadataRepository routingMetadataRepository,
+            com.agentscopea2a.v2.toolrouting.ToolRoutingMetadataRepository toolRoutingMetadataRepository) {
+        return new com.agentscopea2a.v2.router.MetadataCoverageDomainIndex(
+                routingMetadataRepository::findActive, toolRoutingMetadataRepository::findEnabled);
+    }
+
+    /** params_schema 只读供给 (IN-6): 直接执行轨为单一真相源, Router 不解析 JSON。 */
+    @Bean
+    public com.agentscopea2a.v2.router.SchemaProvider directRouteSchemaProvider(
+            com.agentscopea2a.v2.skills.DirectSkillExecutor directSkillExecutor) {
+        return directSkillExecutor::paramsSchemaFor;
+    }
+
+    /** §10.4 两段式挂接缝 (1A-2d): flag 默认 OFF = 行为与现状逐字节一致 (NG-19, §28.2)。 */
+    @Bean
+    public com.agentscopea2a.v2.router.DirectRouteSeam directRouteSeam(
+            com.agentscopea2a.v2.skills.DirectSkillExecutor directSkillExecutor,
+            com.agentscopea2a.v2.router.DirectRouter directRouter,
+            com.agentscopea2a.v2.router.CoverageDomainIndex directRouteCoverageDomainIndex,
+            com.agentscopea2a.v2.router.SchemaProvider directRouteSchemaProvider,
+            @Value("${harness.a2a.direct-route.enabled:false}") boolean enabled) {
+        log.info("DirectRouteSeam: routeFlagEnabled={}", enabled);
+        return new com.agentscopea2a.v2.router.DirectRouteSeam(
+                directSkillExecutor, directRouter, directRouteSchemaProvider,
+                directRouteCoverageDomainIndex, enabled);
+    }
+
+    /**
+     * Direct Probe 执行器 (§33 1A-4)：预算边界 E-3~E-7 配置源声明不硬编码，
+     * 默认保守值 D-4。消费点 = 1A-8 双端点挂接 (PROBE_THEN_AGENT 分支)。
+     */
+    @Bean
+    public com.agentscopea2a.v2.probe.DirectProbeExecutor directProbeExecutor(
+            com.agentscopea2a.v2.tools.ScriptExecTool scriptExecTool,
+            @Value("${harness.a2a.probe.max-invocations:2}") int probeMaxInvocations,
+            @Value("${harness.a2a.probe.timeout-millis:60000}") long probeTimeoutMillis,
+            @Value("${harness.a2a.probe.max-result-chars:100000}") int probeMaxResultChars) {
+        return new com.agentscopea2a.v2.probe.DirectProbeExecutor(scriptExecTool,
+                new com.agentscopea2a.v2.probe.ProbeBudget(
+                        probeMaxInvocations, probeTimeoutMillis, probeMaxResultChars));
+    }
+
+    /**
+     * Probe 证据会话级暂存 (§33 1A-6)：stream 服务缝内 put, EvidenceInjectionHook
+     * 在 Agent PreCallEvent 读取, 挂接层轮末 clear (1A-8 接线)。单例复用。
+     */
+    @Bean
+    public com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore() {
+        return new com.agentscopea2a.v2.probe.ProbeEvidenceStore();
+    }
+
+    /**
+     * Evidence-Augmented Agent Fallback 注入 hook (Doc 2 §20/§21；§33 1A-6)：
+     * Agent Fallback 轮把 Probe 证据 + 覆盖缺口 + 八项输入以 system prompt 块注入
+     * (NG-12 完整原始请求 / NG-13 探测≠完整答案 / ACX-1 不强制复用)。
+     * 无证据零注入；注册进 runner 链 = 1A-8 挂接。默认 true：无 Probe 轮时 store
+     * 恒空零注入（惰性）；Probe 轮本身受直接执行路由开关门控，单独回退可用本开关。
+     */
+    @Bean
+    public com.agentscopea2a.v2.hooks.EvidenceInjectionHook evidenceInjectionHook(
+            com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore,
+            @Value("${harness.a2a.probe.evidence-injection.enabled:true}") boolean enabled) {
+        log.info("EvidenceInjectionHook: enabled={}", enabled);
+        return new com.agentscopea2a.v2.hooks.EvidenceInjectionHook(probeEvidenceStore, enabled);
     }
 
 

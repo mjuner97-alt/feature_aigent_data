@@ -737,6 +737,28 @@ class SkillCandidateSelectorTest {
     }
 
     @Test
+    void phantomSubstringCandidateShouldNotTriggerG4() {
+        // 1A-10 FP-04 实证: 「缺陷」mention 全部落在「缺陷密度」mention 内部 = phantom,
+        // 不参与同深度并列计数 → G4 不触发 (对照: 「缺陷和缺陷密度」独立 mention 仍触发)
+        SkillCandidateSelector withPriority = new SkillCandidateSelector(5, 10,
+                () -> List.of(new SkillKeywordPriority(1L, 1, "", "缺陷", 1),
+                              new SkillKeywordPriority(2L, 1, "", "缺陷密度", 2)));
+        SkillRoutingMetadata longKw = metadataWithLevels("long_skill", List.of(), List.of("缺陷密度"), List.of(), List.of());
+        SkillRoutingMetadata shortKw = metadataWithLevels("short_skill", List.of(), List.of("缺陷"), List.of(), List.of());
+
+        SkillCandidateSelection phantom = withPriority.select(
+                List.of(skill(longKw.skillName()), skill(shortKw.skillName())),
+                List.of(longKw, shortKw), "缺陷密度统计");
+        assertFalse(phantom.priorityDecisive(), "phantom 子串候选不得计入 G4 同深度并列");
+        assertEquals(2, phantom.levelTrackHits().size(), "phantom 候选仍暴露在 levelTrackHits");
+
+        SkillCandidateSelection parallel = withPriority.select(
+                List.of(skill(longKw.skillName()), skill(shortKw.skillName())),
+                List.of(longKw, shortKw), "缺陷和缺陷密度统计");
+        assertTrue(parallel.priorityDecisive(), "「缺陷」有独立 mention 时 G4 照常触发");
+    }
+
+    @Test
     void priorityNotDecisiveWhenDepthDiffersOrRankMissing() {
         // depth 已分出先后 (L1 vs L1+L2), 个别词碰巧配了 sort_order 也不降级 (拍板⑥精确化)
         SkillCandidateSelector withPriority = new SkillCandidateSelector(5, 10,

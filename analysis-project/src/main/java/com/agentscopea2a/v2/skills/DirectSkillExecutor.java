@@ -238,6 +238,23 @@ public class DirectSkillExecutor {
         return this;
     }
 
+    /** S-9 合并配置面共享服务 (拍板 C1 单一数据源双消费方): setter 注入避免动 5 个构造器
+     *  重载与全部测试调用点; 生产经 V2DimensionConfig 装配同一 bean。 */
+    private volatile S9ShapeConfigService s9ShapeConfigService;
+
+    /** S-9 注入开关 (NG-19: flag OFF = 行为与现状逐字节一致, 注入随路由灰度默认关)。 */
+    private volatile boolean s9InjectionEnabled = false;
+
+    public DirectSkillExecutor setS9ShapeConfigService(S9ShapeConfigService service) {
+        this.s9ShapeConfigService = service;
+        return this;
+    }
+
+    public DirectSkillExecutor setS9InjectionEnabled(boolean enabled) {
+        this.s9InjectionEnabled = enabled;
+        return this;
+    }
+
     /** Layer 1 标准化「维度+指标」提取体: 固定 schema 全键输出, 空数组 = 问题未提及。
      *  extraDimensions = 动态维度键 (dimension_key_config 词表命中, §9), 仅当前问题提取。
      *  perNo = 统一认证号 (人员台账维度方案 §3.4): "我"→ChatRequest.userId, 人名→Q2 解析;
@@ -398,6 +415,12 @@ public class DirectSkillExecutor {
      *  "perNo@person:张三", 补参轮按序号/部门/统一认证号匹配。 */
     static final String PERSON_MARKER_PREFIX = "perNo@person:";
 
+    /** S-9 跨轮信号载体 (拍板③ {词,轴,值}): 加工词命中记录, 随缺参/歧义反问 pending 快照走,
+     *  补参轮重建时并入注入 (consumePending ∪ 并入)。count = 词后紧跟的数量修饰 (默认 1);
+     *  轴信息经 binding 现查 (配置可能已改, 不快照轴)。 */
+    public record S9ShapeSignal(String word, String shapeType, int count) {
+    }
+
     /** 缺参反问 pending (方案 §4.1): key=userId:conversationId, TTL 5min, 取值时惰性清理。
      *  包私有便于单测构造过期条目。pendingAnchors 非空 = 歧义反问 (missingKeys[0] 形如
      *  "timeRange@AMBIGUOUS:..."), 保存原始锚点列表, 补参轮把歧义锚点原位替换成确定性锚点。
@@ -408,7 +431,20 @@ public class DirectSkillExecutor {
                              List<String> missingKeys, long createdAt,
                              List<String> pendingAnchors,
                              List<com.agentscopea2a.v2.dimension.PersonLedgerRepository.PersonIdentity>
-                                     pendingCandidates) {
+                                     pendingCandidates,
+                             List<S9ShapeSignal> integrationSignals) {
+
+        /** Legacy 9-arg shape (无 S-9 信号): 追问层反问等存量 put 站点 (Router 豁免轨, 拍板③)。 */
+        PendingDirectExec(String skillName, String scriptId,
+                          Map<String, String> mapping, List<ParamSpec> schema,
+                          Map<String, Object> filledParams,
+                          List<String> missingKeys, long createdAt,
+                          List<String> pendingAnchors,
+                          List<com.agentscopea2a.v2.dimension.PersonLedgerRepository.PersonIdentity>
+                                  pendingCandidates) {
+            this(skillName, scriptId, mapping, schema, filledParams, missingKeys, createdAt,
+                    pendingAnchors, pendingCandidates, List.of());
+        }
 
         /** Legacy 8-arg shape (无候选清单): 时间歧义/缺参补参场景，答复轮回退 resolveName。 */
         PendingDirectExec(String skillName, String scriptId,
@@ -424,9 +460,10 @@ public class DirectSkillExecutor {
     private PendingDirectExec pendingOf(String skillName, String scriptId,
                                         Map<String, String> mapping, List<ParamSpec> schema,
                                         Map<String, Object> filledParams,
-                                        List<String> missingKeys) {
+                                        List<String> missingKeys,
+                                        List<S9ShapeSignal> integrationSignals) {
         return new PendingDirectExec(skillName, scriptId, mapping, schema, filledParams, missingKeys,
-                System.currentTimeMillis(), null);
+                System.currentTimeMillis(), null, null, integrationSignals);
     }
 
     private final java.util.concurrent.ConcurrentHashMap<String, PendingDirectExec> pending =
@@ -440,6 +477,47 @@ public class DirectSkillExecutor {
             confirmedPersons = new java.util.concurrent.ConcurrentHashMap<>();
 
     static final long PENDING_TTL_MS = 5 * 60 * 1000L;
+
+    /**
+     * A 点 Pending 只读 peek（Doc 2 §33 1A-2 审计补充项，§10.4）：仅判「有效补参 pending
+     * 是否在期」——consumePending 在 planAll 最前破坏性消费、pending map 为 private，
+     * A 点预检（Router 放行判定）必须走本访问器，不得借道消费路径。只读：不消费、
+     * 不惰性清理（过期条目由消费路径清理）、不重建。
+     */
+    public boolean hasActivePending(String userId, String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return false;
+        }
+        PendingDirectExec p = pending.get(sessionKey(userId, conversationId));
+        return p != null && System.currentTimeMillis() - p.createdAt() <= PENDING_TTL_MS;
+    }
+
+    /** B 点 schema 供给 (§10.4 / IN-6 / R-IN-2): params_schema 只读访问器, Router 不解析
+     *  JSON (单一真相源仍在直接执行轨); 查询失败/脚本无 schema → empty (Router 按
+     *  UNCERTAIN fail-closed 处理, 不当作「无参数」简单票)。 */
+    public java.util.Optional<List<com.agentscopea2a.v2.router.ParamInfo>> paramsSchemaFor(String scriptId) {
+        if (scriptId == null || scriptId.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        try {
+            var entry = scriptRegistryMapper.selectByScriptId(scriptId);
+            if (entry == null || entry.getParamsSchema() == null || entry.getParamsSchema().isBlank()) {
+                return java.util.Optional.empty();
+            }
+            List<ParamSpec> schema = parseSchema(entry.getParamsSchema());
+            return java.util.Optional.of(schema.stream()
+                    .map(s -> new com.agentscopea2a.v2.router.ParamInfo(s.name(), s.required(), s.type()))
+                    .toList());
+        } catch (Exception e) {
+            log.warn("DirectSkillExecutor: paramsSchemaFor {} failed: {}", scriptId, e.getMessage());
+            return java.util.Optional.empty();
+        }
+    }
+
+    /** B 点 flags (§10.4): 多执行 / 产品线展开开关只读暴露, Router F-2 判定消费。 */
+    public boolean isMultiExecEnabled() {
+        return multiExecEnabled;
+    }
 
     private static String sessionKey(String userId, String conversationId) {
         return (userId == null || userId.isBlank() ? "__anon__" : userId) + ":" + conversationId;
@@ -456,17 +534,24 @@ public class DirectSkillExecutor {
     static final int RESULT_DIGEST_MAX_LENGTH = 2000;
 
     /**
-     * 上次直接执行快照: plan() 返回可执行计划时记录 question/skill/params;
-     * runDirectExecution 成功后 {@link #recordResult} 回填 resultDigest 并刷新 createdAt。
+     * 上次直接执行快照: 规划期 {@code recordLastExec} 写入 Candidate 域 ({@link #candidateExec})、
+     * runDirectExecution 成功后 {@link #recordResult} 才提交 Committed 域 ({@link #lastExec})。
+     * §5.9 Candidate/Committed 生命周期隔离 (1A-7)：规划生成 ≠ 执行成功，Yield/失败/Probe
+     * 轮的候选不得覆盖、不得被下一轮继承为成功历史。
      */
     public record LastDirectExec(String question, String skillName, String scriptId,
                                  Map<String, Object> params, String resultDigest, long createdAt) {}
 
+    /** Committed 域：仅接受 {@link #recordResult} 提交的实际成功执行结果（§5.9 不变量 3/12）。 */
     private final java.util.concurrent.ConcurrentHashMap<String, LastDirectExec> lastExecStore =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** 查询口 (visibility filter / context hook 消费): TTL 过期返回 null 并惰性清理;
-     *  conversationId 为空 → null (与 pending 同规则)。 */
+    /** Candidate 域：planAll 规划期写入（digest 恒 null）；提交/覆盖前与 Committed 完全隔离。 */
+    private final java.util.concurrent.ConcurrentHashMap<String, LastDirectExec> candidateExecStore =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Committed 域查询口 (visibility filter / context hook / 追问规划预览消费): TTL 过期
+     *  返回 null 并惰性清理; conversationId 为空 → null (与 pending 同规则)。 */
     public LastDirectExec lastExec(String userId, String conversationId) {
         if (conversationId == null || conversationId.isBlank()) {
             return null;
@@ -483,6 +568,24 @@ public class DirectSkillExecutor {
         return snapshot;
     }
 
+    /** Candidate 域只读访问器 (§5.9 1A-7 隔离断言/WP-5 状态指纹夹具消费): 非破坏 peek,
+     *  TTL 过期惰性清理。Candidate 不参与成功历史继承，消费方必须走 {@link #lastExec}。 */
+    public LastDirectExec candidateExec(String userId, String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return null;
+        }
+        String key = sessionKey(userId, conversationId);
+        LastDirectExec candidate = candidateExecStore.get(key);
+        if (candidate == null) {
+            return null;
+        }
+        if (System.currentTimeMillis() - candidate.createdAt() > LAST_EXEC_TTL_MS) {
+            candidateExecStore.remove(key, candidate);
+            return null;
+        }
+        return candidate;
+    }
+
     private void recordLastExec(String question, String userId, String conversationId,
                                 String skillName, String scriptId, Map<String, Object> params) {
         if (conversationId == null || conversationId.isBlank()) {
@@ -493,14 +596,17 @@ public class DirectSkillExecutor {
 
     private void recordLastExec(String sessionKey, String question,
                                 String skillName, String scriptId, Map<String, Object> params) {
-        lastExecStore.put(sessionKey,
+        // §5.9: 规划期只构造候选，禁止覆盖 Committed 成功历史 (状态表 Yield/失败行「保留」)
+        candidateExecStore.put(sessionKey,
                 new LastDirectExec(question, skillName, scriptId,
                         params == null ? Map.of() : java.util.Collections.unmodifiableMap(
                                 new LinkedHashMap<>(params)),
                         null, System.currentTimeMillis()));
     }
 
-    /** runDirectExecution 成功后回填 stdout 摘要并刷新 TTL (§3.1 记录时机第 2 步)。无快照则 no-op。 */
+    /** runDirectExecution 成功后提交 Candidate → Committed 并回填 stdout 摘要 (§3.1 记录时机第 2 步)。
+     *  无本轮候选时回退为对既有 Committed 的 digest 回填（与实际执行结果绑定，§5.9 不变量 12）；
+     *  两者皆无则 no-op。 */
     public void recordResult(String userId, String conversationId, String stdout) {
         recordResult(userId, conversationId, null, stdout);
     }
@@ -508,10 +614,26 @@ public class DirectSkillExecutor {
     /** 多执行轮 skill-aware 回填 (拍板⑤): 仅当快照 skill 与回填来源一致才更新 —— 防
      *  失败尾段把先前成功脚本的 stdout 错挂到最后执行的 skill 上。skillName null = 不校验 (旧语义)。 */
     public void recordResult(String userId, String conversationId, String skillName, String stdout) {
+        // WP-4 Probe 域标记守卫 (Doc 2 §16): SKIP 类写点 (正式执行历史) 在 Probe 域
+        // 统一跳过 (NG-28/ISO-5/ISO-10), 禁止逐点散写 if-probe
+        if (com.agentscopea2a.v2.probe.ProbeDomainMarkers.isActive()) {
+            return;
+        }
         if (conversationId == null || conversationId.isBlank()) {
             return;
         }
         String key = sessionKey(userId, conversationId);
+        LastDirectExec candidate = candidateExecStore.get(key);
+        if (candidate != null) {
+            if (skillName != null && !skillName.equals(candidate.skillName())) {
+                return;
+            }
+            lastExecStore.put(key, new LastDirectExec(candidate.question(), candidate.skillName(),
+                    candidate.scriptId(), candidate.params(), truncateDigest(stdout),
+                    System.currentTimeMillis()));
+            candidateExecStore.remove(key, candidate);
+            return;
+        }
         LastDirectExec current = lastExecStore.get(key);
         if (current == null) {
             return;
@@ -567,18 +689,31 @@ public class DirectSkillExecutor {
      */
     public List<DirectExecutionPlan> planAll(String question, String userId,
                                              DimensionState previousState, String conversationId) {
+        return planAllOutcome(question, userId, previousState, conversationId).plans();
+    }
+
+    /**
+     * planAll 判定 + 只读快照载体 (Doc 2 §33 1A-2, 拍板②a/PO-1): Plan 集合语义与
+     * {@link #planAll} 完全一致（本方法为唯一判定体，planAll 仅解包兼容旧调用点），
+     * 附带当轮 {@link SkillCandidateSelection} 只读快照（单一真相源，Router B 点对账
+     * 不重算，防两处跑同一 selector 规则漂移判定不一致）与 PlanOrigin 显式标记
+     * （由本方法代码分支直接产生，禁文本推断）。
+     * Router 挂接缝（v1 :499 / v2 :461，Doc 2 §10.4）改调本方法。
+     */
+    public DirectPlanningOutcome planAllOutcome(String question, String userId,
+                                                DimensionState previousState, String conversationId) {
         if (!enabled || question == null || question.isBlank()) {
-            return List.of();
+            return DirectPlanningOutcome.empty();
         }
         if (conversationId != null) {
             DirectExecutionPlan resumed = consumePending(question, userId, previousState, conversationId);
             if (resumed != null) {
-                return List.of(resumed);
+                return new DirectPlanningOutcome(List.of(resumed), null, PlanOrigin.PENDING_CONTINUATION);
             }
         }
         List<SkillRoutingMetadata> active = metadataRepository.findActive();
         if (active.isEmpty()) {
-            return List.of();
+            return DirectPlanningOutcome.empty();
         }
         SkillCandidateSelection selection = candidateSelector.selectFromMetadata(active, question);
         if (selection.skillNames().isEmpty()) {
@@ -589,10 +724,10 @@ public class DirectSkillExecutor {
                 DirectExecutionPlan followup =
                         planFollowupDirect(question, userId, previousState, conversationId, active);
                 if (followup != null) {
-                    return List.of(followup);
+                    return new DirectPlanningOutcome(List.of(followup), selection, PlanOrigin.LEGACY_FOLLOWUP);
                 }
             }
-            return List.of();
+            return new DirectPlanningOutcome(List.of(), selection, PlanOrigin.NEW_REQUEST);
         }
         // domain 让位 (2026/10/28, docs/202610/domain_tags命中优先于直接执行重排序方案.md §3.2):
         // 问题命中任一 active skill 的 domain_tags → LLM 运行领域 skill (漏斗第 2 层),
@@ -601,7 +736,7 @@ public class DirectSkillExecutor {
         // 补参轮 pending 消费在方法最前, 不受本判定影响 (拍板④)。G2: 多执行在整体让位之后。
         if (!selection.explicitNameMatched() && hitsAnyDomainTag(active, question)) {
             log.info("DirectSkillExecutor: question hits a domain tag, direct execution yields to LLM (domain skill)");
-            return List.of();
+            return new DirectPlanningOutcome(List.of(), selection, PlanOrigin.NEW_REQUEST);
         }
         // 检索旁路 (2026/10/27 重排序, docs/202610/直接执行优先于旁路词重排序方案.md §3.3①):
         // 旁路词命中时仅当 top-1 非层级轨才放弃短路; 层级轨 top-1 (L1/L2/L3 AND 命中) =
@@ -611,7 +746,7 @@ public class DirectSkillExecutor {
         if (bypassKeywordServiceProvider != null) {
             SkillBypassKeywordService bypass = bypassKeywordServiceProvider.getIfAvailable();
             if (bypass != null && bypass.bypassed(question) && !selection.topFromLevelTrack()) {
-                return List.of();
+                return new DirectPlanningOutcome(List.of(), selection, PlanOrigin.NEW_REQUEST);
             }
         }
         // 拍板口径: 候选非空即执行 top-1
@@ -620,16 +755,50 @@ public class DirectSkillExecutor {
             List<DirectExecutionPlan> multi = planMulti(selection, active, question, userId,
                     previousState, conversationId, topName);
             if (multi != null) {
-                return multi;
+                return new DirectPlanningOutcome(multi, selection, PlanOrigin.NEW_REQUEST);
             }
         }
         DirectExecutionPlan single = planSingle(selection, active, question, userId, previousState,
                 conversationId, topName);
-        return single == null ? List.of() : List.of(single);
+        return single == null
+                ? new DirectPlanningOutcome(List.of(), selection, PlanOrigin.NEW_REQUEST)
+                : new DirectPlanningOutcome(List.of(single), selection, PlanOrigin.NEW_REQUEST);
     }
 
     /** planMulti 内部排序载体: plan + 该 skill 命中词最早提及位置 (§4.2)。 */
     private record MultiPlan(DirectExecutionPlan plan, int mentionPos) {}
+
+    /** PlanOrigin 显式标记 (Doc 2 IN-4/PO-1): 由 planAllOutcome 代码分支直接产生, 禁文本推断。 */
+    public enum PlanOrigin {
+        /** 常规新请求轮（含让位空返回——空列表由调用方落穿既有兜底）。 */
+        NEW_REQUEST,
+        /** 缺参/歧义补参轮：pending 在 planAll 最前被消费重建。 */
+        PENDING_CONTINUATION,
+        /** 追问层接管的旧语义追问轮（§7.5 R1 放行域）。 */
+        LEGACY_FOLLOWUP
+    }
+
+    /**
+     * planAllOutcome 返回载体（拍板②a）：Plan 本体零改动，附带只读 selection 快照与
+     * PlanOrigin。plans 为空 = 不短路落穿 LLM（既有语义）；selection 可为 null
+     * （PENDING_CONTINUATION 轮无 selection——Router 对该 origin 豁免，无需快照）。
+     */
+    public record DirectPlanningOutcome(List<DirectExecutionPlan> plans,
+                                        SkillCandidateSelection selection,
+                                        PlanOrigin origin) {
+
+        public DirectPlanningOutcome {
+            plans = plans == null ? List.of() : List.copyOf(plans);
+        }
+
+        public static DirectPlanningOutcome empty() {
+            return new DirectPlanningOutcome(List.of(), null, PlanOrigin.NEW_REQUEST);
+        }
+
+        public boolean isEmpty() {
+            return plans.isEmpty();
+        }
+    }
 
     /** script_registry params_schema 解析结果 (mapping 查询同源兜底口径)。 */
     private record SchemaInfo(List<ParamSpec> schema, List<String> required) {}
@@ -733,6 +902,8 @@ public class DirectSkillExecutor {
         base = applyReanchorSuppression(base, question, personScan, truthScan);
 
         // ── extraction 级反问信号: 整轮反问, pending 挂 top-1, 维持单 plan 语义 (§4.4) ──
+        // S-9 加工信号扫描 (拍板③): top-1 反问 pending 快照用; per-skill 注入信号在循环内另扫
+        List<S9ShapeSignal> topS9Signals = scanS9Signals(question, topName);
         List<String> trAnchors = base.extraDimensions()
                 .getOrDefault(TimeRangeResolver.RESERVED_KEY, List.of());
         String ambiguous = firstAmbiguousAnchor(trAnchors);
@@ -748,7 +919,7 @@ public class DirectSkillExecutor {
                         withTimeRangeAnchors(base, kept));
                 pending.put(key, new PendingDirectExec(topName, top.scriptId(), topMapping, topSchema.schema(),
                         preParams, List.of(TimeRangeResolver.RESERVED_KEY + "@" + ambiguous),
-                        System.currentTimeMillis(), trAnchors));
+                        System.currentTimeMillis(), trAnchors, null, topS9Signals));
                 log.info("DirectSkillExecutor: skill {} 时间锚点歧义 {} → 反问 (pending {})",
                         topName, ambiguous, key);
                 return List.of(new DirectExecutionPlan(base, topName, top.scriptId(), preParams,
@@ -765,7 +936,7 @@ public class DirectSkillExecutor {
                 Map<String, Object> preParams = buildParams(topMapping, topSchema.schema(), base);
                 pending.put(key, new PendingDirectExec(topName, top.scriptId(), topMapping, topSchema.schema(),
                         preParams, List.of(PERSON_MARKER_PREFIX + personScan.ambiguousName()),
-                        System.currentTimeMillis(), null, personScan.candidates()));
+                        System.currentTimeMillis(), null, personScan.candidates(), topS9Signals));
                 log.info("DirectSkillExecutor: skill {} 人名 {} 重名 {} 选 → 反问 (pending {})",
                         topName, personScan.ambiguousName(), personScan.candidates().size(), key);
                 return List.of(new DirectExecutionPlan(base, topName, top.scriptId(), preParams,
@@ -799,6 +970,7 @@ public class DirectSkillExecutor {
                 log.info("DirectSkillExecutor: multi-exec skip {} (param_mapping 空/非法)", name);
                 continue;
             }
+            List<S9ShapeSignal> s9Signals = scanS9Signals(question, name);
             SchemaInfo schemaInfo = schemaFor(meta.scriptId());
             List<ParamSpec> schema = schemaInfo.schema();
             List<String> required = schemaInfo.required();
@@ -826,6 +998,8 @@ public class DirectSkillExecutor {
             params = applyDistributionDrillDown(params, mapping, schema, extraction, question);
             // 产品线×统计组下钻展开 (2026/11/19 方案 §4.3): 必须在分布下钻之后
             params = expandProductLineToGroups(params, mapping, schema, required, extraction);
+            // S-9 加工信号注入 (拍板①): drillDown 同构位置, per-skill binding 门控
+            params = applyS9Injection(params, schema, s9Signals, name);
             // 缺必填判定 per-skill (§4.4 拍板方案B): 齐参执行, 缺参不执行、混排末尾反问;
             // 语义未知 (不在 mapping 内) 或无会话键 → 该候选出局 (单 plan 语义是回退 LLM, 多执行轮让位其余候选)
             List<String> missingDims = new ArrayList<>();
@@ -854,7 +1028,8 @@ public class DirectSkillExecutor {
                 // pending 单槽: 挂提及序第一个缺参 skill, 补参轮按旧单 plan 语义执行 (拍板①)
                 if (!pendingAssigned) {
                     String key = sessionKey(userId, conversationId);
-                    pending.put(key, pendingOf(name, meta.scriptId(), mapping, schema, params, missingDims));
+                    pending.put(key, pendingOf(name, meta.scriptId(), mapping, schema, params, missingDims,
+                            s9Signals));
                     pendingAssigned = true;
                     log.info("DirectSkillExecutor: multi-exec 缺参 skill {} 挂 pending {} (缺 {})",
                             name, key, missingDims);
@@ -935,6 +1110,10 @@ public class DirectSkillExecutor {
             log.warn("DirectSkillExecutor: 查 script_registry 失败 scriptId={}: {}", top.scriptId(), e.getMessage());
         }
 
+        // S-9 加工信号扫描 (拍板①③): 注入与反问 pending 快照共用一份 (词命中与 extraction 无关,
+        // schema 块后一次扫描); 信号载体随所有 pending.put 站点走
+        List<S9ShapeSignal> s9Signals = scanS9Signals(question, topName);
+
         // 维度值台账真值校验方案 §4.5: B① 正向扫描/B③ 终局校验/互斥裁决最先做 ——
         // 垃圾值在此拦下 (反问优于查空集), R1 注入/R2 显式提及在干净值上判定
         LedgerTruthScan truthScan = applyLedgerTruthScan(extraction, question);
@@ -973,7 +1152,7 @@ public class DirectSkillExecutor {
                         withTimeRangeAnchors(extraction, kept));
                 pending.put(key, new PendingDirectExec(topName, top.scriptId(), mapping, schema, preParams,
                         List.of(TimeRangeResolver.RESERVED_KEY + "@" + ambiguous),
-                        System.currentTimeMillis(), trAnchors));
+                        System.currentTimeMillis(), trAnchors, null, s9Signals));
                 log.info("DirectSkillExecutor: skill {} 时间锚点歧义 {} → 反问 (pending {})",
                         topName, ambiguous, key);
                 return new DirectExecutionPlan(extraction, topName, top.scriptId(), preParams,
@@ -993,7 +1172,7 @@ public class DirectSkillExecutor {
                 Map<String, Object> preParams = buildParams(mapping, schema, extraction);
                 pending.put(key, new PendingDirectExec(topName, top.scriptId(), mapping, schema,
                         preParams, List.of(PERSON_MARKER_PREFIX + personScan.ambiguousName()),
-                        System.currentTimeMillis(), null, personScan.candidates()));
+                        System.currentTimeMillis(), null, personScan.candidates(), s9Signals));
                 log.info("DirectSkillExecutor: skill {} 人名 {} 重名 {} 选 → 反问 (pending {})",
                         topName, personScan.ambiguousName(), personScan.candidates().size(), key);
                 return new DirectExecutionPlan(extraction, topName, top.scriptId(), preParams,
@@ -1031,6 +1210,8 @@ public class DirectSkillExecutor {
         params = applyDistributionDrillDown(params, mapping, schema, extraction, question);
         // 产品线×统计组下钻展开 (2026/11/19 方案 §4.3): 必须在分布下钻之后
         params = expandProductLineToGroups(params, mapping, schema, required, extraction);
+        // S-9 加工信号注入 (拍板①): drillDown 同构位置, Router 禁改 Plan (§10.4)
+        params = applyS9Injection(params, schema, s9Signals, topName);
         // 必填缺失分两类 (2026/10/15 缺参反问方案): 在 param_mapping 内 (有维度语义) →
         // 反问补参; 不在 mapping 内 (语义未知) 或调用方未传会话键 → 维持回退 LLM
         List<String> missingKeys = new ArrayList<>();
@@ -1050,7 +1231,8 @@ public class DirectSkillExecutor {
         }
         if (!missingKeys.isEmpty()) {
             String key = sessionKey(userId, conversationId);
-            pending.put(key, pendingOf(topName, top.scriptId(), mapping, schema, params, missingKeys));
+            pending.put(key, pendingOf(topName, top.scriptId(), mapping, schema, params, missingKeys,
+                    s9Signals));
             log.info("DirectSkillExecutor: skill {} 缺必填维度 {} → 反问补参 (pending {})",
                     topName, missingKeys, key);
             return new DirectExecutionPlan(extraction, topName, top.scriptId(), params,
@@ -1300,7 +1482,7 @@ public class DirectSkillExecutor {
         if (!missingKeys.isEmpty()) {
             String key = sessionKey(userId, conversationId);
             pending.put(key, pendingOf(last.skillName(), top.scriptId(), mapping, schema,
-                    merged, missingKeys));
+                    merged, missingKeys, List.of()));
             log.info("DirectSkillExecutor: 追问层 skill {} 缺必填维度 {} → 反问补参 (pending {})",
                     last.skillName(), missingKeys, key);
             return new DirectExecutionPlan(extraction, last.skillName(), top.scriptId(), merged,
@@ -1708,6 +1890,11 @@ public class DirectSkillExecutor {
         return this;
     }
 
+    /** PL-8 F-ND 禁折叠仲裁读取口 (Doc 2 §3.4; Router 只读, 开关 null 不可达——boolean 恒有值)。 */
+    public boolean isProductLineGroupExpandEnabled() {
+        return productLineGroupExpandEnabled;
+    }
+
     /** 产品线×统计组下钻展开 (2026/11/19 方案 §4.2): 产品线有具体值且粒度参数值为组级形态词
      *  (dimension=统计组 / drillDown=组维度) 时, 查台账 Q9 把部门×产品线下全部统计组展开进
      *  group 参数, 并移除粒度参数与 productLine 参数 (§1.2: productLine/dimension 应为空)。
@@ -2057,6 +2244,128 @@ public class DirectSkillExecutor {
                 extraction.perRole(), extraction.metrics(), extraction.matchedSkill(), extra);
     }
 
+    // ==================== S-9 加工信号注入 (Doc 2 §2.2/§10.4, 拍板①③④) ====================
+
+    /**
+     * 本轮问句的 S-9 加工信号扫描 (注入开关关 / 服务未装配 → 空表, NG-19 逐字节一致)。
+     * 只收 binding 声明 supported 的信号 (未声明 = 无注入点, Router 侧 CF-2 另行判 PARTIAL);
+     * 词表为 normalized 形态, 问句统一 SkillTermMatcher.normalize 后 indexOf 匹配。
+     */
+    private List<S9ShapeSignal> scanS9Signals(String question, String skillName) {
+        S9ShapeConfigService svc = s9ShapeConfigService;
+        if (!s9InjectionEnabled || svc == null || question == null || question.isBlank()) {
+            return List.of();
+        }
+        try {
+            String nq = SkillTermMatcher.normalize(question);
+            if (nq.isBlank()) {
+                return List.of();
+            }
+            List<S9ShapeSignal> out = new ArrayList<>();
+            for (com.agentscopea2a.v2.router.S9Lexicon.Word w : svc.words()) {
+                int idx = nq.indexOf(w.term());
+                if (idx < 0) {
+                    continue;
+                }
+                java.util.Optional<com.agentscopea2a.v2.router.S9Lexicon.Binding> b =
+                        svc.binding(skillName, w.shapeType());
+                if (b.isEmpty() || !b.get().supported()) {
+                    continue;
+                }
+                out.add(new S9ShapeSignal(w.term(), w.shapeType().name(),
+                        deriveS9Count(nq, idx + w.term().length())));
+            }
+            return out;
+        } catch (Exception e) {
+            log.warn("DirectSkillExecutor: S-9 信号扫描失败 (fail-open 不注入): {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 词后数量修饰解析 (拍板④值推导): 阿拉伯数字 / 中文数字 (一两二...十), 无 → 默认 1
+     * (「缺陷密度最高的部门」= Top1)。允许中间隔「的/之/前」等虚词 (「排名前5」→ 5)。
+     */
+    static int deriveS9Count(String normalizedQuestion, int fromIdx) {
+        String rest = normalizedQuestion.substring(Math.min(fromIdx, normalizedQuestion.length()));
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^[\\s的之前]*([0-9]{1,3}|[一两二三四五六七八九十])").matcher(rest);
+        if (m.find()) {
+            String g = m.group(1);
+            if (g != null && g.matches("[0-9]{1,3}")) {
+                try {
+                    return Integer.parseInt(g);
+                } catch (NumberFormatException ignored) {
+                    // 1-3 位数字理论不可达, 保底默认 1
+                }
+            } else if (g != null && !g.isEmpty()) {
+                Integer cn = cnDigit(g.charAt(0));
+                if (cn != null) {
+                    return cn;
+                }
+            }
+        }
+        return 1;
+    }
+
+    private static Integer cnDigit(char c) {
+        return switch (c) {
+            case '一' -> 1;
+            case '两', '二' -> 2;
+            case '三' -> 3;
+            case '四' -> 4;
+            case '五' -> 5;
+            case '六' -> 6;
+            case '七' -> 7;
+            case '八' -> 8;
+            case '九' -> 9;
+            case '十' -> 10;
+            default -> null;
+        };
+    }
+
+    /**
+     * S-9 信号注入 (拍板①: 注入归属 param assembly, drillDown 同构位置): 信号命中且
+     * binding 声明 supported 时, 值参数缺值则填 count (类型经 shapeValue 保形, number→数值/
+     * array→List); 轴参数不注入 (mapping 循环从 extraction 填); 已有值不覆盖;
+     * params_schema 白名单外不传 (同 buildParams 口径)。Router 禁改 Plan (§10.4)。
+     */
+    private Map<String, Object> applyS9Injection(Map<String, Object> params, List<ParamSpec> schema,
+                                                 List<S9ShapeSignal> signals, String skillName) {
+        S9ShapeConfigService svc = s9ShapeConfigService;
+        if (!s9InjectionEnabled || svc == null || params == null
+                || signals == null || signals.isEmpty()) {
+            return params;
+        }
+        for (S9ShapeSignal sig : signals) {
+            com.agentscopea2a.v2.router.ShapeType st;
+            try {
+                st = com.agentscopea2a.v2.router.ShapeType.valueOf(sig.shapeType());
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            java.util.Optional<com.agentscopea2a.v2.router.S9Lexicon.Binding> b =
+                    svc.binding(skillName, st);
+            if (b.isEmpty() || !b.get().supported()) {
+                continue;
+            }
+            String vp = b.get().valueParam();
+            if (vp == null || vp.isBlank() || params.containsKey(vp)) {
+                continue;
+            }
+            if (schema != null && schema.stream().noneMatch(s -> vp.equals(s.name()))) {
+                log.info("DirectSkillExecutor: S-9 信号 {} 值参数 {} 不在 params_schema 白名单, 不注入",
+                        sig.word(), vp);
+                continue;
+            }
+            Object value = shapeValue(vp, schema, List.of(String.valueOf(sig.count())));
+            params.put(vp, value);
+            log.info("DirectSkillExecutor: S-9 注入 {}={} (word={} shape={} skill={})",
+                    vp, value, sig.word(), sig.shapeType(), skillName);
+        }
+        return params;
+    }
+
     /**
      * 补参轮: 消费 pending, 用本轮回答解析第一个缺失维度键的值 (previewState 只读 + 词表扫描,
      * 别名/同义词都在这层消化)。解析不出 → 丢弃 pending 返回 null (口径 4: 用户可能问了别的事);
@@ -2104,6 +2413,8 @@ public class DirectSkillExecutor {
         List<String> remaining = p.missingKeys().subList(1, p.missingKeys().size());
         if (remaining.isEmpty()) {
             pending.remove(key, p);
+            // S-9 跨轮信号注入 (拍板③): 原轮扫描的加工信号随 pending 快照走, 补齐重建时并入
+            params = applyS9Injection(params, p.schema(), p.integrationSignals(), p.skillName());
             // 产品线×统计组下钻展开 (2026/11/19 方案 §4.3): 部门等必填补齐后重算
             // (required 传 null 不再约束); 主/次触发都不满足则原参数返回
             params = expandProductLineToGroups(params, p.mapping(), p.schema(), null, extraction);
@@ -2113,7 +2424,8 @@ public class DirectSkillExecutor {
             return new DirectExecutionPlan(extraction, p.skillName(), p.scriptId(), params);
         }
         pending.put(key, new PendingDirectExec(p.skillName(), p.scriptId(), p.mapping(), p.schema(),
-                params, List.copyOf(remaining), System.currentTimeMillis(), null));
+                params, List.copyOf(remaining), System.currentTimeMillis(), null,
+                null, p.integrationSignals()));
         log.info("DirectSkillExecutor: 补参 {} 已填, 继续反问 {}", missingKey, remaining.get(0));
         return new DirectExecutionPlan(extraction, p.skillName(), p.scriptId(), params,
                 List.of(labelFor(remaining.get(0))));
@@ -2158,6 +2470,8 @@ public class DirectSkillExecutor {
                 params.put(e.getKey(), shapeValue(e.getKey(), p.schema(), values));
             }
         }
+        // S-9 跨轮信号注入 (拍板③): 歧义补参轮同样并入原轮加工信号
+        params = applyS9Injection(params, p.schema(), p.integrationSignals(), p.skillName());
         log.info("DirectSkillExecutor: 歧义 {} → {} (pending {}), plan hit skill={} scriptId={} params={}",
                 ambiguous, resolved, key, p.skillName(), p.scriptId(), params);
         recordLastExec(key, question, p.skillName(), p.scriptId(), params);
@@ -2520,6 +2834,8 @@ public class DirectSkillExecutor {
         }
         Map<String, List<String>> merged = new LinkedHashMap<>();
         Map<String, Boolean> scanHit = new LinkedHashMap<>();
+        List<String> deptExtracted = extraction.deptName() == null
+                ? List.of() : extraction.deptName();
         for (String key : TRUTH_MUTEX_PRIORITY) {
             Set<String> truthSet = truthSetFor(resolver, key);
             List<String> current = valuesOf(extraction, key);
@@ -2543,11 +2859,47 @@ public class DirectSkillExecutor {
                 }
             }
             List<String> scanned = resolver.scanTruthValues(question, truthSet);
+            // 2026/12/01 回归实证: 组真值域混有部门级台账值时, 扫描会把部门轴本轮已
+            // 提取的部门名补进 peer 轴 (「杭州开发四部银企产品线」→ groupName=
+            // [杭州开发四部,银企产品线]), 6 字部门值翻转互斥裁决(最长者胜)误杀产品线。
+            // 部门轴已消费该提及 → 扫描还有其他命中时消解部门同名值; dept-only 问法
+            // 保留旧口径 (混合粒度台账下防必填 stat_group 退化反问)。
+            boolean hasNonDeptScan = scanned.stream().anyMatch(v ->
+                    deptExtracted.stream().noneMatch(d -> d.equalsIgnoreCase(v)));
             List<String> scannedKept = new ArrayList<>();
             for (String v : scanned) {
                 // 2026-11-11 拍板: 扫描值是同键既有提取值的真子串 → 消解不加
                 // (「F-DTX-OPS」文句中, 台账值 F-DTX 的子串命中被 F-DTX-OPS 吸收)
                 if (validated.stream().anyMatch(u -> isProperSubstringCI(v, u))) {
+                    continue;
+                }
+                if (hasNonDeptScan && deptExtracted.stream().anyMatch(d -> d.equalsIgnoreCase(v))) {
+                    log.info("DirectSkillExecutor: Ledger truth scan dropped key={} value={} "
+                            + "(部门轴本轮已提取, 消解防互斥误杀)", key, v);
+                    continue;
+                }
+                // 2026/12/02 跨键同名消解: 词表「银企组=银企产品线」型配置把标准值带进组
+                // 真值域, 而同一字符串也是产品线轴标准值 —— 原文命中的是产品线形态, 组轴
+                // 不再认领 (仅「银企组」alias 轨才识别为统计组)。先处理的键按互斥优先序
+                // (productLine>groupName>appName) 先占, 后续键的扫描命中被消解。
+                boolean claimed = false;
+                for (String otherKey : TRUTH_MUTEX_PRIORITY) {
+                    if (otherKey.equals(key)) {
+                        continue;
+                    }
+                    List<String> claimedValues = new ArrayList<>(valuesOf(extraction, otherKey));
+                    List<String> mergedOther = merged.get(otherKey);
+                    if (mergedOther != null) {
+                        claimedValues.addAll(mergedOther);
+                    }
+                    if (claimedValues.stream().anyMatch(u -> u.equalsIgnoreCase(v))) {
+                        claimed = true;
+                        break;
+                    }
+                }
+                if (claimed) {
+                    log.info("DirectSkillExecutor: Ledger truth scan dropped key={} value={} "
+                            + "(已被其他互斥轴认领, 跨键消解)", key, v);
                     continue;
                 }
                 scannedKept.add(v);
