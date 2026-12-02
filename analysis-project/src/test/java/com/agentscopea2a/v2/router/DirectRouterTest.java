@@ -50,6 +50,11 @@ class DirectRouterTest {
         return new DirectRouter(new DimensionSpanScanner(() -> List.of(), () -> null, 60_000L), lex);
     }
 
+    private static DirectRouter routerDemote(S9Lexicon lex) {
+        return new DirectRouter(new DimensionSpanScanner(() -> List.of(), () -> null, 60_000L),
+                lex, null, false, null, true);
+    }
+
     private static SkillCandidateSelection selection(List<String> skills,
                                                      List<SkillCandidateSelection.LevelTrackHit> hits,
                                                      List<String> keywords) {
@@ -205,6 +210,53 @@ class DirectRouterTest {
         RouterDecision d = router(lexicon(Map.of())).decide(in);
         assertEquals(RouteCode.PROBE_THEN_AGENT, d.code());
         assertEquals(CoverageState.PARTIAL, d.coverage().state());
+        assertTrue(d.reasonCodes().contains("SIGNAL_OUT_OF_DIRECT_COVERAGE"));
+    }
+
+    @Test
+    void legacyMixDemotedToAuditShouldAdmitFastPathWhenFlagOn() {
+        // 2026/12/02 门2 收窄拍板：存量轨候选在场但指标完整承载 → 不否决，直执放行；
+        // F2 第 3 项 PASS 且 basis 带降级审计说明
+        SkillCandidateSelection sel = selection(
+                List.of("缺陷密度skill", "存量轨skill"),
+                List.of(hit("缺陷密度skill", List.of("缺陷密度"))), List.of("缺陷密度"));
+        DirectPlanningOutcome outcome = new DirectPlanningOutcome(
+                List.of(plan(extraction(List.of("杭州开发一部"), List.of(), List.of(),
+                                List.of(), List.of("11月版本"), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1",
+                        Map.of("version", "11月版本", "dept", "杭州开发一部"))),
+                sel, PlanOrigin.NEW_REQUEST);
+        DirectRouter.BPointInput in = new DirectRouter.BPointInput(
+                "11月版本杭州开发一部的缺陷密度", outcome, true, true,
+                baselineSchema(), domain("缺陷密度"), () -> Optional.empty());
+        RouterDecision d = routerDemote(lexicon(Map.of())).decide(in);
+        assertEquals(RouteCode.DIRECT_FAST_PATH, d.code());
+        assertFalse(d.reasonCodes().contains("SIGNAL_OUT_OF_DIRECT_COVERAGE"));
+        RouterDecision.F2Item item3 = d.f2Items().stream()
+                .filter(i -> i.index() == 3).findFirst().orElseThrow();
+        assertEquals(TriState.PASS, item3.state());
+        assertTrue(item3.basis().contains("存量轨skill"),
+                "降级 basis 应带存量轨候选名: " + item3.basis());
+        assertTrue(item3.basis().contains("demoted to audit"));
+    }
+
+    @Test
+    void legacyMixShouldStillProbeWhenFlagOff() {
+        // 开关 OFF = 行为与现状一致：存量轨混入照旧否决转 Probe
+        SkillCandidateSelection sel = selection(
+                List.of("缺陷密度skill", "存量轨skill"),
+                List.of(hit("缺陷密度skill", List.of("缺陷密度"))), List.of("缺陷密度"));
+        DirectPlanningOutcome outcome = new DirectPlanningOutcome(
+                List.of(plan(extraction(List.of("杭州开发一部"), List.of(), List.of(),
+                                List.of(), List.of("11月版本"), List.of("缺陷密度"), Map.of()),
+                        "缺陷密度skill", "s1",
+                        Map.of("version", "11月版本", "dept", "杭州开发一部"))),
+                sel, PlanOrigin.NEW_REQUEST);
+        DirectRouter.BPointInput in = new DirectRouter.BPointInput(
+                "11月版本杭州开发一部的缺陷密度", outcome, true, true,
+                baselineSchema(), domain("缺陷密度"), () -> Optional.empty());
+        RouterDecision d = router(lexicon(Map.of())).decide(in);
+        assertEquals(RouteCode.PROBE_THEN_AGENT, d.code());
         assertTrue(d.reasonCodes().contains("SIGNAL_OUT_OF_DIRECT_COVERAGE"));
     }
 

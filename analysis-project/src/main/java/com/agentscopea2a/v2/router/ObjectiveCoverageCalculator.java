@@ -2,6 +2,8 @@ package com.agentscopea2a.v2.router;
 
 import com.agentscopea2a.v2.skills.DirectSkillExecutor.DirectExecutionPlan;
 import com.agentscopea2a.v2.skills.SkillCandidateSelection;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -46,6 +48,23 @@ import java.util.Set;
  * 无承载 → MULTI_METRIC_PARTIAL_COVERAGE（PARTIAL），非 INVOCATION_PLAN_MISMATCH。
  */
 public class ObjectiveCoverageCalculator {
+
+    private static final Logger log = LoggerFactory.getLogger(ObjectiveCoverageCalculator.class);
+
+    /**
+     * 门2 存量轨混入收窄开关（2026/12/02 拍板，默认 OFF 行为不变）：存量轨候选在场但
+     * 层级轨 direct plan 已完整承载全部指标信号时降级为审计记录不否决，对齐 G6 拍板①
+     * 「存量轨剔除不阻断」；OFF = 任何存量轨混入照旧 SIGNAL_OUT_OF_DIRECT_COVERAGE。
+     */
+    private final boolean legacyDemoteOnCarryEnabled;
+
+    public ObjectiveCoverageCalculator() {
+        this(false);
+    }
+
+    public ObjectiveCoverageCalculator(boolean legacyDemoteOnCarryEnabled) {
+        this.legacyDemoteOnCarryEnabled = legacyDemoteOnCarryEnabled;
+    }
 
     /** 对账输入（Router B 点组装；全部只读）。 */
     public record EvalInput(RequestShape shape,
@@ -122,6 +141,9 @@ public class ObjectiveCoverageCalculator {
         }
 
         // 门 2：存量轨混入（仅关键词、无层级关键词 = 需 LLM 执行轨；与 F-2 第 3 项同构）
+        // 收窄（2026/12/02 拍板，对齐 G6 拍板①「存量轨剔除不阻断」）：存量轨候选在场
+        // 但 direct plan 已完整承载全部指标信号时，legacy 候选是冗余信号而非缺口，
+        // 降级为审计记录不否决；未完整承载时保持原否决（legacy 候选可能是真正承载者）
         SkillCandidateSelection selection = in.selection();
         if (selection != null && !selection.explicitNameMatched()) {
             Set<String> tracked = new HashSet<>();
@@ -135,20 +157,23 @@ public class ObjectiveCoverageCalculator {
                 }
             }
             if (!legacy.isEmpty()) {
-                gaps.add(new CoverageGap("SIGNAL_OUT_OF_DIRECT_COVERAGE",
-                        "legacy-track candidates mixed in (keyword-only, LLM execution required): "
-                                + legacy));
-                return;
+                Set<String> carried = carriedMetricTerms(plans);
+                boolean fullyCarried = metrics.stream().allMatch(m -> carried.contains(m.term()));
+                if (legacyDemoteOnCarryEnabled && fullyCarried) {
+                    log.info("coverage audit: legacy-track candidates {} present but metric "
+                                    + "signals {} fully carried by direct plans, demoted (no veto)",
+                            legacy, metrics.stream().map(MetricSignal::term).toList());
+                } else {
+                    gaps.add(new CoverageGap("SIGNAL_OUT_OF_DIRECT_COVERAGE",
+                            "legacy-track candidates mixed in (keyword-only, LLM execution required): "
+                                    + legacy));
+                    return;
+                }
             }
         }
 
         // 门 1：指标承载——每个请求侧指标词必须有 Plan 条目承载（extraction.metrics 同源数据）
-        Set<String> carried = new HashSet<>();
-        for (DirectExecutionPlan plan : plans) {
-            if (plan.extraction() != null && plan.extraction().metrics() != null) {
-                carried.addAll(plan.extraction().metrics());
-            }
-        }
+        Set<String> carried = carriedMetricTerms(plans);
         List<String> uncarried = new ArrayList<>();
         for (MetricSignal m : metrics) {
             if (!carried.contains(m.term())) {
@@ -160,6 +185,17 @@ public class ObjectiveCoverageCalculator {
                     "metric(s) not carried by any plan entry" + (in.multiExecEnabled() ? ""
                             : " (multi-exec disabled, top-1 entry only)") + ": " + uncarried));
         }
+    }
+
+    /** Plan 条目承载的指标词集（extraction.metrics 同源数据）。 */
+    private static Set<String> carriedMetricTerms(List<DirectExecutionPlan> plans) {
+        Set<String> carried = new HashSet<>();
+        for (DirectExecutionPlan plan : plans) {
+            if (plan.extraction() != null && plan.extraction().metrics() != null) {
+                carried.addAll(plan.extraction().metrics());
+            }
+        }
+        return carried;
     }
 
     // -------------------------------------------------------------- Step 2

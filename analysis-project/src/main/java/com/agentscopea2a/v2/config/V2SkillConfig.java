@@ -281,14 +281,15 @@ public class V2SkillConfig {
             com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService,
             org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider,
             org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.ResidualStripConfigRepository> residualStripRepoProvider,
-            @Value("${harness.a2a.router.variant-span-consume.enabled:false}") boolean variantSpanConsumeEnabled) {
+            @Value("${harness.a2a.router.variant-span-consume.enabled:false}") boolean variantSpanConsumeEnabled,
+            @Value("${harness.a2a.router.legacy-mix-demote-on-carry.enabled:false}") boolean legacyMixDemoteOnCarryEnabled) {
         com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository repo =
                 dimensionKeyRepoProvider.getIfAvailable();
         com.agentscopea2a.v2.dimension.ResidualStripConfigRepository stripRepo =
                 residualStripRepoProvider.getIfAvailable();
         return new com.agentscopea2a.v2.router.DirectRouter(dimensionSpanScanner, s9ShapeConfigService,
                 repo == null ? null : repo::findAllEnabled, variantSpanConsumeEnabled,
-                stripRepo == null ? null : stripRepo::loadStripWords);
+                stripRepo == null ? null : stripRepo::loadStripWords, legacyMixDemoteOnCarryEnabled);
     }
 
     /** F-0 覆盖域词表 (I-2 禁硬编码): S-4 skill 层级关键词 ∪ S-3 tool 目录标签。 */

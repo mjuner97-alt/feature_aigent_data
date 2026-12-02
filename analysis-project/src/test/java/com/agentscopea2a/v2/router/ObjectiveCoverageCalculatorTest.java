@@ -91,6 +91,13 @@ class ObjectiveCoverageCalculatorTest {
                 shape, plans, selection, true, true, schema, lex));
     }
 
+    private static ObjectiveCoverage evalDemote(RequestShape shape, List<DirectExecutionPlan> plans,
+                                                SkillCandidateSelection selection,
+                                                SchemaProvider schema, S9Lexicon lex) {
+        return new ObjectiveCoverageCalculator(true).evaluate(new ObjectiveCoverageCalculator.EvalInput(
+                shape, plans, selection, true, true, schema, lex));
+    }
+
     // ------------------------------------------------------------ 四态基准
 
     @Test
@@ -161,6 +168,46 @@ class ObjectiveCoverageCalculatorTest {
                 List.of("缺陷密度"), false);
         ObjectiveCoverage cov = eval(completeShape(),
                 List.of(plan("s1", Map.of("version", "11月版本", "group", "国库组"), extraction(List.of("缺陷密度"), Map.of()))),
+                sel,
+                schema("s1", new ParamInfo("version", true, "string")),
+                lexicon(Map.of()));
+        assertEquals(CoverageState.PARTIAL, cov.state());
+        assertEquals("SIGNAL_OUT_OF_DIRECT_COVERAGE", cov.gaps().get(0).code());
+    }
+
+    @Test
+    void legacyTrackMixingDemotedWhenFullyCarriedAndFlagOn() {
+        // 2026/12/02 收窄拍板：存量轨候选在场但指标已被 direct plan 完整承载 → 降级不否决
+        SkillCandidateSelection sel = selection(List.of("缺陷密度skill", "存量轨skill"),
+                List.of(hit("缺陷密度skill", List.of("缺陷密度"))),
+                List.of("缺陷密度"), false);
+        ObjectiveCoverage cov = evalDemote(completeShape(),
+                List.of(plan("s1", Map.of("version", "11月版本", "group", "国库组"),
+                        extraction(List.of("缺陷密度"), Map.of()))),
+                sel,
+                schema("s1", new ParamInfo("version", true, "string"),
+                        new ParamInfo("group", true, "string")),
+                lexicon(Map.of()));
+        assertEquals(CoverageState.COMPLETE, cov.state());
+        assertTrue(cov.gaps().isEmpty());
+    }
+
+    @Test
+    void legacyTrackMixingStillVetoedWhenMetricUncarriedEvenFlagOn() {
+        // 收窄边界：指标未完整承载时保持原否决（legacy 候选可能是真正承载者）
+        RequestShape shape = new RequestShape("q",
+                new RequestObjectives(
+                        List.of(new MetricSignal("缺陷密度", "缺陷密度skill", 0),
+                                new MetricSignal("未闭环问题", "存量轨skill", 5)),
+                        List.of()),
+                MetricShape.MULTI_METRIC_PARTIAL, RelationshipShape.A_SINGLE_DIMENSION,
+                List.of(), false, false, null, false, null);
+        SkillCandidateSelection sel = selection(List.of("缺陷密度skill", "存量轨skill"),
+                List.of(hit("缺陷密度skill", List.of("缺陷密度"))),
+                List.of("缺陷密度"), false);
+        ObjectiveCoverage cov = evalDemote(shape,
+                List.of(plan("s1", Map.of("version", "11月版本", "group", "国库组"),
+                        extraction(List.of("缺陷密度"), Map.of()))),
                 sel,
                 schema("s1", new ParamInfo("version", true, "string")),
                 lexicon(Map.of()));

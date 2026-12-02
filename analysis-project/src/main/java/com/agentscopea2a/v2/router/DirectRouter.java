@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -49,7 +50,7 @@ public class DirectRouter {
 
     private final ShapeExtractor shapeExtractor;
     private final S9Lexicon s9Lexicon;
-    private final ObjectiveCoverageCalculator coverageCalculator = new ObjectiveCoverageCalculator();
+    private final ObjectiveCoverageCalculator coverageCalculator;
 
     /**
      * @param spanScanner 实体/时间 span 基建（与直接执行轨同一坐标体系）
@@ -70,7 +71,7 @@ public class DirectRouter {
     public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
                         Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
                         boolean variantSpanConsumeEnabled) {
-        this(spanScanner, s9Lexicon, dimensionKeySupplier, variantSpanConsumeEnabled, null);
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, variantSpanConsumeEnabled, null, false);
     }
 
     /** @param genericStripTermsSupplier 残留门通用排除词（管理页配置；null = 无） */
@@ -78,9 +79,20 @@ public class DirectRouter {
                         Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
                         boolean variantSpanConsumeEnabled,
                         Supplier<List<String>> genericStripTermsSupplier) {
+        this(spanScanner, s9Lexicon, dimensionKeySupplier, variantSpanConsumeEnabled,
+                genericStripTermsSupplier, false);
+    }
+
+    /** @param legacyDemoteOnCarryEnabled 门2 存量轨混入收窄开关（2026/12/02 拍板，false = 行为不变） */
+    public DirectRouter(DimensionSpanScanner spanScanner, S9Lexicon s9Lexicon,
+                        Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+                        boolean variantSpanConsumeEnabled,
+                        Supplier<List<String>> genericStripTermsSupplier,
+                        boolean legacyDemoteOnCarryEnabled) {
         this.s9Lexicon = s9Lexicon;
         this.shapeExtractor = new ShapeExtractor(spanScanner, s9Lexicon, dimensionKeySupplier,
                 variantSpanConsumeEnabled, genericStripTermsSupplier);
+        this.coverageCalculator = new ObjectiveCoverageCalculator(legacyDemoteOnCarryEnabled);
     }
 
     /** B 点主输入（全部只读事实；归一化文本为 span 坐标基准）。 */
@@ -217,6 +229,28 @@ public class DirectRouter {
     private record F0Outcome(ObjectiveCoverage coverage, TriState state) {
     }
 
+    /**
+     * 存量轨候选名（与 ObjectiveCoverageCalculator 门2 同一 diff 逻辑）：selection 中
+     * 不在层级轨命中集里的候选；显式点名轮恒空（点名不判混入）。
+     */
+    private static List<String> legacyCandidateNames(
+            com.agentscopea2a.v2.skills.SkillCandidateSelection selection) {
+        if (selection == null || selection.explicitNameMatched()) {
+            return List.of();
+        }
+        Set<String> tracked = new HashSet<>();
+        for (var hit : selection.levelTrackHits()) {
+            tracked.add(hit.skillName());
+        }
+        List<String> legacy = new ArrayList<>();
+        for (String name : selection.skillNames()) {
+            if (!tracked.contains(name)) {
+                legacy.add(name);
+            }
+        }
+        return legacy;
+    }
+
     // ------------------------------------------------------------- F-2
 
     /** F-2 十项准入（CF-1 三态；判定依据仅 IN-1~IN-6 + PL 仲裁结果）。 */
@@ -245,15 +279,21 @@ public class DirectRouter {
                 objectivesClear ? TriState.PASS : TriState.FAIL,
                 "metrics=" + shape.objectives().metrics().size()
                         + " integrations=" + shape.objectives().integrations().size()));
-        // 3 提取稳定（四分支；与 Step 1 门同构，读同一缺口集，Router 不重跑 selector）
+        // 3 提取稳定（五分支；与 Step 1 门同构，读同一缺口集，Router 不重跑 selector）
         TriState i3;
         String basis3;
+        List<String> legacyNames = legacyCandidateNames(selection);
         if (selection == null) {
             i3 = TriState.UNRESOLVED;
             basis3 = "selection snapshot unavailable (metadata row missing)";
         } else if (legacyMixed) {
             i3 = TriState.FAIL;
             basis3 = "legacy-track candidate mixed in (LLM execution track required)";
+        } else if (!legacyNames.isEmpty()) {
+            // 门2 收窄降级路径：缺口未产出但存量轨候选在场 = 指标已被 direct plan 完整承载
+            i3 = TriState.PASS;
+            basis3 = "legacy-track candidates " + legacyNames
+                    + " demoted to audit (metric signals fully carried by direct plans)";
         } else if (metricUncovered) {
             i3 = TriState.FAIL;
             basis3 = "metric(s) not covered by level-track keywords";
@@ -262,6 +302,7 @@ public class DirectRouter {
             basis3 = "level-track hits cover all metric signals";
         }
         items.add(new RouterDecision.F2Item(3, "指标与维度提取稳定", i3, basis3));
+
         // 4 Coverage=COMPLETE
         items.add(new RouterDecision.F2Item(4, "当前 Direct Plan 可完整覆盖",
                 cov.state() == CoverageState.COMPLETE ? TriState.PASS : TriState.FAIL,
