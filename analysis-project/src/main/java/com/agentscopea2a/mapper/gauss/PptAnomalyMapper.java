@@ -272,7 +272,7 @@ public interface PptAnomalyMapper {
     FeedbackNote previousFeedback(@Param("id") long id);
 
     record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String title, String chapter,
-                            String department, String userId, String explanation, LocalDateTime createdAt) {}
+                            String department, String explanation, LocalDateTime createdAt, String handlerFeedback) {}
     List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("keyword") String keyword,
                                                    @Param("source") Long source);
     /** 读取指定事项最新提交的一次反馈。 */

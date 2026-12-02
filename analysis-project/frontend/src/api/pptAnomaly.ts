@@ -293,7 +293,8 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   const query = new URLSearchParams();
   if (shared) query.set('shared', 'true');
   else if (handler !== undefined) query.set('handler', handler);
-  const suffix = query.size ? `?${query}` : '';
+  const queryString = query.toString();
+  const suffix = queryString ? `?${queryString}` : '';
   return parse<{ current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
     await fetch(`${base}/findings/${findingId}/feedback-history${suffix}`, { headers: headers(), signal }),
   );
@@ -304,20 +305,21 @@ export async function feedbackEdits(findingId: number) {
 }
 
 export interface PptFeedbackReuseOption {
-  authorName: string | null;
+  position: number;
+  explanation: string;
   source: {
-    findingId: number; versionId: number; versionNo: number; pageNo: number; title: string | null;
-    chapter: string | null; department: string; userId: string; explanation: string; createdAt: string;
+    findingId: number; versionNo: number | null; pageNo: number; title: string | null;
+    chapter: string | null; department: string | null;
   };
 }
 
-export async function feedbackReuseOptions(findingId: number, keyword: string | undefined, signal: AbortSignal) {
-  const query = keyword === undefined ? '' : `?${new URLSearchParams({ keyword })}`;
+export async function feedbackReuseOptions(findingId: number, keyword: string, signal: AbortSignal) {
+  const query = new URLSearchParams();
+  query.set('keyword', keyword);
   return parse<PptFeedbackReuseOption[]>(
-    await fetch(`${base}/findings/${findingId}/feedback-reuse${query}`, { headers: headers(), signal }),
+    await fetch(`${base}/findings/${findingId}/feedback-reuse?${query.toString()}`, { headers: headers(), signal }),
   );
 }
-
 export function feedbackReusePreviewUrl(findingId: number, sourceId: number) {
   return `${base}/findings/${findingId}/feedback-reuse/${sourceId}/preview`;
 }

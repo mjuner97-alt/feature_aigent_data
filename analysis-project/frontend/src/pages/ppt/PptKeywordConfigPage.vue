@@ -4,7 +4,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
+import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, PptApiError, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
 import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
 import { Clock, Document, Download, Plus, Search, UploadFilled, User } from '@element-plus/icons-vue';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -352,7 +352,7 @@ async function request(path: string, init?: RequestInit) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw Object.assign(new Error(error.message || `请求失败（${response.status}）`), { status: response.status });
+    throw new PptApiError(response.status, error.message || `请求失败（${response.status}）`);
   }
   return response;
 }
@@ -721,6 +721,10 @@ async function save() {
     ElMessage.success('已保存');
     await load();
   } catch (error) {
+    if (isTitle && error instanceof PptApiError && error.status === 409 && error.message === '已有相同的页面标题') {
+      ElMessage.warning('存在相同的页面标题');
+      return;
+    }
     ElMessage.error(String(error));
   } finally {
     saving.value = false;
@@ -781,15 +785,16 @@ async function showMaterialTypeInUse(name: string) {
       <el-tabs v-model="active">
         <el-tab-pane v-for="item in visibleTabs" :key="item.key" :name="item.key" :label="item.label" />
       </el-tabs>
+      <div v-if="active === 'department' || active === 'feedback-supervisors'" class="department-routing-note">
+        <el-icon aria-hidden="true"><User /></el-icon>
+        <p v-if="active === 'feedback-supervisors'">在「部门配置」启用“关键字经办人”开关后，会优先按照关键字经办人进行分解；“关键字经办人”开关关闭或找不到关键字经办人的情况下，分解到具体的标题经办人。</p>
+        <p v-else>在「部门配置」启用关键字经办人后，识别会合并命中关键字的指定经办人。开关关闭或命中词没有可用经办人时，使用标题下该部门的默认经办人。</p>
+      </div>
       <!-- 督办关系增减可能改变当前账号的可维护部门。 -->
       <PptReportNotificationConfig v-if="active === 'report-notification'" v-model:material-type="materialTypeFilter" />
       <PptFeedbackSupervisorConfig v-else-if="active === 'feedback-supervisors'" v-model:material-type="materialTypeFilter"
         :can-manage-all-configurations="canManageAllConfigurations" @changed="loadPermissions" />
       <el-config-provider v-else size="small">
-        <div v-if="active === 'department'" class="department-routing-note">
-          <el-icon aria-hidden="true"><User /></el-icon>
-          <p>在「部门配置」启用关键字经办人后，识别会合并命中关键字的指定经办人。开关关闭或命中词没有可用经办人时，使用标题下该部门的默认经办人。</p>
-        </div>
         <form class="config-filters" @submit.prevent="search">
           <PptListFilterBar>
             <el-input v-model="keyword" class="ppt-filter-search" :prefix-icon="Search" clearable aria-label="搜索配置"

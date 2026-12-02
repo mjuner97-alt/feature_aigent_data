@@ -248,7 +248,6 @@ onMounted(load);
 <template>
   <section v-loading="loading" class="supervisor-settings">
     <PptListFilterBar>
-      <template #leading><p class="supervisor-note">待反馈通知和逾期提醒邮件会抄送组织督办人。</p></template>
       <el-select v-model="typeFilter" filterable clearable aria-label="筛选材料类型"
         placeholder="全部材料类型" class="ppt-filter-select" :disabled="loading || !!loadError">
         <el-option v-for="name in typeOptions" :key="name" :label="name" :value="name" />
@@ -350,7 +349,6 @@ onMounted(load);
 
 <style scoped>
 .supervisor-settings { display: grid; gap: 14px; }
-.supervisor-note { margin: 0; }
 .unavailable-action { color: #64748b; }
 .supervisor-actions, .supervisor-people { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .supervisor-actions :deep(.el-button) { margin: 0; }

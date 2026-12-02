@@ -59,7 +59,7 @@ function addRule() {
     </div>
     <div v-if="state === 'ready' && rules.length" class="inline-rule-list">
       <div v-for="(rule, index) in rules" :key="index" class="inline-rule-item">
-        <el-tag size="small" effect="plain">{{ rule.ruleType === 'CHAPTER' ? '章节编号' : '关键字' }}</el-tag>
+        <el-tag class="inline-rule-type" effect="plain">{{ rule.ruleType === 'CHAPTER' ? '章节编号' : '关键字' }}</el-tag>
         <el-input v-if="!readonly" v-model="rule.ruleValue" aria-label="规则值" maxlength="512" />
         <span v-else class="inline-rule-value">{{ rule.ruleValue }}</span>
         <span v-if="!rule.enabled" class="inline-rule-disabled">已停用</span>
@@ -79,8 +79,15 @@ function addRule() {
 .inline-rule-add { display: grid; grid-template-columns: 118px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .inline-rule-list { display: grid; gap: 6px; margin-top: 10px; max-height: 180px; overflow-y: auto; }
 .inline-rule-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 34px; padding: 5px 8px; border: 1px solid #e7ecf4; border-radius: 7px; background: #f8faff; }
-.inline-rule-value { flex: 1; min-width: 0; overflow-wrap: anywhere; color: #2f405e; }
-.inline-rule-item :deep(.el-input) { flex: 1 1 120px; min-width: 85px; }
+.inline-rule-type {
+  --el-tag-font-size: var(--el-font-size-base);
+  --el-tag-border-radius: 8px;
+  align-self: stretch;
+  height: auto;
+  min-height: 24px;
+}
+.inline-rule-value { flex: 1; min-width: 0; overflow-wrap: anywhere; color: #2f405e; font-size: var(--el-font-size-base); }
+.inline-rule-item :deep(.el-input) { flex: 1; min-width: 85px; }
 .inline-rule-disabled { color: #7b8799; font-size: 12px; }
 .inline-rule-empty { margin-top: 10px; padding: 8px 12px; border: 1px dashed #d8e0ed; border-radius: 8px; color: #64748b; font-size: 12px; text-align: center; background: #fbfcfe; }
 @media (max-width: 400px) {

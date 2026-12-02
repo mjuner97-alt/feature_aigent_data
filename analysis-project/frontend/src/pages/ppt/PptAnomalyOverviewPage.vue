@@ -65,14 +65,14 @@ function feedbackEditors(id: number) {
   const handlerIds = handlers.length ? handlers.map(handler => handler.userId) : [''];
   const slots = directory.value?.feedbackEditors?.[id] ?? handlerIds
     .map(handler => ({ handler, historical: false, shared: false }));
-  return slots.map(slot => {
+  return slots.filter(slot => !slot.historical).map(slot => {
     const name = handlers.find(handler => handler.userId === slot.handler)?.name;
     return {
       ...slot,
       // 共享历史栏和未分派填写栏都可能传空账号，必须用不同键区分。
       key: JSON.stringify([id, slot.shared ? null : slot.handler]),
-      label: slot.historical ? '历史反馈' : handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
-      showAccount: !slot.historical && handlers.length > 1 && !!name && name !== slot.handler,
+      label: handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
+      showAccount: handlers.length > 1 && !!name && name !== slot.handler,
     };
   });
 }
@@ -97,8 +97,7 @@ let notificationRequestId = 0;
 const saveError = ref('');
 const hasDrafts = computed(() => drafts.value.size > 0);
 const feedbackChanges = computed(() => records.value.filter(item => item.editable).flatMap(item =>
-  feedbackEditors(item.id).flatMap(({ handler, key, historical }) => {
-    if (historical) return [];
+  feedbackEditors(item.id).flatMap(({ handler, key }) => {
     const draft = drafts.value.get(key);
     return draft && !conflicts.value.has(key) ? [{ item, handler, key, ...draft }] : [];
   }),
@@ -624,7 +623,7 @@ onMounted(async () => {
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly || editor.historical" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
+              :read-only="readOnly" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
               @draft="setDraft(editor.key, $event)" @save="submitFeedback(editor.key)"
               @review-conflict="historyDialog = { findingId: item.id, editor }" />
           </section>

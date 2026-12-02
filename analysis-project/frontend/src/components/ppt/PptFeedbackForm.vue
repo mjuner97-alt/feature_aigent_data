@@ -5,7 +5,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import type { PptFinding } from '../../types/pptAnomaly';
 import {
   feedbackHistory, feedbackAttachmentUrl, feedbackReuseAttachmentUrl, toPptTitleDetails,
-  type FeedbackNote, type PptFeedbackReuseOption, type PptTitleDetail,
+  type PptFeedbackReuseOption, type PptTitleDetail,
 } from '../../api/pptAnomaly';
 import { cleanFeedbackHtml, decodeFeedback, encodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
 import PptFeedbackReuseDialog from './PptFeedbackReuseDialog.vue';
@@ -41,6 +41,7 @@ const reuseApplying = ref(false);
 const reuseError = ref('');
 let reuseRequest: AbortController | undefined;
 const maxBytes = 16 * 1024;
+const maxImages = 3;
 const tablePicker = ref(false);
 const editing = ref(false);
 const editorDisabled = computed(() => !editing.value || props.saving || loadingFeedback.value || loadFailed.value);
@@ -97,11 +98,11 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
     baseRevision.value = history.baseRevision;
     details.value = toPptTitleDetails(history.detailLinks ?? []);
     hadCurrent.value = !!history.current;
-    const note: FeedbackNote | null = history.current ?? history.previous;
+    const note = history.current;
     if (!note) return;
     const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name));
-    // 上一版的参考反馈单独回显，只把本次已有的可编辑反馈载入输入框。
-    if (!element || !history.current) {
+    // 当前分栏只显示已保存的反馈，上一版反馈通过复用入口读取。
+    if (!element) {
       displayedFeedback.value = feedback;
       return;
     }
@@ -133,8 +134,7 @@ function feedbackFragment(feedback: ReturnType<typeof unpackFeedback>, attachmen
 }
 
 /** 进入编辑时才把已有图片转换为可提交的草稿附件。 */
-async function editableFeedback(feedback: ReturnType<typeof unpackFeedback>, attachmentUrl: (name: string) => string, signal: AbortSignal) {
-  const content = feedbackFragment(feedback, attachmentUrl);
+async function editableFeedback(content: DocumentFragment, signal: AbortSignal) {
   const elements = Array.from(content.querySelectorAll('img'));
   const urls = [...new Set(elements.map(image => image.src))];
   const blobs = await Promise.all(urls.map(async url => {
@@ -170,18 +170,35 @@ function closeReuse() {
   reuseApplying.value = false;
 }
 
-async function usePreviousFeedback(option: PptFeedbackReuseOption) {
+async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
   const element = editor.value;
-  if (!element || editorDisabled.value || reuseApplying.value) return;
+  if (!options.length || !element || editorDisabled.value || reuseApplying.value) return;
   const findingId = props.finding.id;
   const controller = new AbortController();
   reuseRequest = controller;
   reuseApplying.value = true;
   reuseError.value = '';
-  const attachmentUrl = (name: string) => feedbackReuseAttachmentUrl(findingId, option.source.findingId, name);
   try {
-    const note = unpackFeedback(option.source.explanation, attachmentUrl);
-    const content = await editableFeedback(note, attachmentUrl, controller.signal);
+    const content = document.createDocumentFragment();
+    for (const [index, option] of options.entries()) {
+      const attachmentUrl = (name: string) => feedbackReuseAttachmentUrl(findingId, option.source.findingId, name);
+      const entry = document.createElement('div');
+      entry.append(feedbackFragment(unpackFeedback(option.explanation, attachmentUrl), attachmentUrl));
+      const number = document.createTextNode(`${index + 1}. `);
+      const first = entry.firstChild;
+      if (first instanceof HTMLElement && (first.tagName === 'P' || first.tagName === 'DIV')) {
+        first.prepend(number);
+      } else {
+        entry.prepend(number);
+      }
+      content.append(entry);
+    }
+    const imageUrls = new Set(Array.from(content.querySelectorAll('img'), image => image.src));
+    if (imageUrls.size > maxImages) {
+      reuseError.value = '所选反馈的截图超过 3 张，请减少选择后重试。';
+      return;
+    }
+    await editableFeedback(content, controller.signal);
     if (controller.signal.aborted) return;
     if (editorDisabled.value || editor.value !== element || props.finding.id !== findingId) {
       reuseError.value = '当前反馈状态已变化，请重新打开后带入。';
@@ -212,7 +229,8 @@ async function startEditing() {
     loadingFeedback.value = true;
     error.value = '';
     try {
-      const content = await editableFeedback(currentFeedback, name => feedbackAttachmentUrl(findingId, name), controller.signal);
+      const content = feedbackFragment(currentFeedback, name => feedbackAttachmentUrl(findingId, name));
+      await editableFeedback(content, controller.signal);
       if (controller.signal.aborted) return;
       element.replaceChildren(content);
     } catch {
@@ -338,7 +356,7 @@ function addFiles(incoming: File[]) {
     error.value = '图片为空或超过 2 MB，请重新截图或压缩图片。';
     return;
   }
-  if (existing.size + incoming.length > 3) {
+  if (existing.size + incoming.length > maxImages) {
     error.value = '每项反馈最多添加 3 张图片，请先移除已有图片。';
     return;
   }

@@ -241,6 +241,7 @@ public class PptFeedbackNotifier {
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
                     to, "METRIC", cc);
+            if (!automaticNotificationsEnabled(notice.versionId())) return;
             try {
                 sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
             } catch (RuntimeException e) {

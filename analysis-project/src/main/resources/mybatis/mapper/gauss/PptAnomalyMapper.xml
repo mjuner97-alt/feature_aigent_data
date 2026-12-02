@@ -264,7 +264,10 @@
                n.previous_department,n.previous_handlers
         FROM digital_qa_ppt_assignment_notice n
         JOIN digital_qa_ppt_finding f ON f.id=n.finding_id
+        JOIN digital_qa_ppt_material_version v ON v.id=n.version_id
+        <include refid="feedbackReminderSettingsJoin"/>
         WHERE n.status IN ('PENDING','FAILED')
+          AND <include refid="notificationEnabled"/>
           AND (n.attempted_at IS NULL OR n.attempted_at &lt; CURRENT_TIMESTAMP - INTERVAL '1 minute')
         ORDER BY n.created_at LIMIT 100
     </select>
@@ -809,7 +812,7 @@
             ORDER BY prior.version_no DESC LIMIT 1
         )
         SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.title, p.chapter,
-               t.department_key AS department, r.user_id, r.explanation, r.created_at
+               t.department_key AS department, r.explanation, r.created_at, r.handler_feedback
         FROM previous_version pv
         JOIN digital_qa_ppt_finding p ON p.version_id=pv.id AND p.status IN ('CONFIRMED','ADJUSTED')
         JOIN digital_qa_ppt_slide s ON s.id=p.slide_id

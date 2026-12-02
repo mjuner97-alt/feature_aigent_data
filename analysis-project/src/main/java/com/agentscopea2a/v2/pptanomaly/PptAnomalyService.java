@@ -983,16 +983,32 @@ public class PptAnomalyService {
     public record FeedbackEdit(long id, String changedBy, LocalDateTime changedAt,
                                PptAnomalyMapper.FeedbackNote before, PptAnomalyMapper.FeedbackNote after) {}
 
-    public record FeedbackReuseOption(PptAnomalyMapper.FeedbackReuseRow source, String authorName) {}
+    public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String title,
+                                      String chapter, String department) {}
+
+    public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation) {}
 
     public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
+        var options = new ArrayList<FeedbackReuseOption>();
         var rows = persistence.feedbackReuseCandidates(findingId, keyword == null ? null : keyword.strip(), null);
-        var authors = ledgerPeople(rows.stream().map(PptAnomalyMapper.FeedbackReuseRow::userId).toList());
-        return rows.stream().map(row -> {
-            var author = row.userId() == null ? null : authors.get(row.userId().strip());
-            return new FeedbackReuseOption(row, author == null ? null : author.name());
-        }).toList();
+        for (var row : rows) {
+            var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
+                    row.title(), row.chapter(), row.department());
+            addFeedbackReuseOptions(options, source, feedbackReuseExplanations(row));
+        }
+        return options;
+    }
+
+    private static void addFeedbackReuseOptions(List<FeedbackReuseOption> options, FeedbackReuseSource source,
+                                                List<String> explanations) {
+        for (int position = 0; position < explanations.size(); position++) {
+            options.add(new FeedbackReuseOption(source, position, explanations.get(position)));
+        }
+    }
+
+    private List<String> feedbackReuseExplanations(PptAnomalyMapper.FeedbackReuseRow row) {
+        return orderedFeedback(feedbackLayout.slots(row.handlerFeedback(), row.explanation(), List.of()));
     }
 
     public Resource feedbackReusePreview(long findingId, long sourceId, String userId) {
@@ -1001,8 +1017,9 @@ public class PptAnomalyService {
     }
 
     public Resource feedbackReuseAttachment(long findingId, long sourceId, String name, String userId) {
-        var source = requireFeedbackReuseSource(findingId, sourceId, userId);
-        return referencedFeedbackFile(name, feedbackFiles(source.explanation()).contains(name));
+        var explanations = feedbackReuseExplanations(requireFeedbackReuseSource(findingId, sourceId, userId));
+        boolean referenced = explanations.stream().anyMatch(explanation -> feedbackFiles(explanation).contains(name));
+        return referencedFeedbackFile(name, referenced);
     }
 
     private PptAnomalyMapper.FeedbackReuseRow requireFeedbackReuseSource(long findingId, long sourceId, String userId) {
