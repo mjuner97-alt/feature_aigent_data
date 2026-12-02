@@ -551,10 +551,6 @@ onMounted(async () => {
       <div class="page-actions">
         <el-button v-if="canManage && linkedDepartment && directory && !readOnly && !error" type="primary"
           :disabled="loading || saving" @click="addingFinding = true">新增事项</el-button>
-        <el-button v-if="!readOnly" type="primary" :loading="saving"
-          :disabled="loading" @click="submitFeedback()">
-          提交反馈{{ feedbackChanges.length ? `（${feedbackChanges.length} 项）` : '' }}
-        </el-button>
         <el-button v-if="findings.length && notifyDepartments.length && !readOnly && !error" :disabled="loading || notifying"
           :loading="notifyLoading" @click="openNotification">通知</el-button>
         <el-button v-if="findings.length && !error" :disabled="loading" :loading="exporting"
