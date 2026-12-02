@@ -716,9 +716,10 @@ public class PptAnomalyService {
         configTypes.save("report-notification", department, membership);
     }
 
-    public record AssignmentOptions(List<PptAnomalyMapper.PageAssignment> pages, List<String> departments) {}
+    public record AssignmentOptions(List<PptAnomalyMapper.PageAssignment> pages, List<String> departments,
+                                    Map<Integer, String> originalTitles) {}
 
-    public AssignmentOptions assignmentOptions(long versionId) {
+    public AssignmentOptions assignmentOptions(long versionId, boolean includeOriginalTitles) {
         var departments = new java.util.TreeSet<String>();
         for (var row : persistence.departments()) {
             if (row.department() != null && !row.department().isBlank()) departments.add(row.department());
@@ -726,7 +727,11 @@ public class PptAnomalyService {
         for (var row : persistence.findings(versionId)) departments.addAll(readList(row.departments()));
         people.selectAllDepartments().stream().map(String::strip).filter(department -> !department.isEmpty())
                 .forEach(departments::add);
-        return new AssignmentOptions(persistence.pageAssignments(versionId), List.copyOf(departments));
+        var pages = persistence.pageAssignments(versionId);
+        var originalTitles = includeOriginalTitles
+                ? originalSlideTitlesByPage(versionId, pages.stream().map(PptAnomalyMapper.PageAssignment::page).toList())
+                : Map.<Integer, String>of();
+        return new AssignmentOptions(pages, List.copyOf(departments), originalTitles);
     }
 
     @Transactional(GaussConfig.TX_NAME)
@@ -756,7 +761,11 @@ public class PptAnomalyService {
         }
         boolean transferred = !target.equals(previousDepartment);
         List<String> previousHandlers = existing == null ? List.of() : persistence.assignmentHandlers(existing.id());
-        if (selected.stream().anyMatch(id -> (transferred || !previousHandlers.contains(id))
+        if (existing == null) {
+            if (selected.stream().anyMatch(id -> ledgerPerson(id) == null)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择人员台账中的经办人");
+            }
+        } else if (selected.stream().anyMatch(id -> (transferred || !previousHandlers.contains(id))
                 && !inDepartment(List.of(target), id))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择属于目标部门的经办人");
         }
@@ -1905,7 +1914,14 @@ public class PptAnomalyService {
         Map<String, List<? extends PptAnomalyMapper.IgnoreRule>> effective = new LinkedHashMap<>();
         for (String department : departments) {
             var settings = scoped.get(department);
-            effective.put(department, settings != null && settings.customRules() ? readDepartmentRules(settings) : defaults);
+            var departmentRules = settings == null ? List.<PptAnomalyMapper.DepartmentIgnoreRule>of() : readDepartmentRules(settings);
+            if (departmentRules.isEmpty()) {
+                effective.put(department, defaults);
+                continue;
+            }
+            var combinedRules = new ArrayList<PptAnomalyMapper.IgnoreRule>(defaults);
+            combinedRules.addAll(departmentRules);
+            effective.put(department, combinedRules);
         }
         return effective;
     }

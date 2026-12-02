@@ -339,10 +339,11 @@ export function feedbackReuseAttachmentUrl(findingId: number, sourceId: number, 
   return `${base}/findings/${findingId}/feedback-reuse/${sourceId}/attachments/${encodeURIComponent(name)}`;
 }
 
-export async function assignmentOptions(versionId: number) {
+export async function assignmentOptions(versionId: number, includeOriginalTitles = false) {
+  const query = includeOriginalTitles ? '?includeOriginalTitles=true' : '';
   return parse<{ pages: { page: number; title: string | null; section: string | null; skipped: boolean }[];
-    departments: string[] }>(
-    await fetch(`${base}/versions/${versionId}/assignment-options`, { headers: headers() }),
+    departments: string[]; originalTitles?: Record<number, string> }>(
+    await fetch(`${base}/versions/${versionId}/assignment-options${query}`, { headers: headers() }),
   );
 }
 

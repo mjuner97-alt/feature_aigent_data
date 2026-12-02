@@ -138,9 +138,7 @@ async function loadMaterialRules() {
 
 function customizeRules() {
   if (!rulesEditable.value || ruleState.value !== 'ready') return;
-  draftRules.value = materialRules.value.map(({ ruleType, ruleValue, ruleScope, enabled }) => ({
-    ruleType, ruleValue, ruleScope, enabled,
-  }));
+  draftRules.value = [];
   custom.value = true;
 }
 
@@ -313,7 +311,7 @@ onMounted(load);
           :state="ruleState" readonly empty-text="当前材料类型暂无忽略规则。">
           <template #status>
             <el-tag v-if="selectedDepartment" size="small" :type="custom ? 'primary' : 'info'">
-              {{ custom ? '部门自定义' : '沿用材料类型' }}
+              {{ custom ? '同时应用部门规则' : '沿用材料类型' }}
             </el-tag>
           </template>
           <el-button v-if="ruleState === 'failed'" link type="primary" native-type="button"
@@ -323,7 +321,7 @@ onMounted(load);
           type="primary" plain native-type="button" @click="customizeRules">添加部门自定义规则</el-button>
         <PptInlineIgnoreRules v-if="custom" ref="ruleEditor" v-model="draftRules"
           :key="JSON.stringify([selectedType, selectedDepartment])" title="部门忽略规则" state="ready"
-          :readonly="!rulesEditable" empty-text="部门自定义规则为空，保存后将不应用忽略规则。" />
+          :readonly="!rulesEditable" empty-text="暂无部门忽略规则，仍应用材料类型忽略规则。" />
       </el-form>
       <template #footer>
         <el-button :disabled="saving" @click="editorOpen = false">取消</el-button>

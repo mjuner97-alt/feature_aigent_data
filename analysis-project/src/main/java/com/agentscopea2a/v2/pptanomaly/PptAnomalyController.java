@@ -268,9 +268,10 @@ public class PptAnomalyController {
 
     @GetMapping("/versions/{versionId}/assignment-options")
     public PptAnomalyService.AssignmentOptions assignmentOptions(@PathVariable long versionId,
+            @RequestParam(defaultValue = "false") boolean includeOriginalTitles,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
-        return service.assignmentOptions(versionId);
+        return service.assignmentOptions(versionId, includeOriginalTitles);
     }
 
     @PutMapping("/versions/{versionId}/finding-assignment")

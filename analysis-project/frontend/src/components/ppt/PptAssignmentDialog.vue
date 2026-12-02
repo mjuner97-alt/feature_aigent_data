@@ -22,6 +22,7 @@ const page = ref(props.fixedPage?.page ?? props.finding?.pageNo);
 const originalDepartment = props.finding?.departments.length === 1 ? props.finding.departments[0] : '';
 const department = ref(props.newFindingDepartment ?? props.fixedDepartment ?? originalDepartment);
 const requiresHandlers = computed(() => !props.newFindingDepartment);
+const allowsCrossDepartment = computed(() => !props.finding || !!props.fixedDepartment);
 const handlers = ref(originalDepartment ? props.handlers.map(person => person.userId) : []);
 const options = ref<Awaited<ReturnType<typeof assignmentOptions>>>();
 const matchedPeople = ref<PptPerson[]>([]);
@@ -40,7 +41,7 @@ const people = computed(() => {
   const found = new Map<string, string>();
   for (const id of handlers.value) found.set(id, remembered.value.get(id) ?? id);
   for (const person of matchedPeople.value) {
-    if (props.fixedDepartment || person.department === department.value) {
+    if (allowsCrossDepartment.value || person.department === department.value) {
       found.set(person.userId, personLabel(person));
     }
   }
@@ -49,13 +50,13 @@ const people = computed(() => {
 
 function personLabel(person: PptPerson) {
   const name = person.name ? `${person.name}（${person.userId}）` : person.userId;
-  return props.fixedDepartment && person.department ? `${name} · ${person.department}` : name;
+  return allowsCrossDepartment.value && person.department ? `${name} · ${person.department}` : name;
 }
 
 onMounted(async () => {
   try {
     if (!props.fixedDepartment && props.availableDepartments === undefined) {
-      options.value = await assignmentOptions(props.versionId);
+      options.value = await assignmentOptions(props.versionId, !props.fixedPage && !props.finding);
       loadingOptions.value = false;
     }
     if (department.value) await searchPeople('');
@@ -82,7 +83,7 @@ async function searchPeople(keyword: string) {
   if (!department.value) return;
   searching.value = true;
   try {
-    const rows = await searchPptPeople(keyword.trim(), props.fixedDepartment ? '' : department.value);
+    const rows = await searchPptPeople(keyword.trim(), allowsCrossDepartment.value ? '' : department.value);
     if (request !== searchId) return;
     matchedPeople.value = rows;
     for (const person of matchedPeople.value) remembered.value.set(person.userId, personLabel(person));
@@ -131,7 +132,7 @@ async function save() {
           :placeholder="loadingOptions ? '正在加载页面…' : '请选择 PPT 页面'"
           no-data-text="暂无可选页面" no-match-text="没有匹配的页面" style="width: 100%">
           <el-option v-for="entry in options?.pages" :key="entry.page" :value="entry.page"
-            :label="`P${entry.page} ${entry.title || '未命名页面'}`" />
+            :label="`P${entry.page} ${options?.originalTitles?.[entry.page]?.trim() || '未命名页面'}`" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="newFindingDepartment" label="反馈部门">
@@ -146,7 +147,7 @@ async function save() {
       </el-form-item>
       <el-form-item :label="newFindingDepartment ? '经办人（选填）' : '经办人'" :required="requiresHandlers">
         <el-select v-model="handlers" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople" :loading="searching"
-          :disabled="!department" :placeholder="fixedDepartment ? '搜索姓名或认证号，可跨部门选择' : newFindingDepartment ? '搜索姓名或认证号' : '请搜索并选择至少一位经办人'" style="width: 100%">
+          :disabled="!department" :placeholder="allowsCrossDepartment ? '搜索姓名或认证号，可跨部门选择' : '请搜索并选择至少一位经办人'" style="width: 100%">
           <el-option v-for="person in people" :key="person.id" :value="person.id" :label="person.label" />
         </el-select>
         <span v-if="searchError">{{ searchError }}</span>
