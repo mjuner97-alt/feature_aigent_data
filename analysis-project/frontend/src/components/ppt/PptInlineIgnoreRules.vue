@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus';
 import type { PptMaterialIgnoreRule } from '../../api/pptAnomaly';
 
 const rules = defineModel<PptMaterialIgnoreRule[]>({ required: true });
-defineProps<{ state: 'ready' | 'loading' | 'failed'; readonly?: boolean; emptyText: string }>();
+defineProps<{ state: 'ready' | 'loading' | 'failed'; readonly?: boolean; emptyText: string; title?: string }>();
 const type = ref<PptMaterialIgnoreRule['ruleType']>('KEYWORD');
 const value = ref('');
 
@@ -44,7 +44,7 @@ function addRule() {
 <template>
   <div class="inline-rules">
     <div class="inline-rule-header">
-      <div><strong>忽略规则</strong><slot name="description" /></div>
+      <div><strong>{{ title ?? '忽略规则' }}</strong><slot name="description" /></div>
       <slot v-if="state === 'ready'" name="status" />
     </div>
     <slot />
