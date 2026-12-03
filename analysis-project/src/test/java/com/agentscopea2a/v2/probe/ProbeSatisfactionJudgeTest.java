@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -153,5 +154,33 @@ class ProbeSatisfactionJudgeTest {
         String prompt = judge.buildPrompt("q", outcome, null, List.of());
         assertTrue(prompt.contains("状态=FAILED"));
         assertTrue(prompt.contains("错误: exit=1"));
+    }
+
+    // ------------------------------------------------- prompt 视图瘦身 (docs/202612)
+
+    @Test
+    void promptViewEnabledConvertsHtmlStdoutInFence() {
+        ProbeSatisfactionJudge judge = new ProbeSatisfactionJudge(p -> "", 5000,
+                PromptStdoutView.Options.DEFAULT);
+        ProbeOutcome outcome = new ProbeOutcome(ProbeState.PROBE_SUCCESS,
+                List.of(executed("s1",
+                        "<div class=\"unified-table\"><table><thead><tr><th>部门</th>"
+                                + "<th>端到端周期</th></tr></thead><tbody><tr><td>杭三</td>"
+                                + "<td>45.2</td></tr></tbody></table>")), false);
+        String prompt = judge.buildPrompt("q", outcome, null, List.of(planWithMetrics("s1")));
+        assertTrue(prompt.contains("| 部门 | 端到端周期 |"));
+        assertTrue(prompt.contains("| 杭三 | 45.2 |"));
+        assertFalse(prompt.contains("<table"));
+        assertFalse(prompt.contains("<div"));
+    }
+
+    @Test
+    void promptViewDisabledKeepsRawStdoutInFence() {
+        ProbeSatisfactionJudge judge = new ProbeSatisfactionJudge(p -> "", 5000);
+        ProbeOutcome outcome = new ProbeOutcome(ProbeState.PROBE_SUCCESS,
+                List.of(executed("s1", "<table><tr><td>杭三</td><td>45.2</td></tr></table>")),
+                false);
+        String prompt = judge.buildPrompt("q", outcome, null, List.of());
+        assertTrue(prompt.contains("<table><tr><td>杭三</td><td>45.2</td></tr></table>"));
     }
 }

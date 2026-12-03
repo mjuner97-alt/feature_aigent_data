@@ -37,11 +37,14 @@ def main():
 
     depts = echo["dev_dept"] or ["全部部门"]
     quarters = echo["quarter_code"] or ["未指定季度"]
-    print("| 开发部门 | 季度 | 端到端周期(天) |")
-    print("|---|---|---|")
+    # prompt 视图瘦身 E2E (docs/202612): HTML 表格 + 段落混排 (T3 形态)
+    print("<p>本期意向到上线端到端周期统计如下，明细见表。</p>")
+    print('<table border="1" style="border-collapse:collapse">')
+    print("<tr><th>开发部门</th><th>季度</th><th>端到端周期(天)</th></tr>")
     for d in depts:
         for q in quarters:
-            print(f"| {d} | {q} | 45.2 |")
+            print(f"<tr><td>{d}</td><td>{q}</td><td>45.2</td></tr>")
+    print("</table>")
 
 
 if __name__ == "__main__":

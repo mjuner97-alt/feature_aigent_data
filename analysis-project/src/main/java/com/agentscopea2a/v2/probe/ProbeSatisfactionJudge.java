@@ -40,10 +40,18 @@ public class ProbeSatisfactionJudge {
 
     private final JudgeChatClient client;
     private final long timeoutMillis;
+    private final PromptStdoutView.Options promptViewOptions;
 
     public ProbeSatisfactionJudge(JudgeChatClient client, long timeoutMillis) {
+        this(client, timeoutMillis, PromptStdoutView.Options.DISABLED);
+    }
+
+    public ProbeSatisfactionJudge(JudgeChatClient client, long timeoutMillis,
+                                  PromptStdoutView.Options promptViewOptions) {
         this.client = client;
         this.timeoutMillis = timeoutMillis <= 0 ? 30_000L : timeoutMillis;
+        this.promptViewOptions = promptViewOptions == null
+                ? PromptStdoutView.Options.DISABLED : promptViewOptions;
     }
 
     public long timeoutMillis() {
@@ -125,7 +133,10 @@ public class ProbeSatisfactionJudge {
                 sb.append("  规划期提取指标: ").append(String.join(", ", metrics)).append('\n');
             }
             if (r.stdout() != null && !r.stdout().isBlank()) {
-                sb.append("  结果数据:\n```text\n").append(r.stdout()).append("\n```\n");
+                // prompt 视图瘦身 (docs/202612 方案 §3.2): 与注入侧同一视图, 保证一致
+                sb.append("  结果数据:\n```text\n")
+                        .append(PromptStdoutView.toPromptView(r.stdout(), promptViewOptions))
+                        .append("\n```\n");
             } else if (r.error() != null && !r.error().isBlank()) {
                 sb.append("  错误: ").append(r.error()).append('\n');
             }

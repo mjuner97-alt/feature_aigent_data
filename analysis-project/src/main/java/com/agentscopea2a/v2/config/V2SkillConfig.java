@@ -358,7 +358,10 @@ public class V2SkillConfig {
             name = "harness.a2a.probe.satisfaction-judge.enabled", havingValue = "true")
     public com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge(
             org.springframework.core.env.Environment env,
-            @Value("${harness.a2a.probe.satisfaction-judge.timeout-millis:30000}") long timeoutMillis) {
+            @Value("${harness.a2a.probe.satisfaction-judge.timeout-millis:30000}") long timeoutMillis,
+            @Value("${harness.a2a.probe.prompt-view.enabled:false}") boolean promptViewEnabled,
+            @Value("${harness.a2a.probe.prompt-view.max-rows:20}") int promptViewMaxRows,
+            @Value("${harness.a2a.probe.prompt-view.max-cols:16}") int promptViewMaxCols) {
         String instance = env.getProperty("harness.a2a.probe.satisfaction-judge.model-instance", "");
         if (instance == null || instance.isBlank()) {
             instance = env.getProperty("harness.a2a.model.default-model", "glm-main");
@@ -377,7 +380,9 @@ public class V2SkillConfig {
                         .build();
         com.agentscopea2a.v2.dimension.OpenAILlmDimensionService callService =
                 new com.agentscopea2a.v2.dimension.OpenAILlmDimensionService(judgeModel);
-        return new com.agentscopea2a.v2.probe.ProbeSatisfactionJudge(callService::call, timeoutMillis);
+        return new com.agentscopea2a.v2.probe.ProbeSatisfactionJudge(callService::call, timeoutMillis,
+                new com.agentscopea2a.v2.probe.PromptStdoutView.Options(
+                        promptViewEnabled, promptViewMaxRows, promptViewMaxCols));
     }
 
     /**
@@ -390,9 +395,15 @@ public class V2SkillConfig {
     @Bean
     public com.agentscopea2a.v2.hooks.EvidenceInjectionHook evidenceInjectionHook(
             com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore,
-            @Value("${harness.a2a.probe.evidence-injection.enabled:true}") boolean enabled) {
-        log.info("EvidenceInjectionHook: enabled={}", enabled);
-        return new com.agentscopea2a.v2.hooks.EvidenceInjectionHook(probeEvidenceStore, enabled);
+            @Value("${harness.a2a.probe.evidence-injection.enabled:true}") boolean enabled,
+            @Value("${harness.a2a.probe.prompt-view.enabled:false}") boolean promptViewEnabled,
+            @Value("${harness.a2a.probe.prompt-view.max-rows:20}") int promptViewMaxRows,
+            @Value("${harness.a2a.probe.prompt-view.max-cols:16}") int promptViewMaxCols) {
+        log.info("EvidenceInjectionHook: enabled={}, promptViewEnabled={}, maxRows={}, maxCols={}",
+                enabled, promptViewEnabled, promptViewMaxRows, promptViewMaxCols);
+        return new com.agentscopea2a.v2.hooks.EvidenceInjectionHook(probeEvidenceStore, enabled,
+                new com.agentscopea2a.v2.probe.PromptStdoutView.Options(
+                        promptViewEnabled, promptViewMaxRows, promptViewMaxCols));
     }
 
 

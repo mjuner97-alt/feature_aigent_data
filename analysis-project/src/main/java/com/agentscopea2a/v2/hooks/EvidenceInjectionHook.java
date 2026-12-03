@@ -48,13 +48,21 @@ public class EvidenceInjectionHook implements Hook, RuntimeContextAware {
 
     private final ProbeEvidenceStore store;
     private final boolean enabled;
+    private final com.agentscopea2a.v2.probe.PromptStdoutView.Options promptViewOptions;
 
     /** Pushed by the framework via {@link RuntimeContextAware} before each call. */
     private volatile RuntimeContext currentContext;
 
     public EvidenceInjectionHook(ProbeEvidenceStore store, boolean enabled) {
+        this(store, enabled, com.agentscopea2a.v2.probe.PromptStdoutView.Options.DISABLED);
+    }
+
+    public EvidenceInjectionHook(ProbeEvidenceStore store, boolean enabled,
+                                 com.agentscopea2a.v2.probe.PromptStdoutView.Options promptViewOptions) {
         this.store = store;
         this.enabled = enabled;
+        this.promptViewOptions = promptViewOptions == null
+                ? com.agentscopea2a.v2.probe.PromptStdoutView.Options.DISABLED : promptViewOptions;
     }
 
     @Override
@@ -84,13 +92,14 @@ public class EvidenceInjectionHook implements Hook, RuntimeContextAware {
         if (context == null) {
             return;
         }
-        event.appendSystemContent(render(context));
+        event.appendSystemContent(render(context, promptViewOptions));
         ProbeEvidenceBundle bundle = context.bundle();
         log.info("EvidenceInjectionHook injected: probeId={} state={} evidenceCount={}",
                 bundle.probeId(), bundle.probeState(), bundle.evidences().size());
     }
 
-    static String render(AgentFallbackContext context) {
+    static String render(AgentFallbackContext context,
+                         com.agentscopea2a.v2.probe.PromptStdoutView.Options promptViewOptions) {
         ProbeEvidenceBundle bundle = context.bundle();
         StringBuilder block = new StringBuilder(OPEN_TAG);
         block.append("本轮请求未走直接执行（route=").append(context.routeCode())
@@ -130,8 +139,11 @@ public class EvidenceInjectionHook implements Hook, RuntimeContextAware {
                     .append(" 状态=").append(e.resultStatus())
                     .append(" 覆盖指标=").append(e.objectiveMetrics()).append('\n');
             if (e.resultSummary() != null && !e.resultSummary().isBlank()) {
+                // prompt 视图瘦身 (docs/202612 方案 §3.2): HTML→文本视图, 关闭态=原文
                 block.append("  结果摘要: ")
-                        .append(e.resultSummary().replace("\n", "\\n")).append('\n');
+                        .append(com.agentscopea2a.v2.probe.PromptStdoutView
+                                .toPromptView(e.resultSummary(), promptViewOptions)
+                                .replace("\n", "\\n")).append('\n');
             }
             if (e.executionError() != null && !e.executionError().isBlank()) {
                 block.append("  错误: ").append(e.executionError().replace("\n", "\\n"))
