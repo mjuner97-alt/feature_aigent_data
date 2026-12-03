@@ -126,7 +126,7 @@ onBeforeUnmount(() => request?.abort());
               <span class="reuse-content">
                 <span class="reuse-source">
                   <span class="reuse-page">P{{ option.source.pageNo }}</span>
-                  <span>{{ option.source.title }}</span>
+                  <span>{{ feedbackPageTitle(option.source.originalTitle, option.source.title) }}</span>
                 </span>
                 <span v-if="feedback.html" class="reuse-rich" v-html="feedback.html" />
                 <img v-for="name in feedback.files" :key="name" class="reuse-image"
@@ -145,7 +145,7 @@ onBeforeUnmount(() => request?.abort());
           <el-button link type="primary" @click="preview = undefined">收起</el-button>
         </div>
         <PptSlideViewer :key="preview.findingId" :page-no="preview.pageNo" wide
-          :image-url="feedbackReusePreviewUrl(findingId, preview.findingId)" />
+          :request-url="feedbackReusePreviewUrl(findingId, preview.findingId)" />
       </aside>
     </div>
     <el-alert v-if="applyError" class="reuse-error" :title="applyError" type="error" :closable="false" />

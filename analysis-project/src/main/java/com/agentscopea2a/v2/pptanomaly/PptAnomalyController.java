@@ -101,9 +101,12 @@ public class PptAnomalyController {
     /** 按反馈事项的可见范围读取原页标题。 */
     @GetMapping("/versions/{versionId}/feedback-original-titles")
     public Map<Integer, String> feedbackOriginalTitles(@PathVariable long versionId,
+            @RequestParam(required = false) String department,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.originalSlideTitles(versionId, service.overview(versionId, null, userId, canViewAllFeedback(userId)));
+        return service.originalSlideTitles(versionId,
+                service.overview(versionId, department, userId,
+                        canViewAllFeedback(userId) || service.isSharedDepartmentNotification(versionId, department)));
     }
 
     /** 判断当前用户是否具有产品部反馈管理权限。 */
@@ -152,6 +155,11 @@ public class PptAnomalyController {
             var person = service.ledgerPerson(userId);
             if (person == null || person.depts().isEmpty() ||
                     (department != null && !person.depts().contains(department))) {
+                if (service.isSharedDepartmentNotification(versionId, department)) {
+                    return service.originalFeedbackLink(versionId);
+                }
+                // 删除批次时会同时删除版本和通知记录，先检查版本是否仍存在。
+                service.versionFileName(versionId);
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有查看该部门反馈的权限");
             }
         }
@@ -180,9 +188,14 @@ public class PptAnomalyController {
     public PptAnomalyService.FeedbackHistory feedbackHistory(@PathVariable long findingId,
             @RequestParam(required = false) String handler,
             @RequestParam(defaultValue = "false") boolean shared,
+            @RequestParam(required = false) String department,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackHistory(findingId, userId, canViewAllFeedback(userId), handler, shared);
+        boolean admin = canViewAllFeedback(userId);
+        boolean sharedView = !admin && service.isSharedDepartmentFinding(findingId, department);
+        var history = service.feedbackHistory(findingId, userId, admin || sharedView, handler, shared);
+        return sharedView ? new PptAnomalyService.FeedbackHistory(
+                history.current(), null, history.detailLinks(), history.baseRevision()) : history;
     }
 
     @GetMapping("/findings/{findingId}/feedback-reuse")
@@ -211,9 +224,11 @@ public class PptAnomalyController {
 
     @GetMapping("/findings/{findingId}/feedback-edits")
     public List<PptAnomalyService.FeedbackEdit> feedbackEdits(@PathVariable long findingId,
+            @RequestParam(required = false) String department,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackEdits(findingId, userId, canViewAllFeedback(userId));
+        return service.feedbackEdits(findingId, userId, canViewAllFeedback(userId)
+                || service.isSharedDepartmentFinding(findingId, department));
     }
 
     /** 批量新增的督办人账号与各账号要负责的部门。 */
@@ -327,7 +342,8 @@ public class PptAnomalyController {
             Map<Integer, String> originalTitles,
             Map<Long, PptAnomalyService.BoardContact> contacts,
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
-            Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal) {}
+            Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
+            boolean departmentViewOnly) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -336,7 +352,12 @@ public class PptAnomalyController {
             @RequestParam(required = false) String department,
             @RequestParam(defaultValue = "true") boolean includeOriginalTitles,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
-        var scope = feedbackScope(versionId, recordOwner, department, userId);
+        var scope = feedbackScope(versionId, recordOwner, department, userId, true);
+        return feedbackDirectory(versionId, includeOriginalTitles, userId, scope);
+    }
+
+    private FeedbackDirectory feedbackDirectory(long versionId, boolean includeOriginalTitles,
+                                                String userId, FeedbackScope scope) {
         var assigned = scope.assigned();
         var departmentFindings = scope.departmentFindings();
         var handlers = service.feedbackHandlers(versionId, assigned, departmentFindings);
@@ -345,14 +366,16 @@ public class PptAnomalyController {
                 includeOriginalTitles ? service.originalSlideTitles(versionId, departmentFindings) : Map.of(),
                 service.feedbackContacts(versionId, assigned, departmentFindings),
                 handlers, service.feedbackEditors(versionId, handlers),
-                service.canDownloadOriginal(versionId, userId));
+                service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly());
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
                                  List<PptAnomalyModels.Finding> departmentFindings,
-                                 List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned) {}
+                                 List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
+                                 boolean departmentViewOnly) {}
 
-    private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId) {
+    private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId,
+                                        boolean allowDepartmentView) {
         requireUser(userId);
         boolean canViewAll = canViewAllFeedback(userId);
         if (recordOwner != null && !userId.equals(recordOwner) && !canViewAll) {
@@ -362,7 +385,11 @@ public class PptAnomalyController {
         var person = service.ledgerPerson(recordOwner == null ? userId : recordOwner);
         List<String> departments = person == null ? List.of() : person.depts();
         String ownerId = recordOwner == null ? userId : recordOwner;
-        var findings = service.directoryFindings(versionId, ownerId, userId, canViewAll);
+        boolean departmentLink = allowDepartmentView && recordOwner == null && !canViewAll
+                && service.isSharedDepartmentNotification(versionId, department);
+        var findings = departmentLink
+                ? service.directoryFindings(versionId, ownerId, userId, false, department)
+                : service.directoryFindings(versionId, ownerId, userId, canViewAll);
         var visible = findings.visible();
         var assigned = findings.assigned();
         var visibleDepartments = new LinkedHashSet<>(departments);
@@ -370,12 +397,13 @@ public class PptAnomalyController {
             assigned.forEach(item -> visibleDepartments.addAll(item.departments()));
         }
         var assignedIds = assigned.stream().map(PptAnomalyModels.Finding::id).collect(Collectors.toSet());
-        var departmentFindings = (recordOwner == null || department != null) && canViewAll ? visible
+        var departmentFindings = departmentLink || ((recordOwner == null || department != null) && canViewAll) ? visible
                 : visibleDepartments.isEmpty() ? assigned : visible.stream()
                 .filter(finding -> assignedIds.contains(finding.id())
                         || finding.departments().stream().anyMatch(visibleDepartments::contains)).toList();
+        boolean departmentViewOnly = departmentLink && !canViewAll && !visibleDepartments.contains(department);
         if (department != null) {
-            if (!canViewAll && !visibleDepartments.contains(department)) {
+            if (!departmentLink && !canViewAll && !visibleDepartments.contains(department)) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有查看该部门反馈的权限");
             }
             assigned = assigned.stream().filter(item -> item.departments().contains(department)).toList();
@@ -388,7 +416,7 @@ public class PptAnomalyController {
                 .filter(item -> "PENDING_FEEDBACK".equals(item.status())).toList();
         return new FeedbackScope(fileName, canViewAll,
                 department == null ? List.copyOf(visibleDepartments) : List.of(department), assigned, departmentFindings,
-                myPending, myAssigned);
+                myPending, myAssigned, departmentViewOnly);
     }
 
     @GetMapping("/versions/{versionId}/feedback-directory/word")
@@ -397,7 +425,7 @@ public class PptAnomalyController {
             @RequestParam(required = false) String department,
             @RequestParam(defaultValue = "mine") String scope,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
-        var directory = feedbackScope(versionId, recordOwner, department, userId);
+        var directory = feedbackScope(versionId, recordOwner, department, userId, false);
         var items = switch (scope) {
             case "mine" -> directory.assigned();
             case "pending" -> directory.myPending();
@@ -422,7 +450,8 @@ public class PptAnomalyController {
         if (!canViewAllFeedback(userId) && !service.recordDepartments(userId, false).contains(department)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有发送该部门反馈结果的权限");
         }
-        var directory = feedbackDirectory(versionId, recordOwner, department, true, userId);
+        var scope = feedbackScope(versionId, recordOwner, department, userId, false);
+        var directory = feedbackDirectory(versionId, true, userId, scope);
         if (directory.assigned().isEmpty() && directory.departmentFindings().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可通知的反馈事项");
         }
@@ -554,11 +583,12 @@ public class PptAnomalyController {
     /** 返回权限范围内的 PPT 页面预览图片。 */
     @GetMapping(value = "/versions/{versionId}/slides/{pageNo}/preview", produces = MediaType.IMAGE_PNG_VALUE)
     public ResponseEntity<Resource> preview(@PathVariable long versionId, @PathVariable int pageNo,
+            @RequestParam(required = false) String department,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
         return ResponseEntity.ok().contentType(MediaType.IMAGE_PNG)
                 .header(HttpHeaders.CACHE_CONTROL, "private, no-cache")
-                .body(service.slidePreview(versionId, pageNo, userId, canViewAllFeedback(userId)));
+                .body(service.slidePreview(versionId, pageNo, userId, canViewAllFeedback(userId), department));
     }
 
     /** 接收包含图片附件的反馈提交并保存反馈状态。 */
@@ -578,9 +608,11 @@ public class PptAnomalyController {
     /** 校验附件与反馈记录的关联及访问权限后读取图片。 */
     @GetMapping("/findings/{findingId}/feedback-attachments/{name}")
     public ResponseEntity<Resource> feedbackAttachment(@PathVariable long findingId, @PathVariable String name,
+            @RequestParam(required = false) String department,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return feedbackImage(service.feedbackAttachment(findingId, name, userId, canViewAllFeedback(userId)), name);
+        return feedbackImage(service.feedbackAttachment(findingId, name, userId, canViewAllFeedback(userId)
+                || service.isSharedDepartmentFinding(findingId, department)), name);
     }
 
     private ResponseEntity<Resource> feedbackImage(Resource file, String name) {

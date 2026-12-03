@@ -3,7 +3,7 @@ import { onBeforeUnmount, ref } from 'vue';
 import { feedbackAttachmentUrl, feedbackEdits, feedbackHistory, type FeedbackNote } from '../../api/pptAnomaly';
 import { unpackFeedback } from './feedbackContent';
 
-const props = defineProps<{ findingId: number; handler?: string; shared?: boolean }>();
+const props = defineProps<{ findingId: number; handler?: string; shared?: boolean; department?: string }>();
 const emit = defineEmits<{ close: []; retry: [revision: string] }>();
 
 const historyLoading = ref(true);
@@ -17,14 +17,14 @@ const request = new AbortController();
 onBeforeUnmount(() => request.abort());
 
 async function loadHistory() {
-  const { findingId, handler, shared } = props;
+  const { findingId, handler, shared, department } = props;
   try {
     const [edits, current] = await Promise.all([
-      feedbackEdits(findingId),
-      handler === undefined ? null : feedbackHistory(findingId, request.signal, handler, shared),
+      feedbackEdits(findingId, department),
+      handler === undefined ? null : feedbackHistory(findingId, request.signal, handler, shared, department),
     ]);
     if (request.signal.aborted) return;
-    const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name));
+    const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name, department));
     historyRows.value = edits.map(edit => ({ ...edit, before: edit.before ? content(edit.before) : null, after: content(edit.after) }));
     retryRevision.value = current?.baseRevision ?? '';
   } catch {
@@ -57,7 +57,7 @@ void loadHistory();
             <template v-if="content?.html || content?.files.length">
               <div v-if="content.html" class="rich" v-html="content.html" />
               <div v-for="name in content.files" :key="name" class="rich">
-                <img :src="feedbackAttachmentUrl(findingId, name)" alt="反馈截图" loading="lazy" />
+                <img :src="feedbackAttachmentUrl(findingId, name, department)" alt="反馈截图" loading="lazy" />
               </div>
             </template>
             <p v-else class="edit-version-empty">{{ content ? '空白' : '未填写' }}</p>

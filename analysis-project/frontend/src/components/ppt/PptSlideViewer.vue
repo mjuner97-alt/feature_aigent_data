@@ -3,29 +3,61 @@
 
 import { computed, nextTick, ref, watch } from 'vue';
 import { FullScreen } from '@element-plus/icons-vue';
+import { fetchPptPreviewImage, PptApiError, pptSourceErrorMessage } from '../../api/pptAnomaly';
 import type { PptSlide } from '../../types/pptAnomaly';
 
-const props = defineProps<{ pageNo: number; slide?: PptSlide; imageUrl?: string; unavailable?: boolean; plain?: boolean; wide?: boolean }>();
+const props = defineProps<{
+  pageNo: number;
+  slide?: PptSlide;
+  requestUrl?: string;
+  unavailable?: boolean;
+  plain?: boolean;
+  wide?: boolean;
+}>();
 const enlarged = ref(false);
 const enlargeButton = ref<HTMLButtonElement>();
-const failed = ref(false);
+const failure = ref<{ message: string; retryable: boolean }>();
 const loaded = ref(false);
 const attempt = ref(0);
-const sourceUrl = computed(() => props.imageUrl ?? props.slide?.imageUrl);
+const fetchedUrl = ref<string>();
+const sourceUrl = computed(() => props.slide?.imageUrl);
 const previewUrl = computed(() => {
+  if (props.requestUrl) return fetchedUrl.value;
   const url = sourceUrl.value;
   if (!url || url.startsWith('blob:')) return url;
   return `${url}${url.includes('?') ? '&' : '?'}attempt=${attempt.value}`;
 });
-watch(sourceUrl, () => {
+watch([sourceUrl, () => props.requestUrl], () => {
   enlarged.value = false;
-  failed.value = false;
+  failure.value = undefined;
   loaded.value = false;
   attempt.value = 0;
 });
+watch([() => props.requestUrl, attempt], async ([url], _, onCleanup) => {
+  fetchedUrl.value = undefined;
+  if (!url) return;
+  const controller = new AbortController();
+  let objectUrl: string | undefined;
+  onCleanup(() => {
+    controller.abort();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  });
+  try {
+    const image = await fetchPptPreviewImage(url, controller.signal);
+    if (controller.signal.aborted) return;
+    objectUrl = URL.createObjectURL(image);
+    fetchedUrl.value = objectUrl;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    failure.value = {
+      message: pptSourceErrorMessage(error, '无法连接预览服务，请检查网络后重试'),
+      retryable: !(error instanceof PptApiError && (error.status === 403 || error.status === 404)),
+    };
+  }
+}, { immediate: true });
 /** 清除预览错误状态并重新请求 PPT 页面图片。 */
 function retry() {
-  failed.value = false;
+  failure.value = undefined;
   loaded.value = false;
   attempt.value++;
 }
@@ -41,16 +73,15 @@ async function closePreview() {
   <component :is="plain || wide ? 'div' : 'details'" class="preview" :class="{ plain, wide }" :open="plain || wide ? undefined : true">
     <summary v-if="!plain && !wide">核对 PPT 原页 · P{{ pageNo }}</summary>
     <div class="preview-body">
-      <p v-if="wide" class="preview-label">上一版 PPT 原页</p>
-      <p v-if="!sourceUrl" class="preview-state" role="status">{{ unavailable || slide ? '暂无可用预览' : '正在读取预览…' }}</p>
-      <div v-else-if="failed" class="preview-state">
-        预览暂时无法加载
-        <el-button link type="primary" @click="retry">重试</el-button>
+      <div v-if="failure" class="preview-state" role="status">
+        <span>{{ failure.message }}</span>
+        <el-button v-if="failure.retryable" link type="primary" @click="retry">重试</el-button>
       </div>
+      <p v-else-if="!requestUrl && !sourceUrl" class="preview-state" role="status">{{ unavailable || slide ? '暂无可用预览' : '正在读取预览…' }}</p>
       <template v-else>
         <p v-if="!loaded" class="preview-state" role="status">正在加载预览…</p>
-        <img v-show="loaded" class="preview-image" :src="previewUrl" :alt="`原始 PPT P${pageNo}`"
-          @load="loaded = true" @error="failed = true" @click="enlarged = true" />
+        <img v-if="previewUrl" v-show="loaded" :key="previewUrl" class="preview-image" :src="previewUrl" :alt="`原始 PPT P${pageNo}`"
+          @load="loaded = true" @error="failure = { message: '浏览器无法读取预览图片', retryable: true }" @click="enlarged = true" />
         <button v-if="loaded" ref="enlargeButton" type="button" class="preview-link" @click="enlarged = true"
           aria-label="放大查看 PPT 原页">
           <el-icon aria-hidden="true"><FullScreen /></el-icon>
@@ -99,7 +130,6 @@ img { display: block; max-width: 100%; max-height: 160px; object-fit: contain; c
   gap: 6px 12px;
   padding: 0;
 }
-.wide .preview-label { grid-area: 1 / 1; color: #526681; font-weight: 600; }
 .wide .preview-link { grid-area: 1 / 2; justify-self: end; min-height: 28px; padding: 0 8px; border-color: transparent; background: transparent; }
 .wide .preview-link:hover { background: #e8f0fd; }
 .wide .preview-image, .wide .preview-state { grid-column: 1 / -1; width: 100%; }
