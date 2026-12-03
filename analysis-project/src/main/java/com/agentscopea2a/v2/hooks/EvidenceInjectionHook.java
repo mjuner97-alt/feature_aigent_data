@@ -103,6 +103,23 @@ public class EvidenceInjectionHook implements Hook, RuntimeContextAware {
         block.append("直接规划: ").append(context.planSummary()).append('\n');
         block.append("探测执行状态: ").append(bundle.probeState())
                 .append(" / 证据聚合: ").append(bundle.aggregateStatus()).append('\n');
+        com.agentscopea2a.v2.probe.JudgeResult judge = context.judge();
+        if (judge != null && judge.verdict() == com.agentscopea2a.v2.probe.JudgeVerdict.PARTIAL) {
+            block.append("<满足度判定 verdict=PARTIAL");
+            if (judge.reason() != null && !judge.reason().isBlank()) {
+                block.append(" reason=").append(judge.reason());
+            }
+            block.append(">\n");
+            if (!judge.covered().isEmpty()) {
+                block.append("已覆盖（引用不重绘）: ")
+                        .append(String.join(", ", judge.covered())).append('\n');
+            }
+            if (!judge.unmet().isEmpty()) {
+                block.append("未覆盖（需你补齐）: ")
+                        .append(String.join(", ", judge.unmet())).append('\n');
+            }
+            block.append("</满足度判定>\n");
+        }
         block.append("系统已先行探测执行了部分可执行部分（结果仅供参考、可直接引用，")
                 .append("不强制复用、不强制重跑，可自行判断是否重新执行）：\n");
         int i = 1;
@@ -121,12 +138,23 @@ public class EvidenceInjectionHook implements Hook, RuntimeContextAware {
                         .append('\n');
             }
         }
-        block.append("你的任务（完整原始请求 = 用户本轮消息原文，不得只按剩余部分执行）：\n");
-        block.append("1. 理解完整原始请求并识别全部目标，不要只看探测已完成的部分；\n");
-        block.append("2. 探测结果只是已确定部分的过程数据，不是完整答案——禁止直接把它当作本轮最终回复；\n");
-        block.append("3. 需引用已渲染数据时引用不重绘，只输出剩余目标的结论与补充分析；\n");
-        block.append("4. 完成探测未覆盖的剩余目标：必要时调用同一脚本多次、不同脚本、或自行分析整合（比较/排名/下钻）；\n");
-        block.append("5. 交付前验证结果是否覆盖全部目标，无法完成的部分如实声明，不得伪装完整。\n");
+        if (judge != null && judge.verdict() == com.agentscopea2a.v2.probe.JudgeVerdict.PARTIAL) {
+            // 指令层收窄（方案 §6.2）：完整原始请求仍可见（NG-12），仅聚焦未覆盖目标；
+            // ACX-1 裁量权保留——判定不可信时可全部重跑。SATISFIED/UNSURE 走下方现状指令。
+            block.append("你的任务（完整原始请求 = 用户本轮消息原文；上方满足度判定已给出覆盖对账，")
+                    .append("但你对判定可信度有最终裁量——判定不可信时可全部重跑）：\n");
+            block.append("1. 已覆盖目标（见满足度判定清单）已由探测执行并渲染给用户，引用不重绘；\n");
+            block.append("2. 只补齐未覆盖目标：必要时调用同一脚本多次、不同脚本、或自行分析整合（比较/排名/下钻）；\n");
+            block.append("3. 探测结果只是已确定部分的过程数据，不是完整答案——禁止直接把它当作本轮最终回复；\n");
+            block.append("4. 交付前验证结果是否覆盖全部目标，无法完成的部分如实声明，不得伪装完整。\n");
+        } else {
+            block.append("你的任务（完整原始请求 = 用户本轮消息原文，不得只按剩余部分执行）：\n");
+            block.append("1. 理解完整原始请求并识别全部目标，不要只看探测已完成的部分；\n");
+            block.append("2. 探测结果只是已确定部分的过程数据，不是完整答案——禁止直接把它当作本轮最终回复；\n");
+            block.append("3. 需引用已渲染数据时引用不重绘，只输出剩余目标的结论与补充分析；\n");
+            block.append("4. 完成探测未覆盖的剩余目标：必要时调用同一脚本多次、不同脚本、或自行分析整合（比较/排名/下钻）；\n");
+            block.append("5. 交付前验证结果是否覆盖全部目标，无法完成的部分如实声明，不得伪装完整。\n");
+        }
         block.append(CLOSE_TAG);
         return block.toString();
     }

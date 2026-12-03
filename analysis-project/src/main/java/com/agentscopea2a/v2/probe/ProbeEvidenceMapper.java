@@ -52,9 +52,10 @@ public final class ProbeEvidenceMapper {
                 aggregate(evidences), evidences);
     }
 
-    /** 该 Invocation 覆盖的 Objective 指标词（按 scriptId 关联 Plan 条目，§8.1 同源）。 */
-    private static List<String> coveredMetrics(List<DirectExecutionPlan> plans,
-                                               ProbeInvocationResult r) {
+    /** 该 Invocation 覆盖的 Objective 指标词（按 scriptId 关联 Plan 条目，§8.1 同源）；
+     *  ProbeSatisfactionJudge 组装判定输入复用（单一真相源）。 */
+    public static List<String> coveredMetrics(List<DirectExecutionPlan> plans,
+                                              ProbeInvocationResult r) {
         if (plans == null) {
             return List.of();
         }

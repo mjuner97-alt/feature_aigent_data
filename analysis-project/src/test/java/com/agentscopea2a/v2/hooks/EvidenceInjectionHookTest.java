@@ -168,4 +168,57 @@ class EvidenceInjectionHookTest {
 
         assertFalse(injected.contains("覆盖缺口"));
     }
+
+    @Test
+    void partialJudgeInjectsVerdictSectionAndNarrowedInstructions() {
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                new com.agentscopea2a.v2.probe.JudgeResult(
+                        com.agentscopea2a.v2.probe.JudgeVerdict.PARTIAL,
+                        List.of("缺陷密度@杭州开发一部"),
+                        List.of("缺陷密度@杭州开发二部"),
+                        "二部脚本执行失败")));
+
+        String injected = injectAndCapture(store, true);
+
+        // 判定段（方案 §6.2）
+        assertTrue(injected.contains("<满足度判定 verdict=PARTIAL reason=二部脚本执行失败>"));
+        assertTrue(injected.contains("已覆盖（引用不重绘）: 缺陷密度@杭州开发一部"));
+        assertTrue(injected.contains("未覆盖（需你补齐）: 缺陷密度@杭州开发二部"));
+        assertTrue(injected.contains("</满足度判定>"));
+        // 指令层收窄：聚焦未覆盖 + ACX-1 裁量权保留 + NG-12 完整原始请求不丢
+        assertTrue(injected.contains("只补齐未覆盖目标"));
+        assertTrue(injected.contains("判定不可信时可全部重跑"));
+        assertTrue(injected.contains("完整原始请求 = 用户本轮消息原文"));
+        assertFalse(injected.contains("理解完整原始请求并识别全部目标"));
+    }
+
+    @Test
+    void unsureJudgeKeepsBaselineInstructionsVerbatim() {
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                com.agentscopea2a.v2.probe.JudgeResult.unsure("judge timeout")));
+
+        String injected = injectAndCapture(store, true);
+
+        // UNSURE：无判定段，指令块逐字节现状
+        assertFalse(injected.contains("<满足度判定"));
+        assertTrue(injected.contains("理解完整原始请求并识别全部目标"));
+        assertTrue(injected.contains("完成探测未覆盖的剩余目标"));
+    }
+
+    @Test
+    void satisfiedJudgeNeverReachesAgentInjection() {
+        // SATISFIED 在 stream 层终局（J-1），证据束即便残留也不应出现 PARTIAL 指令分支
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                new com.agentscopea2a.v2.probe.JudgeResult(
+                        com.agentscopea2a.v2.probe.JudgeVerdict.SATISFIED,
+                        List.of("全部目标"), List.of(), "全部需求点均有显式数据")));
+
+        String injected = injectAndCapture(store, true);
+
+        assertFalse(injected.contains("<满足度判定"));
+        assertTrue(injected.contains("理解完整原始请求并识别全部目标"));
+    }
 }
