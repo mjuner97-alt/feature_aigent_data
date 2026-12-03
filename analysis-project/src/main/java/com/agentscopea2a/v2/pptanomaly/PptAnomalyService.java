@@ -2463,14 +2463,10 @@ public class PptAnomalyService {
         return slots.values().stream().filter(value -> value != null && !value.isEmpty()).toList();
     }
 
-    List<String> feedbackExplanations(PptAnomalyMapper.FeedbackState state, List<String> handlers) {
-        if (state == null) return List.of();
-        return feedbackExplanations(state.handlerFeedback(), state.explanation(), handlers);
-    }
-
-    List<String> feedbackExplanations(String handlerFeedback, String explanation, List<String> handlers) {
+    /** 还原反馈分栏的显示顺序及每栏对应的经办人账号。 */
+    Map<String, String> feedbackExplanationSlots(String handlerFeedback, String explanation, List<String> handlers) {
         var order = handlers.isEmpty() ? List.of("") : handlers.stream().sorted().toList();
-        return orderedFeedback(feedbackLayout.slots(handlerFeedback, explanation, order));
+        return feedbackLayout.slots(handlerFeedback, explanation, order);
     }
 
     /** 保留汇总、通知和旧客户端使用的说明格式，并重排各分栏的截图索引。 */

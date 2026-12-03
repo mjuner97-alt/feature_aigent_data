@@ -435,7 +435,8 @@ public class PptAnomalyController {
         };
         var ids = items.stream().map(PptAnomalyModels.Finding::id).collect(Collectors.toSet());
         if (ids.isEmpty()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可导出的反馈事项");
-        return PptResultController.wordResponse(results.generateVisible(versionId, ids, userId, directory.admin()), writer, userId);
+        var report = results.generateFeedbackDirectoryWord(versionId, ids, userId, directory.admin());
+        return PptResultController.wordResponse(report, writer, userId);
     }
 
     public record FeedbackNotification(List<String> to, List<String> cc) {}

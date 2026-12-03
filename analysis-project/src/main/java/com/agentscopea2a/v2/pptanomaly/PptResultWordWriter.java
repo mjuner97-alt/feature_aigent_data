@@ -77,16 +77,13 @@ public class PptResultWordWriter {
                 if (!page.items().isEmpty()) {
                     heading(document, "补充说明：", 12).getRuns().get(0).setColor(FEEDBACK_BLUE);
                 }
-                int number = 1;
                 for (var item : page.items()) {
-                    boolean numbered = item.handlers().size() > 1;
-                    if (item.feedbackExplanations().isEmpty()) {
+                    if (item.feedbackEntries().isEmpty() && !report.currentHandlersOnly()) {
                         String status = PptFeedbackMailTable.isAnalyzed(item.status()) ? "已反馈，未填写说明" : "待反馈";
-                        text(document.createParagraph(), numbered ? number++ + ". " + status : status).setColor(FEEDBACK_BLUE);
-                    } else {
-                        for (String explanation : item.feedbackExplanations()) {
-                            feedback(document, item.findingId(), explanation, userId, numbered ? number++ : null);
-                        }
+                        text(document.createParagraph(), status).setColor(FEEDBACK_BLUE);
+                    }
+                    for (var entry : item.feedbackEntries()) {
+                        feedback(document, item.findingId(), entry, userId);
                     }
                 }
             }
@@ -99,7 +96,8 @@ public class PptResultWordWriter {
     }
 
     /** 解包反馈说明和附件索引，将富文本及图片写入 Word。 */
-    private void feedback(XWPFDocument document, long findingId, String value, String userId, Integer number) throws IOException {
+    private void feedback(XWPFDocument document, long findingId, PptResultService.Feedback entry, String userId) throws IOException {
+        String value = entry.explanation();
         List<String> files = List.of();
         // 先拆出附件索引，再按说明版本标记处理富文本或历史纯文字。
         if (value.startsWith(FILE_PREFIX)) {
@@ -108,17 +106,18 @@ public class PptResultWordWriter {
             files = mapper.convertValue(content.path("files"), new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
         }
         var context = new Images(findingId, userId, files, new HashSet<>());
-        XWPFParagraph first = null;
-        if (number != null) {
-            first = document.createParagraph();
-            text(first, number + ". ").setColor(FEEDBACK_BLUE);
-        }
+        var first = document.createParagraph();
+        text(first, "(").setColor(FEEDBACK_BLUE);
+        var name = text(first, entry.label());
+        name.setColor(FEEDBACK_BLUE);
+        name.setBold(true);
+        text(first, "):").setColor(FEEDBACK_BLUE);
         if (value.startsWith(HTML_PREFIX)) {
             var body = Jsoup.parseBodyFragment(value.substring(HTML_PREFIX.length())).body();
             body.select("script,style,iframe,object,svg").remove();
             first = blocks(document, body.childNodes(), context, first);
         } else {
-            text(first == null ? document.createParagraph() : first, label(value, "已反馈，未填写说明")).setColor(FEEDBACK_BLUE);
+            text(first, label(value, "已反馈，未填写说明")).setColor(FEEDBACK_BLUE);
             first = null;
         }
         for (int index = 0; index < files.size(); index++) {
@@ -146,7 +145,9 @@ public class PptResultWordWriter {
                 var paragraph = first == null ? document.createParagraph() : first;
                 first = null;
                 if (element.tagName().equals("li")) text(paragraph, "• ").setColor(FEEDBACK_BLUE);
-                inline(paragraph, element, images, false, false, false, 470);
+                for (var child : element.childNodes()) {
+                    inline(paragraph, child, images, false, false, false, 470);
+                }
                 inline = null;
             } else if (!(node instanceof TextNode textNode && textNode.isBlank())) {
                 if (inline == null) {
