@@ -305,12 +305,13 @@ public class FlowCompletionService {
     @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
     public void sendInitial(SkillFlowExecution execution) {
         if (execution.getStatus() == FlowExecutionStatus.CANCELLED) return;
-        if (Boolean.FALSE.equals(execution.getNotifyEnabledSnapshot())) return;
-        boolean automatic = execution.getTriggerType() == FlowTriggerType.AUTO_METRIC;
+        if (Boolean.TRUE.equals(execution.getScriptRerun()) || Boolean.FALSE.equals(execution.getNotifyEnabledSnapshot())) return;
+        boolean automatic = execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC;
         boolean automaticSuccess = automatic && execution.getStatus() == FlowExecutionStatus.SUCCESS;
         if (automaticSuccess) {
             SkillFlowExecution current = mapper.selectFlowExecutionForUpdate(execution.getId());
-            if (current == null || current.getStatus() != FlowExecutionStatus.SUCCESS) return;
+            if (current == null || current.getStatus() != FlowExecutionStatus.SUCCESS || Boolean.TRUE.equals(current.getScriptRerun())) return;
+            if (Boolean.TRUE.equals(current.getSkipAutomaticReportEmail())) return;
             execution = current;
         }
         String key = "flow:" + execution.getId() + (automaticSuccess ? ":INITIAL:SUCCESS" : ":INITIAL");
@@ -343,7 +344,7 @@ public class FlowCompletionService {
 
     /** 正式报告正在投递或已交给邮件网关时，锁定成功的自动执行。 */
     static boolean canRerunUnsentAutomaticExecution(SkillFlowExecution execution, SkillFlowMapper mapper) {
-        return execution.getTriggerType() == FlowTriggerType.AUTO_METRIC &&
+        return execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
             execution.getStatus() == FlowExecutionStatus.SUCCESS &&
             mapper.selectNotifications(execution.getId()).stream().noneMatch(FlowCompletionService::locksReportRerun);
     }
@@ -385,7 +386,7 @@ public class FlowCompletionService {
         if (notifyBodyTemplate != null && notifyBodyTemplate.length() > 2000) {
             throw new IllegalArgumentException("通知邮件正文模板超长（上限 2000 字符）");
         }
-        if (execution.getTriggerType() == FlowTriggerType.AUTO_METRIC && execution.getStatus() == FlowExecutionStatus.SUCCESS) {
+        if (execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC && execution.getStatus() == FlowExecutionStatus.SUCCESS) {
             SkillFlowExecution current = mapper.selectFlowExecutionForUpdate(execution.getId());
             if (current == null || current.getStatus() != FlowExecutionStatus.SUCCESS) {
                 throw new IllegalStateException("执行状态已变化，请刷新后再发送报告");
@@ -419,13 +420,13 @@ public class FlowCompletionService {
         boolean explicit = confirmedReceivers != null || confirmedCcReceivers != null;
         List<String> receivers;
         List<String> ccReceivers;
-        if (execution.getTriggerType() == FlowTriggerType.MANUAL && key.endsWith(":INITIAL")) {
+        if (execution.effectiveTriggerType() == FlowTriggerType.MANUAL && key.endsWith(":INITIAL")) {
             // 手动执行只把首次结果交给实际触发人确认，不直接触达配置的业务收件人。
             receivers = filterRecipients(execution, List.of(execution.getTriggerUserId()));
             ccReceivers = List.of();
         } else if (
             isFailure(execution) &&
-            execution.getTriggerType() == FlowTriggerType.AUTO_METRIC &&
+            execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
             key.endsWith(":INITIAL")
         ) {
             // 批次执行仍使用对象的 TO 名单；所有自动首次失败通知均按任务类型读取默认 CC。
@@ -638,7 +639,7 @@ public class FlowCompletionService {
 
     private boolean inRecipientScope(SkillFlowExecution execution) {
         List<String> triggers = NotificationReceivers.parse(execution.getNotifyReceiverTriggersSnapshot());
-        FlowTriggerType type = execution.getTriggerType();
+        FlowTriggerType type = execution.effectiveTriggerType();
         return (
             type == FlowTriggerType.MANUAL ||
             type == FlowTriggerType.CHAT ||

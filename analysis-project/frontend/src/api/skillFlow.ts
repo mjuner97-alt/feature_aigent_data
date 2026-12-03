@@ -275,6 +275,47 @@ export async function listSkillFlowBatchExecutions(flowId: number, batchId: stri
   return listBody<SkillFlowExecution>(await res.json());
 }
 
+export interface BatchScript {
+  scriptId: string;
+  nodeCount: number;
+  executionIds: number[];
+}
+
+export type ScriptRerunScope = { executionId: number } | { flowId: number; batchId: string };
+
+export interface ScriptSelectionPreview {
+  scripts: BatchScript[];
+  reportNames: Record<number, string>;
+  nodeCounts: Record<string, Record<number, number>>;
+}
+
+export async function previewBatchScriptRerun(scope: { flowId: number; batchId: string }): Promise<ScriptSelectionPreview> {
+  const query = new URLSearchParams({ flowId: String(scope.flowId), batchId: scope.batchId });
+  const res = await fetch(`${EXECUTION_BASE}/batch/script-preview?${query}`, { headers: authHeaders() });
+  if (!res.ok) throw await requestError(res, '加载本批次的脚本失败');
+  return res.json();
+}
+
+export async function listSkillFlowScripts(scope: ScriptRerunScope): Promise<BatchScript[]> {
+  const path = 'executionId' in scope
+    ? `/${scope.executionId}/scripts`
+    : `/batch/scripts?${new URLSearchParams({ flowId: String(scope.flowId), batchId: scope.batchId })}`;
+  const res = await fetch(`${EXECUTION_BASE}${path}`, { headers: authHeaders() });
+  if (!res.ok) throw await requestError(res, '加载本次执行的脚本失败');
+  return listBody<BatchScript>(await res.json());
+}
+
+export async function rerunSkillFlowScripts(scope: ScriptRerunScope, scriptIds: string[]): Promise<void> {
+  const path = 'executionId' in scope ? `/${scope.executionId}/rerun-scripts` : '/batch/rerun-scripts';
+  const body = 'executionId' in scope ? { scriptIds } : { ...scope, scriptIds };
+  const res = await fetch(`${EXECUTION_BASE}${path}`, {
+    method: 'POST',
+    headers: jsonHeaders(),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await requestError(res, '按脚本重跑失败');
+}
+
 export async function getSkillFlowExecution(id: number): Promise<SkillFlowExecution> {
   const res = await fetch(`${EXECUTION_BASE}/${id}`, { headers: authHeaders() });
   if (!res.ok) throw await requestError(res, '查询执行详情失败');

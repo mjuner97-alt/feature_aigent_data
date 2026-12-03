@@ -360,6 +360,53 @@ public class SkillFlowController {
         return queryService.batch(flowId, batchId, userId);
     }
 
+    @GetMapping("/api/skill-flow-executions/batch/scripts")
+    public List<FlowCoordinator.BatchScript> batchScripts(
+        @RequestParam(name = "flowId") Long flowId,
+        @RequestParam(name = "batchId") String batchId,
+        @RequestHeader(name = "X-User-Id") String userId
+    ) {
+        return coordinator.batchScripts(flowId, batchId, userId);
+    }
+
+    @GetMapping("/api/skill-flow-executions/{id}/scripts")
+    public List<FlowCoordinator.BatchScript> executionScripts(
+        @PathVariable(name = "id") Long id,
+        @RequestHeader(name = "X-User-Id") String userId
+    ) {
+        return coordinator.executionScripts(id, userId);
+    }
+
+    public record ScriptRerunRequest(List<String> scriptIds) {}
+
+    @PostMapping("/api/skill-flow-executions/{id}/rerun-scripts")
+    public void rerunExecutionScripts(
+        @PathVariable(name = "id") Long id,
+        @RequestHeader(name = "X-User-Id") String userId,
+        @RequestBody ScriptRerunRequest request
+    ) {
+        coordinator.rerunExecutionScripts(id, userId, request.scriptIds());
+    }
+
+    public record BatchScriptRerunRequest(Long flowId, String batchId, List<String> scriptIds) {}
+
+    @PostMapping("/api/skill-flow-executions/batch/rerun-scripts")
+    public void rerunBatchScript(
+        @RequestHeader(name = "X-User-Id") String userId,
+        @RequestBody BatchScriptRerunRequest request
+    ) {
+        coordinator.rerunBatchScripts(request.flowId(), request.batchId(), userId, request.scriptIds());
+    }
+
+    @GetMapping("/api/skill-flow-executions/batch/script-preview")
+    public FlowCoordinator.ScriptSelectionPreview batchScriptPreview(
+        @RequestParam(name = "flowId") Long flowId,
+        @RequestParam(name = "batchId") String batchId,
+        @RequestHeader(name = "X-User-Id") String userId
+    ) {
+        return coordinator.batchScriptPreview(flowId, batchId, userId);
+    }
+
     public record BatchCancelRequest(Long flowId, String batchId, boolean all, List<Long> executionIds) {}
 
     @PostMapping("/api/skill-flow-executions/batch/cancel")

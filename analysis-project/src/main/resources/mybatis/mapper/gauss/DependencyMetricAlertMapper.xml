@@ -14,11 +14,26 @@
     FROM skill_metric_readiness WHERE data_date=#{dataDate} AND metric_id IN
     <foreach collection="metricIds" item="id" open="(" separator="," close=")">#{id}</foreach>
   </select>
+  <select id="hasSentReadyNotice" resultType="boolean">
+    SELECT EXISTS (
+      SELECT 1 FROM dependency_metric_alert_delivery
+      WHERE alert_date = #{dataDate} AND delivery_slot = 'READY' AND status = 'SUCCESS'
+    )
+  </select>
+  <select id="selectLatestWarningAt" resultType="java.time.LocalDateTime">
+    SELECT MAX(requested_at) FROM dependency_metric_alert_delivery
+    WHERE alert_date = #{dataDate} AND delivery_slot LIKE 'WARNING-%' AND status IN ('PENDING', 'SUCCESS')
+  </select>
   <insert id="claim" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
     INSERT INTO dependency_metric_alert_delivery
-      (alert_date, status, recipient_summary, cc_recipient_summary, content)
-    VALUES
-      (#{alertDate}, 'PENDING', #{recipientSummary}, #{ccRecipientSummary}, #{content})
+      (alert_date, delivery_slot, status, recipient_summary, cc_recipient_summary, content, requested_at)
+    SELECT #{alertDate}, #{deliverySlot}, 'PENDING', #{recipientSummary}, #{ccRecipientSummary}, #{content}, #{requestedAt}
+    <if test="deliverySlot != 'READY'">
+      WHERE NOT EXISTS (
+        SELECT 1 FROM dependency_metric_alert_delivery
+        WHERE alert_date = #{alertDate} AND delivery_slot = 'READY' AND status IN ('PENDING', 'SUCCESS')
+      )
+    </if>
   </insert>
   <update id="update">
     UPDATE dependency_metric_alert_delivery SET status=#{status}, error_message=#{errorMessage},

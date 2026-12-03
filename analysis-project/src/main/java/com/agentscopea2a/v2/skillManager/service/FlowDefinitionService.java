@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.text.Normalizer;
 import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -106,11 +107,13 @@ public class FlowDefinitionService {
         if (request.typeId() == null) throw new IllegalStateException("FlowTypeRequired: 请先选择已配置的任务类型");
         if (teamReports != null) request = teamReports.prepare(request, null);
         validateBasic(request, null);
+        String notifyScheduleRules = resolveNotifyScheduleRules(request, null);
         validateNameConflict(request.name(), null);
         if (Boolean.TRUE.equals(request.enabled())) {
             requireComplete(request, userId, null);
         }
         SkillFlow flow = toFlow(request, userId, null);
+        flow.setNotifyScheduleRules(notifyScheduleRules);
         flowMapper.insertFlow(flow);
         if (teamReports != null) teamReports.savePool(flow.getId(), request.teamReport());
         replaceChildren(flow.getId(), request, userId);
@@ -142,6 +145,7 @@ public class FlowDefinitionService {
             request = teamReports.prepare(request, existing);
         }
         validateBasic(request, id);
+        String notifyScheduleRules = resolveNotifyScheduleRules(request, existing.getNotifyScheduleRules());
         validateNameConflict(request.name(), id);
         if (Boolean.TRUE.equals(request.enabled())) {
             requireComplete(request, userId, id);
@@ -151,6 +155,7 @@ public class FlowDefinitionService {
         // 子表替换前读取旧配置，避免审计中的修改前节点、关键词已被新数据覆盖。
         List<ResourceChangeAuditService.Change> auditChanges = flowChanges(existing, request);
         SkillFlow updated = toFlow(request, existing.getCreatedBy(), existing.getCode());
+        updated.setNotifyScheduleRules(notifyScheduleRules);
         updated.setId(id);
         if (request.typeId() == null) updated.setTypeId(existing.getTypeId());
         if (request.teamReport() == null) updated.setTeamReportJson(existing.getTeamReportJson());
@@ -844,7 +849,8 @@ public class FlowDefinitionService {
             null,
             flow.getAutoTriggerEnabled(),
             flow.getTypeId(),
-            teamReports == null ? null : teamReports.config(flow)
+            teamReports == null ? null : teamReports.config(flow),
+            flow.getNotifyScheduleRules()
         );
     }
 
@@ -944,7 +950,8 @@ public class FlowDefinitionService {
             flow.getAutoTriggerEnabled(),
             flow.getTypeId(),
             flow.getPriority(),
-            teamReports == null ? null : teamReports.config(flow)
+            teamReports == null ? null : teamReports.config(flow),
+            flow.getNotifyScheduleRules()
         );
     }
 
@@ -986,6 +993,43 @@ public class FlowDefinitionService {
         }
         // Task-level overrides are retired, including historical selections.
         return MetricDependencyResolver.resolve(false, List.of(), defaults);
+    }
+
+    private String resolveNotifyScheduleRules(SkillFlowDefinitionRequest request, String existing) {
+        String rules = request.notifyScheduleRules() == null ? existing : request.notifyScheduleRules();
+        if (rules == null || rules.isBlank()) return null;
+        JsonNode days;
+        try {
+            days = objectMapper.readTree(rules);
+            // 历史执行规则也可能以星期为键保存，首次回填后继续兼容。
+            if (rules.length() > 256 || (!days.isArray() && !days.isObject())) {
+                throw new IllegalStateException("FlowValidationFailed: 自动邮件通知规则格式不正确");
+            }
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("FlowValidationFailed: 自动邮件通知规则格式不正确", e);
+        }
+        if (days.isEmpty()) return null;
+        Set<String> selectedDays = new HashSet<>();
+        if (days.isObject()) {
+            days.fields().forEachRemaining(field -> {
+                if (field.getValue().isArray()) selectedDays.add(field.getKey());
+            });
+        } else {
+            for (JsonNode day : days) {
+                if (day.isTextual()) selectedDays.add(day.textValue());
+            }
+        }
+        int validDays = 0;
+        for (DayOfWeek day : DayOfWeek.values()) {
+            String key = day.name().substring(0, 3);
+            if (!selectedDays.contains(key)) continue;
+            validDays++;
+            if (!SkillJobService.runsOn(request.scheduleRules(), day)) {
+                throw new IllegalStateException("FlowValidationFailed: 自动邮件通知规则只能选择自动触发规则内的日期");
+            }
+        }
+        if (validDays != days.size()) throw new IllegalStateException("FlowValidationFailed: 自动邮件通知规则格式不正确");
+        return rules;
     }
 
     private SkillFlow toFlow(SkillFlowDefinitionRequest request, String createdBy, String existingCode) {

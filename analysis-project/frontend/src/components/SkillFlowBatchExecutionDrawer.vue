@@ -6,6 +6,7 @@ import {
   cancelSkillFlowBatchExecutions,
   listSkillFlowBatchExecutions,
   type BatchNotificationSelection,
+  type ScriptRerunScope,
 } from '../api/skillFlow';
 import type { SkillFlowExecution } from '../types/skillFlow';
 import { batchUserNames, currentUserId } from '../api/skill';
@@ -14,6 +15,7 @@ import { formatDuration } from '../utils/flowDuration.js';
 import SkillFlowBatchNotificationModal from './SkillFlowBatchNotificationModal.vue';
 import SkillFlowExecutionNotificationModal from './SkillFlowExecutionNotificationModal.vue';
 import SkillFlowExecutionDrawer from './SkillFlowExecutionDrawer.vue';
+import SkillFlowScriptRerunDialog from './SkillFlowScriptRerunDialog.vue';
 
 const props = defineProps<{
   flowId: number | null;
@@ -38,6 +40,8 @@ const notificationId = ref<number | null>(null);
 const detailOpen = ref(false);
 const detailId = ref<number | null>(null);
 const reportKeyword = ref('');
+const scriptDialogOpen = ref(false);
+const scriptScope = ref<ScriptRerunScope | null>(null);
 const page = ref(1);
 const pageSize = ref(10);
 let generation = 0;
@@ -52,12 +56,18 @@ function stopPolling() {
 
 const nodeDurationHelp = '所有节点每次执行耗时的累计值，包含失败、重试和重跑的执行耗时，不包含排队、等指标和等待重试或重跑的时间。';
 const elapsedDurationHelp = '从任务首次创建到最终结束实际经过的时间，包含节点执行、汇总、排队、等指标和等待重试或重跑的时间。';
-const eligible = computed(() => rows.value.filter((row) =>
-  row.triggerType === 'MANUAL' &&
-  row.triggerUserId === currentUserId() &&
-  !!row.reportPath &&
-  ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'].includes(row.status)
-));
+const reportStatuses = ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'];
+function canNotify(row: SkillFlowExecution) {
+  return row.triggerUserId === currentUserId() && !!row.reportPath && reportStatuses.includes(row.status);
+}
+const eligible = computed(() => rows.value.filter((row) => row.triggerType === 'MANUAL' && canNotify(row)));
+function openScriptRerun() {
+  const { flowId, batchId } = props;
+  if (!flowId || !batchId) return;
+  scriptScope.value = { flowId, batchId };
+  scriptDialogOpen.value = true;
+}
+
 const filteredRows = computed(() => {
   const keyword = reportKeyword.value.trim().toLocaleLowerCase('zh-CN');
   return keyword
@@ -97,6 +107,7 @@ async function load(silent = false) {
   stopPolling();
   const current = ++generation;
   if (!silent) {
+    scriptDialogOpen.value = false;
     selected.value = new Set();
     selectedForCancellation.value = new Set();
     reportKeyword.value = '';
@@ -143,7 +154,9 @@ watch(
   (lastPage) => { if (page.value > lastPage) page.value = lastPage; }
 );
 
-function selectable(row: SkillFlowExecution) { return eligible.value.some((item) => item.id === row.id); }
+function selectable(row: SkillFlowExecution) {
+  return eligible.value.some(item => item.id === row.id);
+}
 function toggle(row: SkillFlowExecution) {
   if (!selectable(row)) return;
   const next = new Set(selected.value);
@@ -203,7 +216,7 @@ async function cancelReports(all: boolean) {
     const title = all ? '终止本批次' : '终止所选';
     try {
       await ElMessageBox.confirm(
-        `确定${title}吗？当前有 ${count} 份报告待处理。正在执行的节点结束后将丢弃结果，后续节点停止执行。`,
+        `确定${title}吗？当前有 ${count} 份报告待处理。系统会请求中断正在执行的节点，并停止调度后续节点。`,
         title,
         { confirmButtonText: '终止', cancelButtonText: '返回', type: 'warning' },
       );
@@ -226,6 +239,13 @@ async function cancelReports(all: boolean) {
   }
 }
 
+async function scriptsRerun(executionIds: number[]) {
+  const affected = new Set(executionIds);
+  selected.value = new Set([...selected.value].filter(id => !affected.has(id)));
+  emit('changed');
+  await load(true);
+}
+
 async function sent(result: { sentExecutionIds: number[]; failedExecutionIds: number[] }) {
   if (result.failedExecutionIds.length) ElMessage.warning(`成功 ${result.sentExecutionIds.length} 份，失败 ${result.failedExecutionIds.length} 份`);
   else ElMessage.success(`已提交 ${result.sentExecutionIds.length} 份报告通知`);
@@ -245,6 +265,7 @@ async function sent(result: { sentExecutionIds: number[]; failedExecutionIds: nu
         <div class="batch-toolbar">
           <input v-model="reportKeyword" type="search" aria-label="搜索报告名称" placeholder="搜索报告名称" />
           <div class="batch-actions">
+            <button type="button" class="btn-action" :disabled="loading" @click="openScriptRerun">重跑脚本</button>
             <button type="button" class="btn-action" :disabled="!selected.size" @click="selected = new Set()">清空</button>
             <button type="button" class="btn-action primary" :disabled="!selected.size" @click="previewOpen = true">批量通知（{{ selected.size }}）</button>
             <template v-if="showCancellation">
@@ -284,7 +305,7 @@ async function sent(result: { sentExecutionIds: number[]; failedExecutionIds: nu
                 <td class="col-time">{{ formatTime(row.createdAt) }}</td>
                 <td :title="nodeDurationHelp">{{ activeDuration(row) }}</td>
                 <td>{{ duration(row.createdAt, row.completedAt) }}</td>
-                <td class="col-actions"><button type="button" class="btn-action primary" @click="showDetail(row)">查看详情</button><button v-if="selectable(row)" type="button" class="btn-action" @click="showNotification(row)">通知</button></td>
+                <td class="col-actions"><button type="button" class="btn-action primary" @click="showDetail(row)">查看详情</button><button v-if="canNotify(row)" type="button" class="btn-action" @click="showNotification(row)">通知</button></td>
               </tr></tbody>
             </table>
           </div>
@@ -292,6 +313,13 @@ async function sent(result: { sentExecutionIds: number[]; failedExecutionIds: nu
         <footer>
           <el-pagination v-if="filteredRows.length" v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[10, 20, 50]" :total="filteredRows.length" layout="total, sizes, prev, pager, next" />
         </footer>
+    <SkillFlowScriptRerunDialog
+      v-model:open="scriptDialogOpen"
+      :scope="scriptScope"
+      available
+      scope-label="仅限本人触发且已结束的团队报告批次。"
+      @submitted="scriptsRerun"
+    />
     <SkillFlowBatchNotificationModal v-model:open="previewOpen" :selection="selection" @sent="sent" />
     <SkillFlowExecutionNotificationModal v-model:open="notificationOpen" :execution-id="notificationId" @sent="emit('changed')" />
     <SkillFlowExecutionDrawer v-model:open="detailOpen" :execution-id="detailId" />

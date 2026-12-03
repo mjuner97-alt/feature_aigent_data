@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, useId, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { Calendar, Message } from '@element-plus/icons-vue';
 import {
   previewReportParams,
   createSkillFlow,
@@ -40,10 +41,14 @@ import MailRecipientDialog from './MailRecipientDialog.vue';
 import NotifyBodyTemplateEditor from './NotifyBodyTemplateEditor.vue';
 import FlowExecutorPicker from './FlowExecutorPicker.vue';
 import ScheduleRulesEditor from './ScheduleRulesEditor.vue';
+import { parseScheduleRules } from '../utils/scheduleRules';
 import { scrollToEditorSection } from '../utils/editorNavigation.js';
 import { listReportProcesses } from '../api/reportProcess';
 import type { ReportProcess } from '../types/reportProcess';
 import { captureEditorState, restoreEditorState, type LongTaskEditorState } from '../utils/longTaskEditorState';
+
+const schedulePanelId = useId();
+const mailScheduleHint = '开启邮件通知后，按数据日期的星期判断是否发送。留空时，所有自动执行日都可在报告生成成功后发送邮件。';
 
 const props = withDefaults(
   defineProps<{
@@ -157,6 +162,7 @@ function emptyForm(): SkillFlowInput {
     enabled: true,
     autoTriggerEnabled: false,
     scheduleRules: null,
+    notifyScheduleRules: null,
     notifyEnabled: true,
     executors: [],
     notifyContactName: '',
@@ -204,8 +210,15 @@ async function backfillContactName(creatorId: string) {
   }
 }
 
+const executionDays = computed(() => Object.keys(parseScheduleRules(form.value.scheduleRules)));
+const notificationOutsideSchedule = computed(() =>
+  executionDays.value.length > 0 &&
+  Object.keys(parseScheduleRules(form.value.notifyScheduleRules)).some((day) => !executionDays.value.includes(day))
+);
+
 const validationErrors = computed(() => {
   const errors: string[] = [];
+  if (notificationOutsideSchedule.value) errors.push('自动邮件通知规则只能选择自动触发规则内的日期');
   if (!isEdit.value && !props.createType) errors.push('请先选择已配置的任务类型');
   if (form.value.teamReport && !form.value.teamReport.departmentId) errors.push('请选择部门');
   if (form.value.teamReport && !form.value.teamReport.targets.length) errors.push('请至少维护一个执行对象');
@@ -301,14 +314,26 @@ async function searchSkills(query: string) {
   }
 }
 
+let scriptSearchSeq = 0;
 async function searchScripts(query = '') {
+  const seq = ++scriptSearchSeq;
   scriptLoading.value = true;
   try {
-    scripts.value = await listAllEnabledEntries(query);
+    const results = await listAllEnabledEntries(query);
+    if (seq !== scriptSearchSeq) return;
+    const selectedIds = new Set(form.value.nodes.map((node) => node.scriptId));
+    const resultIds = new Set(results.map((script) => script.scriptId));
+    scripts.value = [
+      ...scripts.value.filter((script) => selectedIds.has(script.scriptId) && !resultIds.has(script.scriptId)),
+      ...results,
+    ];
   } catch {
-    scripts.value = [];
+    if (seq === scriptSearchSeq) {
+      const selectedIds = new Set(form.value.nodes.map((node) => node.scriptId));
+      scripts.value = scripts.value.filter((script) => selectedIds.has(script.scriptId));
+    }
   } finally {
-    scriptLoading.value = false;
+    if (seq === scriptSearchSeq) scriptLoading.value = false;
   }
 }
 
@@ -324,22 +349,23 @@ async function ensureScriptSchema(scriptId: string | null | undefined): Promise<
   if (scriptSchemas.value[row.id]) return scriptSchemas.value[row.id];
   const pending = scriptSchemaRequests.get(row.id);
   if (pending) return pending;
-  const request = (async () => {
-    let items: ParamSchemaItem[] = [];
+  const request = Promise.resolve().then(async () => {
     try {
       // Some deployments include paramsSchema in the list response; use it first
       // so the editor still initializes when the detail endpoint is unavailable.
       // Otherwise fetch the detail record, which is the authoritative source.
       const rawSchema = row.paramsSchema?.trim() || (await getEntry(row.id)).paramsSchema || '[]';
       const parsed = JSON.parse(rawSchema);
-      if (Array.isArray(parsed)) items = parsed.filter((item: any) => item && typeof item.name === 'string');
+      if (!Array.isArray(parsed)) return [];
+      const items: ParamSchemaItem[] = parsed.filter((item) => item && typeof item.name === 'string');
+      scriptSchemas.value = { ...scriptSchemas.value, [row.id]: items };
+      return items;
     } catch {
-      /* schema 解析失败按无参数处理,保存/试跑时由后端兜底校验 */
+      return [];
+    } finally {
+      scriptSchemaRequests.delete(row.id);
     }
-    scriptSchemas.value = { ...scriptSchemas.value, [row.id]: items };
-    scriptSchemaRequests.delete(row.id);
-    return items;
-  })();
+  });
   scriptSchemaRequests.set(row.id, request);
   return request;
 }
@@ -806,6 +832,7 @@ function normalizeFlow(flow: SkillFlow): SkillFlowInput {
     enabled: flow.enabled !== false,
     autoTriggerEnabled: flow.autoTriggerEnabled === true,
     scheduleRules: flow.scheduleRules ?? null,
+    notifyScheduleRules: flow.notifyScheduleRules ?? null,
     notifyEnabled: flow.notifyEnabled !== false,
     executors: [...new Set(flow.executors || [])].filter((id) => id !== flow.createdBy),
     notifyContactName: flow.notifyContactName?.trim() || '',
@@ -994,10 +1021,6 @@ async function load() {
         ].filter((id) => !notifyReceivers.value.includes(id));
         receiverNames.value = await batchUserNames([...notifyReceivers.value, ...ccReceivers.value]);
       }
-      // Do not fetch one script detail per node while opening the editor.
-      // schemaFor() already renders persisted values via inferParamSchema;
-      // the authoritative schema is fetched lazily when the node is edited or
-      // debugged.
     } catch (e) {
       error.value = e instanceof Error ? e.message : '加载流程失败';
     }
@@ -1098,6 +1121,13 @@ watch(
   { deep: true }
 );
 watch(
+  () => [scriptsById.value, form.value.nodes.map((node) => node.scriptId)] as const,
+  ([, scriptIds]) => {
+    for (const scriptId of new Set(scriptIds)) void ensureScriptSchema(scriptId);
+  },
+);
+
+watch(
   () => [props.open, props.editId, props.copyFromId, props.createType?.id] as const,
   ([open]) => {
     if (open) load();
@@ -1172,16 +1202,44 @@ defineExpose({ isDirty });
                     ><input v-model="form.enabled" type="checkbox" /><span>保存后启用流程</span></label
                   >
                 </div>
-                <div class="auto-trigger-panel" :class="{ active: form.autoTriggerEnabled }">
-                  <label class="toggle-row auto-trigger-toggle"
-                    ><input v-model="form.autoTriggerEnabled" type="checkbox" /><span>启用自动触发</span
-                    ><em>{{ form.autoTriggerEnabled ? '已开启' : '已关闭' }}</em></label
-                  >
-                  <label v-if="form.autoTriggerEnabled"
-                    ><span>自动触发定时规则</span><ScheduleRulesEditor v-model="form.scheduleRules" /><small
-                      >所选星期内，依赖数据准备完成后立即自动触发；不选默认每天都执行</small
-                    ></label
-                  >
+                <div class="auto-trigger-panel flow-schedule-panel" :class="{ active: form.autoTriggerEnabled }">
+                  <div class="flow-schedule-header">
+                    <label class="toggle-row auto-trigger-toggle">
+                      <input v-model="form.autoTriggerEnabled" type="checkbox" role="switch" />
+                      <span>启用自动触发</span>
+                    </label>
+                    <span class="flow-schedule-status">{{ form.autoTriggerEnabled ? '已开启' : '已关闭' }}</span>
+                  </div>
+                  <div v-if="form.autoTriggerEnabled || notificationOutsideSchedule" class="flow-schedule-rules">
+                    <section v-if="form.autoTriggerEnabled" class="flow-schedule-rule"
+                      :aria-labelledby="`${schedulePanelId}-trigger`">
+                      <h5 :id="`${schedulePanelId}-trigger`">
+                        <el-icon aria-hidden="true"><Calendar /></el-icon>
+                        自动触发定时规则
+                      </h5>
+                      <ScheduleRulesEditor v-model="form.scheduleRules" placeholder="每天执行" />
+                      <p>在所选星期，依赖数据准备完成后立即触发。留空时每天都可触发。</p>
+                    </section>
+                    <section class="flow-schedule-rule" :aria-labelledby="`${schedulePanelId}-mail`">
+                      <h5 :id="`${schedulePanelId}-mail`">
+                        <el-icon aria-hidden="true"><Message /></el-icon>
+                        自动邮件通知规则
+                      </h5>
+                      <ScheduleRulesEditor
+                        :model-value="form.notifyScheduleRules"
+                        :allowed-days="executionDays"
+                        title="选择自动邮件通知日"
+                        placeholder="所有自动执行日"
+                        :hint="mailScheduleHint"
+                        @update:model-value="form.notifyScheduleRules = $event ?? ''"
+                      />
+                      <p>{{ mailScheduleHint }}</p>
+                      <p>选定星期后，仅在对应的自动执行日发送。可选范围随自动触发规则更新。</p>
+                      <p v-if="notificationOutsideSchedule" class="flow-schedule-warning" role="alert">
+                        有通知日超出自动触发规则，请重新选择。
+                      </p>
+                    </section>
+                  </div>
                 </div>
               </section>
 
@@ -2227,6 +2285,66 @@ input, select, textarea { box-sizing: border-box; width: 100%; border: 1px solid
 .team-mail-panel .auto-trigger-toggle input { flex: 0 0 38px; }
 .team-mail-panel .auto-trigger-toggle input:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; }
 .team-mail-hint { margin: 6px 0 0; color: #64748b; font-size: 12px; line-height: 1.7; }
+.auto-trigger-panel.flow-schedule-panel {
+  padding: 14px 16px;
+  border-color: #dbe4ef;
+  background: #f8fafc;
+}
+.auto-trigger-panel.flow-schedule-panel.active {
+  border-color: #c7d9f2;
+  background: #f4f8fd;
+}
+.flow-schedule-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.flow-schedule-header .auto-trigger-toggle > span { color: #1e293b; font-size: 14px; }
+.flow-schedule-header .auto-trigger-toggle input { flex: 0 0 38px; }
+.flow-schedule-header .auto-trigger-toggle input:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; }
+.flow-schedule-status {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #e9eef5;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.active > .flow-schedule-header .flow-schedule-status { background: #e1edff; color: #1d4ed8; }
+.flow-schedule-rules {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.flow-schedule-rule {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #dbe4ef;
+  border-radius: 8px;
+  background: #fff;
+}
+.flow-schedule-rule:only-child { grid-column: 1 / -1; }
+.flow-schedule-rule h5 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 2px;
+  color: #1e293b;
+  font-size: 14px;
+}
+.flow-schedule-rule h5 .el-icon { color: #2563eb; font-size: 16px; }
+.flow-schedule-rule p { margin: 0; color: #52647c; font-size: 12px; line-height: 1.6; }
+.flow-schedule-rule .flow-schedule-warning { color: #b42318; }
+@media (max-width: 960px) {
+  .flow-schedule-rules { grid-template-columns: minmax(0, 1fr); }
+}
 #flow-team-report .section-heading { flex-wrap: wrap; }
 #flow-team-report .section-heading > .btn { flex-shrink: 0; white-space: nowrap; }
 @media (max-width: 760px) { .drawer { width: 100vw; }.basic-row { grid-template-columns: 1fr; flex-direction: column; align-items: stretch; }.trigger-row { grid-template-columns: 1fr auto 30px; }.drawer-body { padding: 14px; } }

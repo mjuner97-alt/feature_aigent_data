@@ -154,7 +154,7 @@ async function retryFailedNodes() { if (!props.executionId) return; retrying.val
 async function cancelExecution() {
   if (!props.executionId) return;
   try {
-    await ElMessageBox.confirm('确定终止该长任务吗？正在执行的节点完成后其结果将被丢弃，后续节点不再执行。', '终止任务',
+    await ElMessageBox.confirm('确定终止该长任务吗？系统会请求中断正在执行的节点，并停止调度后续节点。', '终止任务',
       { confirmButtonText: '终止', cancelButtonText: '继续执行', type: 'warning' });
   } catch { return; }
   cancelling.value = true;

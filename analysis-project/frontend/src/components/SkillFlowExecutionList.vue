@@ -62,8 +62,8 @@ function statusText(value: string) {
         SUCCESS: '成功',
         PARTIAL_SUCCESS: '部分成功',
         FAILED: '失败',
-        CANCELLED: '已取消',
-        CANCEL_REQUESTED: '取消中',
+        CANCELLED: '已终止',
+        CANCEL_REQUESTED: '终止中',
       } as Record<string, string>
     )[value] || value
   );
@@ -166,7 +166,7 @@ const cancelling = ref<number | null>(null);
 async function cancelExecution(item: SkillFlowExecution) {
   try {
     await ElMessageBox.confirm(
-      `确定终止长任务「${item.flowName}」#${item.id} 吗？正在执行的节点完成后其结果将被丢弃，后续节点不再执行。`,
+      `确定终止长任务「${item.flowName}」#${item.id} 吗？系统会请求中断正在执行的节点，并停止调度后续节点。`,
       '终止任务',
       { confirmButtonText: '终止', cancelButtonText: '继续执行', type: 'warning' }
     );

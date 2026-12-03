@@ -124,7 +124,7 @@ public class FlowBatchNotificationService {
     private boolean eligible(SkillFlowExecution execution) {
         FlowExecutionStatus status = execution.getStatus();
         return execution.getBatchId() != null &&
-            execution.getTriggerType() == FlowTriggerType.MANUAL &&
+            execution.effectiveTriggerType() == FlowTriggerType.MANUAL &&
             status != null && status.terminal() && status != FlowExecutionStatus.CANCELLED &&
             execution.getReportPath() != null && !execution.getReportPath().isBlank();
     }

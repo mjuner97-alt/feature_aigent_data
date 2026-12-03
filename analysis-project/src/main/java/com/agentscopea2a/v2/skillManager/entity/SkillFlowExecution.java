@@ -42,6 +42,8 @@ public class SkillFlowExecution {
     private Integer maxParallelismSnapshot;
     /** 创建执行时的通知开关快照。 */
     private Boolean notifyEnabledSnapshot;
+    private Boolean skipAutomaticReportEmail;
+    private Boolean scriptRerun;
     private String notifyContactNameSnapshot;
     private String notifyContactPhoneSnapshot;
     /** 通知邮件正文模板快照;{链接} 占位符发送时替换为报告链接,空=系统默认文案。 */
@@ -91,4 +93,7 @@ public class SkillFlowExecution {
     private Integer completedNodeCount;
     /** 列表查询聚合的各节点尝试耗时之和（秒），非执行表持久化字段；并行节点耗时相加，区别于任务总历时。 */
     private Long activeDurationSeconds;
+    public FlowTriggerType effectiveTriggerType() {
+        return Boolean.TRUE.equals(scriptRerun) ? FlowTriggerType.MANUAL : triggerType;
+    }
 }

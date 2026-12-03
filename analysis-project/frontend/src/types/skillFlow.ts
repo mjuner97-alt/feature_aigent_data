@@ -94,6 +94,7 @@ export interface SkillFlow {
   teamReport?: TeamReportConfig | null;
   priority?: number;
   scheduleRules?: string | null;
+  notifyScheduleRules?: string | null;
   autoTriggerEnabled?: boolean;
   maxParallelism: number;
   notifyEnabled: boolean;
@@ -124,6 +125,7 @@ export interface SkillFlowInput {
   teamReport?: TeamReportConfig | null;
   priority?: number;
   scheduleRules?: string | null;
+  notifyScheduleRules?: string | null;
   autoTriggerEnabled?: boolean;
   maxParallelism?: number;
   notifyEnabled: boolean;

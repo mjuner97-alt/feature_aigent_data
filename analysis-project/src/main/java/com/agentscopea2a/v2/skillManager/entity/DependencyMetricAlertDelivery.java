@@ -8,6 +8,7 @@ import java.time.LocalDateTime;
 public class DependencyMetricAlertDelivery {
     private Long id;
     private LocalDate alertDate;
+    private String deliverySlot;
     private String status;
     private String recipientSummary;
     private String ccRecipientSummary;

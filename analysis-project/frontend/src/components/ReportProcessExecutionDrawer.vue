@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SkillFlowScriptRerunDialog from './SkillFlowScriptRerunDialog.vue';
 import { computed, onUnmounted, ref, watch } from 'vue';
 import SkillFlowExecutionNotificationModal from './SkillFlowExecutionNotificationModal.vue';
 import { useRouter } from 'vue-router';
@@ -13,12 +14,22 @@ const props = withDefaults(defineProps<{ open: boolean; executionId: number | nu
 const emit = defineEmits<{ (e: 'update:open', open: boolean): void; (e: 'changed'): void }>();
 const router = useRouter();
 const execution = ref<SkillFlowExecution | null>(null);
+const scriptDialogOpen = ref(false);
+const scriptScope = computed(() => props.executionId ? { executionId: props.executionId } : null);
+watch(() => [props.open, props.executionId], () => { scriptDialogOpen.value = false; });
 const loading = ref(false);
 const error = ref('');
 const notificationOpen = ref(false);
 const retrying = ref<string | null>(null);
 const cancelling = ref(false);
 const isOwner = computed(() => execution.value?.triggerUserId === currentUserId());
+const canRerunScripts = computed(() => isOwner.value &&
+  ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED', 'CANCELLED'].includes(execution.value?.status ?? ''));
+
+async function scriptsRerun() {
+  await load();
+  emit('changed');
+}
 // 可终止 = 本人触发 且 尚未开始收尾(汇总中不再提供终止;取消中/已终态不显示)
 const cancellable = computed(() => isOwner.value && ['WAITING_METRICS', 'QUEUED', 'RUNNING'].includes(execution.value?.status ?? ''));
 const reportError = ref('');
@@ -149,7 +160,7 @@ async function retryFailedNodes() { if (!props.executionId) return; retrying.val
 async function cancelExecution() {
   if (!props.executionId) return;
   try {
-    await ElMessageBox.confirm(`确定终止该${props.recordLabel}吗？正在执行的节点完成后其结果将被丢弃，后续节点不再执行。`, '终止任务',
+    await ElMessageBox.confirm(`确定终止该${props.recordLabel}吗？系统会请求中断正在执行的节点，并停止调度后续节点。`, '终止任务',
       { confirmButtonText: '终止', cancelButtonText: '继续执行', type: 'warning' });
   } catch { return; }
   cancelling.value = true;
@@ -181,7 +192,7 @@ onUnmounted(stopPolling);
           <div v-if="loading" class="empty">加载中…</div>
           <div v-else-if="error" class="error">{{ error }}</div>
           <template v-else-if="execution">
-            <section class="summary"><div><span>状态</span><strong class="status" :class="statusClass(execution.status)">{{ statusText(execution.status) }}</strong><button v-if="cancellable" class="btn-link cancel-action" :disabled="cancelling" @click="cancelExecution">{{ cancelling ? '终止中…' : '终止任务' }}</button><button v-if="isOwner && execution.canRerunUnsent" class="btn-link" :disabled="!!retrying" @click="rerunUnsent">{{ retrying === 'unsent' ? '重跑中…' : '重跑本次执行' }}</button><button v-if="isOwner && execution.reportPath && ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'].includes(execution.status)" class="btn-link" @click="notificationOpen = true">发送通知</button></div><div v-if="shouldShowMetricReadiness(execution.triggerType)"><span>指标</span><strong>{{ execution.readyMetricCount }} / {{ execution.requiredMetricCount }} 已就绪</strong></div><div><span>节点</span><strong>{{ execution.completedNodeCount ?? 0 }} / {{ execution.totalNodeCount ?? execution.nodes?.length ?? 0 }} 已完成</strong></div></section>
+            <section class="summary"><div><span>状态</span><strong class="status" :class="statusClass(execution.status)">{{ statusText(execution.status) }}</strong><button v-if="cancellable" class="btn-link cancel-action" :disabled="cancelling" @click="cancelExecution">{{ cancelling ? '终止中…' : '终止任务' }}</button><button v-if="canRerunScripts" class="btn-link" :disabled="!!retrying" @click="scriptDialogOpen = true">按脚本重跑</button><button v-if="isOwner && execution.canRerunUnsent" class="btn-link" :disabled="!!retrying" @click="rerunUnsent">{{ retrying === 'unsent' ? '重跑中…' : '重跑本次执行' }}</button><button v-if="isOwner && execution.reportPath && ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED'].includes(execution.status)" class="btn-link" @click="notificationOpen = true">发送通知</button></div><div v-if="shouldShowMetricReadiness(execution.triggerType)"><span>指标</span><strong>{{ execution.readyMetricCount }} / {{ execution.requiredMetricCount }} 已就绪</strong></div><div><span>节点</span><strong>{{ execution.completedNodeCount ?? 0 }} / {{ execution.totalNodeCount ?? execution.nodes?.length ?? 0 }} 已完成</strong></div></section>
             <section class="summary">
               <div><span>触发人</span><strong>{{ execution.triggerUserName && execution.triggerUserId ? `${execution.triggerUserName}(${execution.triggerUserId})` : execution.triggerUserName || execution.triggerUserId || '-' }}</strong></div>
               <div><span>发起时间</span><strong>{{ formatTime(execution.createdAt) }}</strong></div>
@@ -196,6 +207,12 @@ onUnmounted(stopPolling);
       </section>
     </div>
   </Teleport>
+  <SkillFlowScriptRerunDialog
+    v-model:open="scriptDialogOpen"
+    :scope="scriptScope"
+    :available="canRerunScripts"
+    @submitted="scriptsRerun"
+  />
   <SkillFlowExecutionNotificationModal v-model:open="notificationOpen" :execution-id="executionId" @sent="notificationSent" />
 </template>
 

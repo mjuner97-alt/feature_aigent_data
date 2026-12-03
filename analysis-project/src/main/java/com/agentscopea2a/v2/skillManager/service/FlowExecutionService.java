@@ -676,6 +676,10 @@ public class FlowExecutionService {
             .maxParallelismSnapshot(SkillFlowProperties.WORKER_COUNT)
             // 通知配置快照:执行期间以快照为准,发通知时不再回读流程定义
             .notifyEnabledSnapshot(flow.getNotifyEnabled())
+            .skipAutomaticReportEmail(
+                triggerType == FlowTriggerType.AUTO_METRIC &&
+                    !SkillJobService.runsOn(flow.getNotifyScheduleRules(), dataDate.getDayOfWeek())
+            )
             // 缺省联系人不保存创建人 ID；完成通知阶段会按创建人查询真实姓名。
             .notifyContactNameSnapshot(
                 flow.getNotifyContactName() == null || flow.getNotifyContactName().isBlank()
@@ -914,46 +918,15 @@ public class FlowExecutionService {
         return Optional.of(execution);
     }
 
-    /**
-     * 按执行 ID 取消(前端长任务列表/详情的"终止"按钮):直接落终态 CANCELLED,
-     * 前端立即显示"已取消"。正在执行的节点由 worker 跑完后在软取消检查点
-     * (FlowCoordinator#executeNode)丢弃结果,后续节点不会再被认领执行。
-     * 与 {@link FlowCoordinator#advance} 对 CANCELLED 的善后分支保持兼容。
-     */
+    /** 按执行 ID 终止长任务或单份报告。 */
     @Transactional("gaussCustomerTransactionManager")
     public SkillFlowExecution cancel(Long executionId) {
         var candidate = mapper.selectFlowExecutionById(executionId);
-        if (candidate != null && candidate.getBatchId() != null) {
-            teamReports.lock(candidate.getFlowId());
-            candidate = mapper.selectFlowExecutionForUpdate(executionId);
-            if (!canCancelBatchExecution(candidate)) throw new IllegalStateException("当前状态无法终止");
-            cancelBatchExecution(candidate, LocalDateTime.now(clock));
-            if (candidate.getStatus() == FlowExecutionStatus.CANCELLED) {
-                events.publishEvent(new FlowQueuedEvent(candidate.getId()));
-            }
-            return candidate;
-        }
-        // 锁定流程行,串行化同一执行上的取消/重跑等状态修改(与 FlowCoordinator.retryNode 同款)
+        if (candidate != null && candidate.getBatchId() != null) teamReports.lock(candidate.getFlowId());
         SkillFlowExecution execution = mapper.selectFlowExecutionForUpdate(executionId);
-        if (execution == null) throw new IllegalArgumentException("执行不存在: " + executionId);
-        if (execution.getStatus() == null || execution.getStatus().terminal()) throw new IllegalStateException(
-            "执行已结束,无法取消"
-        );
-        LocalDateTime now = LocalDateTime.now(clock);
-        execution.setCancelRequestedAt(now);
-        execution.setStatus(FlowExecutionStatus.CANCELLED);
-        execution.setActiveGuardKey(null);
-        execution.setCompletedAt(now);
-        mapper.updateExecution(execution);
-        // 所有未终态节点(含正在执行的)一并置 CANCELLED;在跑节点的 worker 结束后
-        // 会发现流程已取消,直接丢弃结果,不会覆盖这里的终态。
-        for (SkillFlowNodeExecution node : mapper.selectNodeExecutions(execution.getId())) {
-            if (node.getStatus() != null && !node.getStatus().terminal()) {
-                node.setStatus(FlowNodeExecutionStatus.CANCELLED);
-                node.setCompletedAt(now);
-                mapper.updateNodeExecution(node);
-            }
-        }
+        if (!canCancelExecution(execution)) throw new IllegalStateException("当前状态无法终止");
+        cancelExecution(execution, LocalDateTime.now(clock));
+        if (execution.getBatchId() != null) events.publishEvent(new FlowQueuedEvent(execution.getId()));
         return execution;
     }
 
@@ -978,46 +951,39 @@ public class FlowExecutionService {
         if (!all && targets.size() != selectedIds.size()) throw new IllegalArgumentException("所选执行不属于当前批次");
 
         int cancelled = 0;
-        int cancelling = 0;
         Long wakeupExecutionId = null;
         LocalDateTime now = LocalDateTime.now(clock);
         for (SkillFlowExecution target : targets) {
-            if (!canCancelBatchExecution(target)) continue;
-            cancelBatchExecution(target, now);
-            if (target.getStatus() == FlowExecutionStatus.CANCEL_REQUESTED) {
-                cancelling++;
-            } else {
-                cancelled++;
-                wakeupExecutionId = target.getId();
-            }
+            if (!canCancelExecution(target)) continue;
+            cancelExecution(target, now);
+            cancelled++;
+            wakeupExecutionId = target.getId();
         }
         if (wakeupExecutionId != null) events.publishEvent(new FlowQueuedEvent(wakeupExecutionId));
-        return new BatchCancelResult(cancelled, cancelling, targets.size() - cancelled - cancelling);
+        return new BatchCancelResult(cancelled, 0, targets.size() - cancelled);
     }
 
-    private static boolean canCancelBatchExecution(SkillFlowExecution execution) {
+    private static boolean canCancelExecution(SkillFlowExecution execution) {
         return execution != null && (execution.getStatus() == FlowExecutionStatus.WAITING_METRICS ||
             execution.getStatus() == FlowExecutionStatus.QUEUED || execution.getStatus() == FlowExecutionStatus.RUNNING);
     }
 
-    private void cancelBatchExecution(SkillFlowExecution execution, LocalDateTime now) {
-        List<SkillFlowNodeExecution> nodes = mapper.selectNodeExecutions(execution.getId());
-        boolean live = nodes.stream().anyMatch(n -> n.getStatus() == FlowNodeExecutionStatus.RUNNING &&
-            n.getLeaseExpiresAt() != null && n.getLeaseExpiresAt().isAfter(now));
+    private void cancelExecution(SkillFlowExecution execution, LocalDateTime now) {
         execution.setCancelRequestedAt(now);
-        execution.setStatus(live ? FlowExecutionStatus.CANCEL_REQUESTED : FlowExecutionStatus.CANCELLED);
-        if (!live) {
-            execution.setActiveGuardKey(null);
-            execution.setCompletedAt(now);
-        }
+        execution.setStatus(FlowExecutionStatus.CANCELLED);
+        execution.setActiveGuardKey(null);
+        execution.setCompletedAt(now);
         mapper.updateExecution(execution);
-        for (var node : nodes) {
-            if (!node.getStatus().terminal() && (!live || node.getStatus() != FlowNodeExecutionStatus.RUNNING)) {
-                node.setStatus(FlowNodeExecutionStatus.CANCELLED);
-                node.setCompletedAt(now);
-                mapper.updateNodeExecution(node);
-            }
+        for (var node : mapper.selectNodeExecutions(execution.getId())) {
+            if (node.getStatus() == null || node.getStatus().terminal()) continue;
+            node.setStatus(FlowNodeExecutionStatus.CANCELLED);
+            node.setCompletedAt(now);
+            node.setNextRunAt(null);
+            node.setLeaseOwner(null);
+            node.setLeaseExpiresAt(null);
+            mapper.updateNodeExecution(node);
         }
+        events.publishEvent(new FlowCancelledEvent(execution.getId()));
     }
 
     /**

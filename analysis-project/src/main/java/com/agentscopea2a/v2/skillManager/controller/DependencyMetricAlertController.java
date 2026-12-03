@@ -8,9 +8,8 @@ import org.springframework.web.bind.annotation.*;
 /**
  * 依赖指标就绪预警手动触发入口，路径前缀 /api/dependency-metric-alert。
  *
- * <p>GET /check：手动执行每日 10 点的「指标就绪检查 + 邮件发送」逻辑，用于测试。
- * 按实际检查时间走定时同款链路（指标快照、收件人解析、创建投递记录、发送）；
- * 传 force=true 时跳过调度开关。执行时刻仅由定时器控制，内部不校验小时、分钟。
+ * <p>GET /check：按实际检查时间执行一次指标检查，并按定时任务相同的规则发送通知。
+ * 传 force=true 时跳过调度开关。
  * 所有调用仍限生产环境(prod)及周一至周五，force=true 也不能绕过。
  */
 @RestController

@@ -46,6 +46,7 @@
         <result column="report_process_id" property="reportProcessId"/>
         <result column="enabled" property="enabled"/>
         <result column="schedule_rules" property="scheduleRules"/>
+        <result column="notify_schedule_rules" property="notifyScheduleRules"/>
         <result column="auto_trigger_enabled" property="autoTriggerEnabled"/>
         <result column="max_parallelism" property="maxParallelism"/>
         <result column="notify_enabled" property="notifyEnabled"/>
@@ -125,6 +126,8 @@
         <result column="rendered_summary_question" property="renderedSummaryQuestion"/>
         <result column="max_parallelism_snapshot" property="maxParallelismSnapshot"/>
         <result column="notify_enabled_snapshot" property="notifyEnabledSnapshot"/>
+        <result column="skip_automatic_report_email" property="skipAutomaticReportEmail"/>
+        <result column="script_rerun" property="scriptRerun"/>
         <result column="notify_contact_name_snapshot" property="notifyContactNameSnapshot"/>
         <result column="notify_contact_phone_snapshot" property="notifyContactPhoneSnapshot"/>
         <result column="notify_body_template_snapshot" property="notifyBodyTemplateSnapshot"/>
@@ -224,7 +227,7 @@
 
     <!-- 各表公共列清单,供查询复用;新增列时记得同步维护 -->
     <sql id="flowColumns">
-        id, type_id, team_report_json, priority, code, name, description, task_question, summary_question_template, enabled, schedule_rules, auto_trigger_enabled,
+        id, type_id, team_report_json, priority, code, name, description, task_question, summary_question_template, enabled, schedule_rules, notify_schedule_rules, auto_trigger_enabled,
         max_parallelism, notify_enabled, notify_contact_name, notify_contact_phone, notify_body_template, notify_receivers, notify_receiver_triggers, chat_public,
         report_outline, report_process_id, created_by, created_at, updated_at, deleted_at
     </sql>
@@ -244,10 +247,10 @@
     <!-- 新建流程:保存编码/名称/任务问题/汇总模板/排程星期/并发数/通知开关 -->
     <insert id="insertFlow" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO skill_flow (team_report_json, type_id, priority, code, name, description, task_question, summary_question_template, enabled,
-                                schedule_rules, auto_trigger_enabled, max_parallelism, notify_enabled, notify_contact_name, notify_contact_phone, notify_body_template, notify_receivers, report_outline, report_process_id,
+                                schedule_rules, notify_schedule_rules, auto_trigger_enabled, max_parallelism, notify_enabled, notify_contact_name, notify_contact_phone, notify_body_template, notify_receivers, report_outline, report_process_id,
                                 notify_receiver_triggers, created_by)
         VALUES (#{teamReportJson}, #{typeId}, COALESCE(#{priority}, 0), #{code}, #{name}, #{description}, #{taskQuestion}, #{summaryQuestionTemplate}, #{enabled},
-                #{scheduleRules}, #{autoTriggerEnabled}, #{maxParallelism}, #{notifyEnabled}, #{notifyContactName}, #{notifyContactPhone}, #{notifyBodyTemplate}, #{notifyReceivers},
+                #{scheduleRules}, #{notifyScheduleRules}, #{autoTriggerEnabled}, #{maxParallelism}, #{notifyEnabled}, #{notifyContactName}, #{notifyContactPhone}, #{notifyBodyTemplate}, #{notifyReceivers},
                 #{reportOutline}, #{reportProcessId}, #{notifyReceiverTriggers}, #{createdBy})
     </insert>
 
@@ -418,6 +421,7 @@
             report_process_id=#{reportProcessId},
             enabled=#{enabled},
             schedule_rules=#{scheduleRules},
+            notify_schedule_rules=#{notifyScheduleRules},
             auto_trigger_enabled=#{autoTriggerEnabled},
             max_parallelism=#{maxParallelism},
             notify_enabled=#{notifyEnabled},
@@ -629,12 +633,12 @@
     <insert id="insertFlowExecution" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO skill_flow_execution
         (type_id, batch_id, team_id, public_params_json, flow_id, flow_code, flow_name, summary_question_template_snapshot, max_parallelism_snapshot,
-         notify_enabled_snapshot, notify_contact_name_snapshot, notify_contact_phone_snapshot, notify_body_template_snapshot, notify_receivers_snapshot, cc_receivers_snapshot, notify_receiver_triggers_snapshot,
+         notify_enabled_snapshot, skip_automatic_report_email, notify_contact_name_snapshot, notify_contact_phone_snapshot, notify_body_template_snapshot, notify_receivers_snapshot, cc_receivers_snapshot, notify_receiver_triggers_snapshot,
          trigger_type, trigger_user_id, conversation_id, original_question, data_date,
          status, active_guard_key, required_metric_count, ready_metric_count, missing_metrics_json,
          report_process_id, report_outline_snapshot)
         VALUES (#{typeId}, #{batchId}, #{teamId}, #{publicParamsJson}, #{flowId}, #{flowCode}, #{flowName}, #{summaryQuestionTemplateSnapshot}, #{maxParallelismSnapshot},
-                #{notifyEnabledSnapshot}, #{notifyContactNameSnapshot}, #{notifyContactPhoneSnapshot}, #{notifyBodyTemplateSnapshot}, #{notifyReceiversSnapshot}, #{ccReceiversSnapshot}, #{notifyReceiverTriggersSnapshot},
+                #{notifyEnabledSnapshot}, #{skipAutomaticReportEmail}, #{notifyContactNameSnapshot}, #{notifyContactPhoneSnapshot}, #{notifyBodyTemplateSnapshot}, #{notifyReceiversSnapshot}, #{ccReceiversSnapshot}, #{notifyReceiverTriggersSnapshot},
                 #{triggerType}, #{triggerUserId}, #{conversationId},
                 #{originalQuestion}, #{dataDate}, #{status}, #{activeGuardKey}, #{requiredMetricCount},
                 #{readyMetricCount}, #{missingMetricsJson}, #{reportProcessId}, #{reportOutlineSnapshot})
@@ -717,7 +721,7 @@
     <!-- 执行记录管理列表:按触发用户/状态筛选,最多返回最近 500 条,createdBy 参数与 userId 同列过滤 -->
     <!-- List-only scalar projection; prompts, snapshots, outlines and report bodies belong to detail queries. -->
     <sql id="executionListColumns">
-        e.id, e.type_id, e.batch_id, e.team_id, e.public_params_json, e.flow_id, e.flow_name, e.flow_code, e.status, e.trigger_type, e.trigger_user_id,
+        e.id, e.type_id, e.batch_id, e.team_id, e.public_params_json, e.flow_id, e.flow_name, e.flow_code, e.status, e.trigger_type, e.trigger_user_id, e.script_rerun,
         e.data_date, e.required_metric_count, e.ready_metric_count, e.report_path,
         e.created_at, e.started_at, e.completed_at
     </sql>
@@ -806,6 +810,8 @@
             ready_metric_count=#{readyMetricCount},
             missing_metrics_json=#{missingMetricsJson},
             rendered_summary_question=#{renderedSummaryQuestion},
+            <!-- 该标记一旦置位就保留。直接使用 SQL 布尔值，避免 openGauss JDBC 按 SMALLINT 绑定。 -->
+            <if test="scriptRerun == true">script_rerun=TRUE,</if>
             summary_json=#{summaryJson},
             report_path=#{reportPath},
             cancel_requested_at=#{cancelRequestedAt},
@@ -814,6 +820,23 @@
             updated_at=NOW()
         WHERE id = #{id}
     </update>
+
+    <select id="selectBatchScriptNodes" resultMap="NodeExecutionMap">
+        SELECT
+        <choose>
+            <when test="scriptIds != null">n.*</when>
+            <otherwise>n.flow_execution_id, n.script_id</otherwise>
+        </choose>
+        FROM skill_flow_node_execution n
+        JOIN skill_flow_execution e ON e.id = n.flow_execution_id
+        WHERE e.flow_id = #{flowId} AND e.batch_id = #{batchId}
+          AND length(trim(n.script_id)) &gt; 0
+        <if test="scriptIds != null">
+            AND n.script_id IN
+            <foreach collection="scriptIds" item="scriptId" open="(" separator="," close=")">#{scriptId}</foreach>
+        </if>
+        ORDER BY n.script_id, e.id, n.id
+    </select>
 
     <!-- 按 id 查单个节点执行实例(执行器读取认领后的节点详情) -->
     <select id="selectNodeExecution" resultMap="NodeExecutionMap">
@@ -849,7 +872,7 @@
           AND (n.next_run_at IS NULL OR n.next_run_at &lt;= #{now})
           AND (n.lease_expires_at IS NULL OR n.lease_expires_at &lt; #{now})
         <if test="!allowAuto">
-          AND (e.trigger_type IS NULL OR e.trigger_type &lt;&gt; 'AUTO_METRIC')
+          AND (e.script_rerun IS TRUE OR e.trigger_type IS NULL OR e.trigger_type &lt;&gt; 'AUTO_METRIC')
         </if>
         ORDER BY COALESCE(t.sort_order, 2147483647) ASC,
                  e.created_at ASC, e.id ASC, n.id ASC LIMIT 100
@@ -888,7 +911,7 @@
         <if test="!allowAuto">
           AND EXISTS (SELECT 1 FROM skill_flow_execution scheduler_flow
                       WHERE scheduler_flow.id = flow_execution_id
-                        AND (scheduler_flow.trigger_type IS NULL OR scheduler_flow.trigger_type &lt;&gt; 'AUTO_METRIC'))
+                        AND (scheduler_flow.script_rerun IS TRUE OR scheduler_flow.trigger_type IS NULL OR scheduler_flow.trigger_type &lt;&gt; 'AUTO_METRIC'))
         </if>
     </sql>
 
@@ -1093,7 +1116,6 @@
         <if test="userId != null and userId != ''">AND e.trigger_user_id=#{userId}</if>
         <if test="createdBy != null and createdBy != ''">AND e.trigger_user_id=#{createdBy}</if>
         <if test="typeId != null">AND e.type_id=#{typeId}</if>
-        <if test="triggerType != null and triggerType != ''">AND e.trigger_type=#{triggerType}</if>
         <if test="keyword != null and keyword != ''">
             AND (
                 LOWER(e.flow_name) LIKE CONCAT('%', LOWER(#{keyword}), '%')
@@ -1123,6 +1145,7 @@
                    MAX(id) AS representative_id,
                    MAX(batch_id) AS batch_id,
                    COUNT(*) AS report_count,
+                   MAX(CASE WHEN script_rerun IS TRUE THEN 1 ELSE 0 END) AS manual_rerun,
                    SUM(CASE WHEN status IN ('SUCCESS','PARTIAL_SUCCESS','FAILED','CANCELLED') THEN 1 ELSE 0 END) AS completed_count,
                    MIN(created_at) AS group_created_at,
                    MIN(started_at) AS group_started_at,
@@ -1146,10 +1169,18 @@
         )
     </sql>
 
+    <sql id="executionGroupTriggerFilter">
+        <if test="triggerType != null and triggerType.trim().length() > 0">
+            AND (CASE WHEN g.manual_rerun = 1 THEN 'MANUAL' ELSE e.trigger_type END)=#{triggerType}
+        </if>
+    </sql>
+
     <select id="selectExecutionGroupsBySource" resultMap="ExecutionMap">
         WITH <include refid="executionGroupCtes"/>, group_page AS (
-            SELECT * FROM grouped g
+            SELECT g.* FROM grouped g
+            JOIN skill_flow_execution e ON e.id=g.representative_id
             WHERE 1=1
+            <include refid="executionGroupTriggerFilter"/>
             <if test="status != null and status != ''">AND g.group_status=#{status}</if>
             ORDER BY g.group_created_at DESC, g.representative_id DESC
             LIMIT #{limit} OFFSET #{offset}
@@ -1175,7 +1206,7 @@
             GROUP BY f.group_key
         )
         SELECT e.id, e.type_id, gp.batch_id, e.team_id, e.public_params_json, e.flow_id,
-               e.flow_name, e.flow_code, gp.group_status AS status, e.trigger_type, e.trigger_user_id,
+               e.flow_name, e.flow_code, gp.group_status AS status, e.trigger_type, e.trigger_user_id, (gp.manual_rerun = 1) AS script_rerun,
                e.data_date, e.required_metric_count, e.ready_metric_count,
                CASE WHEN gp.batch_id IS NULL THEN e.report_path ELSE NULL END AS report_path,
                gp.group_created_at AS created_at, gp.group_started_at AS started_at,
@@ -1196,7 +1227,9 @@
     <select id="countExecutionGroupsBySource" resultType="long">
         WITH <include refid="executionGroupCtes"/>
         SELECT COUNT(*) FROM grouped g
+        JOIN skill_flow_execution e ON e.id=g.representative_id
         WHERE 1=1
+        <include refid="executionGroupTriggerFilter"/>
         <if test="status != null and status != ''">AND g.group_status=#{status}</if>
     </select>
 </mapper>

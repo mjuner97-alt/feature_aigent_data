@@ -44,6 +44,9 @@ public final class DependencyMetricAlertRenderer {
     public static String renderHtml(List<DependencyMetricAlertRow> rows, LocalDate date, LocalDateTime checkedAt) {
         int ready = (int) rows.stream().filter(DependencyMetricAlertRow::ready).count();
         StringBuilder html = new StringBuilder("<html><body>");
+        if (!rows.isEmpty() && ready == rows.size()) {
+            html.append("<p>本日参与监控的数据依赖指标已全部就绪。</p>");
+        }
         html.append("<p>检查时间：").append(escape(checkedAt.format(TIME))).append("</p>");
         html.append("<p>共检查 ").append(rows.size()).append(" 项，已就绪 ").append(ready)
                 .append(" 项，未就绪 ").append(rows.size() - ready).append(" 项。</p>");

@@ -28,7 +28,9 @@ public record SkillFlowDefinitionRequest(
     List<String> executors,
     Boolean autoTriggerEnabled,
     Long typeId,
-    TeamReportConfig teamReport
+    TeamReportConfig teamReport,
+    /** null 保留已有规则，空字符串恢复为所有自动执行日。 */
+    String notifyScheduleRules
 ) {
     public SkillFlowDefinitionRequest(
         String code,
@@ -71,6 +73,7 @@ public record SkillFlowDefinitionRequest(
             executors,
             autoTriggerEnabled,
             typeId,
+            null,
             null
         );
     }

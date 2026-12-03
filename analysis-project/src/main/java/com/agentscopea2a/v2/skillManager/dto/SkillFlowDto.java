@@ -37,7 +37,8 @@ public record SkillFlowDto(
     Boolean autoTriggerEnabled,
     Long typeId,
     Integer priority,
-    TeamReportConfig teamReport
+    TeamReportConfig teamReport,
+    String notifyScheduleRules
 ) {
     public SkillFlowDto(
         Long id,
@@ -92,6 +93,7 @@ public record SkillFlowDto(
             autoTriggerEnabled,
             typeId,
             priority,
+            null,
             null
         );
     }

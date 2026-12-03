@@ -885,6 +885,7 @@ public class ScriptExecTool {
             finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
             p.destroyForcibly();
             String stdout = readTemp(tmpOut);
             String stderr = readTemp(tmpErr);

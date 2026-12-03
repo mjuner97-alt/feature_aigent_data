@@ -476,7 +476,8 @@ public class TeamReportService {
                 : validPeople(r.executors()),
             r.autoTriggerEnabled(),
             type,
-            c
+            c,
+            r.notifyScheduleRules()
         );
     }
 

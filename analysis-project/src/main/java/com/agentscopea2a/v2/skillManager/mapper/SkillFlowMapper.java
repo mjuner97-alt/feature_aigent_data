@@ -43,6 +43,12 @@ public interface SkillFlowMapper {
     @org.apache.ibatis.annotations.ResultMap("ExecutionMap")
     List<SkillFlowExecution> selectObjectBatchForUpdate(@Param("flowId") Long flowId, @Param("batchId") String batchId);
 
+    List<SkillFlowNodeExecution> selectBatchScriptNodes(
+        @Param("flowId") Long flowId,
+        @Param("batchId") String batchId,
+        @Param("scriptIds") java.util.Set<String> scriptIds
+    );
+
     /** 批次详情列表，附带与执行中心相同口径的节点进度和累计节点耗时。 */
     List<SkillFlowExecution> selectObjectBatchList(
         @Param("flowId") Long flowId,

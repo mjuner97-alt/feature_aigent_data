@@ -29,6 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,6 +69,9 @@ public class FlowCoordinator {
 
     @org.springframework.beans.factory.annotation.Autowired
     private TeamReportService teamReports;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.context.ApplicationEventPublisher events;
 
     private final SkillFlowMapper mapper;
     private final HarnessA2aRunnerV2 runner;
@@ -109,6 +113,58 @@ public class FlowCoordinator {
 
     /** 要求绕过缓存重新执行的节点执行 ID(手动重跑单个节点时置入,执行时取出)。 */
     private final Set<Long> refreshRequested = ConcurrentHashMap.newKeySet();
+
+    private record RunningCall(Long executionId, Thread thread) {}
+
+    private static final class FlowCancelledException extends RuntimeException {}
+
+    private final Map<RunningCall, Boolean> runningCalls = new ConcurrentHashMap<>();
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void onFlowCancelled(FlowCancelledEvent event) {
+        runningCalls.keySet().stream()
+            .filter(call -> event.executionId().equals(call.executionId()))
+            .forEach(this::interruptCall);
+    }
+
+    /** 多实例部署时，由持有节点的实例检查已提交的终止状态。 */
+    @Scheduled(fixedDelay = 1000)
+    public void interruptCancelledCalls() {
+        var callsByExecution = runningCalls.keySet().stream()
+            .collect(java.util.stream.Collectors.groupingBy(RunningCall::executionId));
+        for (var entry : callsByExecution.entrySet()) {
+            SkillFlowExecution execution = mapper.selectFlowExecutionById(entry.getKey());
+            if (execution != null && execution.getStatus() == FlowExecutionStatus.CANCELLED) {
+                entry.getValue().forEach(this::interruptCall);
+            }
+        }
+    }
+
+    private void interruptCall(RunningCall call) {
+        runningCalls.computeIfPresent(call, (key, interrupted) -> {
+            if (!interrupted) key.thread().interrupt();
+            return true;
+        });
+    }
+
+    private <T> T runCancellable(Long executionId, java.util.function.Supplier<T> operation) {
+        RunningCall call = new RunningCall(executionId, Thread.currentThread());
+        runningCalls.put(call, false);
+        try {
+            SkillFlowExecution execution = mapper.selectFlowExecutionById(executionId);
+            if (execution == null || execution.getStatus() == FlowExecutionStatus.CANCELLED ||
+                execution.getStatus() == FlowExecutionStatus.CANCEL_REQUESTED) {
+                throw new FlowCancelledException();
+            }
+            if (Boolean.TRUE.equals(runningCalls.get(call))) throw new FlowCancelledException();
+            return operation.get();
+        } finally {
+            if (Boolean.TRUE.equals(runningCalls.remove(call))) {
+                Thread.interrupted();
+                throw new FlowCancelledException();
+            }
+        }
+    }
 
     public FlowCoordinator(
         SkillFlowMapper mapper,
@@ -450,7 +506,8 @@ public class FlowCoordinator {
                 ? ScriptParameterCacheVersion.build(node.getScriptId(), node.getScriptParamsJson(), json)
                 : String.valueOf(node.getSkillId());
             boolean forceRefresh = refreshRequested.remove(nodeId) ||
-                (flow.getTriggerType() == FlowTriggerType.AUTO_METRIC && attempt == 1 && attemptNo > 1);
+                (scriptNode && Boolean.TRUE.equals(flow.getScriptRerun())) ||
+                (flow.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC && attempt == 1 && attemptNo > 1);
             result = cacheEnabled
                 ? nodeCache
                       .hit(cacheNodeId, cacheVersion, question, scriptParams, flow.getDataDate(), forceRefresh)
@@ -471,7 +528,9 @@ public class FlowCoordinator {
                 if (scriptNode) {
                     // Python 脚本节点:不走 AI,按脚本注册直接执行,参数已解析(含动态时间参数值)
                     stage = "RUN_SCRIPT";
-                    result = runScriptDirect(node, scriptParams);
+                    SkillFlowNodeExecution scriptExecution = node;
+                    Map<String, Object> parameters = scriptParams;
+                    result = runCancellable(flow.getId(), () -> runScriptDirect(scriptExecution, parameters));
                     validateNodeResult(result, true);
                     // 只有抢占成功的执行才把结果写回缓存;输家照常返回结果但不落库、不覆盖赢家文件。
                     if (cacheClaim != null && cacheClaim.won()) nodeCache.success(cacheClaim, result);
@@ -486,18 +545,19 @@ public class FlowCoordinator {
                     context.put(com.agentscopea2a.v2.hooks.ChatScriptExecResultHook.ENABLED_CTX_KEY, Boolean.TRUE);
                     context.put(com.agentscopea2a.v2.hooks.ChatScriptExecResultHook.REQUEST_ID_CTX_KEY, requestId);
                     stage = "RUN_SKILL";
-                    List<AgentEvent> events = runner
+                    String nodeQuestion = question;
+                    List<AgentEvent> events = runCancellable(flow.getId(), () -> runner
                         .streamEvents(
                             List.of(
                                 Msg.builder()
                                     .role(MsgRole.USER)
-                                    .content(TextBlock.builder().text(question).build())
+                                    .content(TextBlock.builder().text(nodeQuestion).build())
                                     .build()
                             ),
                             context
                         )
                         .collectList()
-                        .block(Duration.ofMinutes(SkillFlowProperties.NODE_EXECUTION_TIMEOUT_MINUTES));
+                        .block(Duration.ofMinutes(SkillFlowProperties.NODE_EXECUTION_TIMEOUT_MINUTES)));
                     stage = "EXTRACT_RESULT";
                     result = toolResultRegistry.resolveAndAppendCurrentResults(
                         extract(events),
@@ -569,6 +629,13 @@ public class FlowCoordinator {
                 } catch (Exception cacheCleanupError) {
                     log.warn("Failed to release node cache claim: nodeId={}", nodeId, cacheCleanupError);
                 }
+            }
+            if (error instanceof FlowCancelledException) {
+                if (audit != null) completeAudit(audit, FlowNodeAttemptStatus.CANCELLED, false, "CANCELLED", "Flow cancelled", started);
+                if (node != null && flow != null) nodeLogService.record(
+                    flow, node, audit, json(scriptParams == null ? Map.of() : scriptParams), result, "Flow cancelled"
+                );
+                return;
             }
             Long flowId = flow != null ? flow.getId() : node != null ? node.getFlowExecutionId() : null;
             FlowFailureDiagnostic diagnostic = FlowFailureDiagnostic.capture(error, stage, flowId, node);
@@ -742,7 +809,7 @@ public class FlowCoordinator {
             FlowCompletionService.Summary summary = completionService.summarize(flow, safeNodeList);
             flow.setSummaryJson(summary.summaryJson());
             flow.setReportPath(summary.reportPath());
-            if (flow.getTriggerType() == FlowTriggerType.AUTO_METRIC &&
+            if (flow.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
                 flow.getStatus() == FlowExecutionStatus.SUCCESS && summary.reportPath() == null) {
                 flow.setStatus(FlowExecutionStatus.FAILED);
             }
@@ -830,7 +897,7 @@ public class FlowCoordinator {
             nodes.stream().anyMatch(n -> n.getStatus() == null || !n.getStatus().terminal())
         ) throw new IllegalStateException("节点尚未全部结束");
         if (
-            flow.getTriggerType() == FlowTriggerType.AUTO_METRIC &&
+            flow.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
             ((flow.getReportPath() != null && !flow.getReportPath().isBlank()) ||
                 nodes.stream().anyMatch(n -> n.getStatus() != FlowNodeExecutionStatus.SUCCESS))
         ) throw new IllegalStateException("自动执行仅在节点全部成功且报告未生成时可重新生成汇总");
@@ -873,7 +940,7 @@ public class FlowCoordinator {
         ) throw new IllegalStateException("执行当前不可重跑");
         // 仅终态节点可重跑，避免覆盖正在运行节点的租约、结果或尝试次数。
         if (!hasTerminalStatus(node)) throw new IllegalStateException("节点当前不可重跑");
-        if (flow.getTriggerType() == FlowTriggerType.AUTO_METRIC && !isFailedOrBlocked(node)) {
+        if (flow.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC && !isFailedOrBlocked(node)) {
             throw new IllegalStateException("自动执行仅允许重跑失败或阻塞的节点");
         }
         // 清空上次执行的结果、错误、时间和租约，并恢复完整重试预算。
@@ -935,6 +1002,145 @@ public class FlowCoordinator {
         return failed.size();
     }
 
+    public record BatchScript(String scriptId, int nodeCount, List<Long> executionIds) {}
+
+    public List<BatchScript> batchScripts(Long flowId, String batchId, String userId) {
+        requireOwnedTeamBatch(mapper.selectObjectBatch(flowId, batchId), userId);
+        return describeScripts(mapper.selectBatchScriptNodes(flowId, batchId, null));
+    }
+
+    public List<BatchScript> executionScripts(Long executionId, String userId) {
+        requireReportProcessScriptRerun(mapper.selectFlowExecutionById(executionId), userId);
+        return describeScripts(safeNodes(mapper.selectNodeExecutions(executionId)));
+    }
+
+    public record ScriptSelectionPreview(
+        List<BatchScript> scripts,
+        Map<Long, String> reportNames,
+        Map<String, Map<Long, Long>> nodeCounts
+    ) {}
+
+    public ScriptSelectionPreview batchScriptPreview(Long flowId, String batchId, String userId) {
+        List<SkillFlowExecution> batch = mapper.selectObjectBatch(flowId, batchId);
+        requireOwnedTeamBatch(batch, userId);
+        requireFinishedBatch(batch);
+        Map<Long, String> reportNames = new LinkedHashMap<>();
+        batch.forEach(execution -> reportNames.put(execution.getId(), FlowReportNaming.baseTitle(execution)));
+        List<SkillFlowNodeExecution> nodes = mapper.selectBatchScriptNodes(flowId, batchId, null);
+        Map<String, Map<Long, Long>> counts = new LinkedHashMap<>();
+        for (SkillFlowNodeExecution node : nodes) {
+            String scriptId = node.getScriptId();
+            if (scriptId != null && !scriptId.isBlank()) {
+                counts.computeIfAbsent(scriptId, key -> new LinkedHashMap<>())
+                    .merge(node.getFlowExecutionId(), 1L, Long::sum);
+            }
+        }
+        return new ScriptSelectionPreview(describeScripts(nodes), reportNames, counts);
+    }
+
+    private static void requireFinishedBatch(List<SkillFlowExecution> batch) {
+        if (batch.stream().anyMatch(execution -> !execution.getStatus().terminal())) {
+            throw new IllegalStateException("请等待本批次全部结束再重跑");
+        }
+    }
+
+    private static List<BatchScript> describeScripts(List<SkillFlowNodeExecution> nodes) {
+        return nodes.stream()
+            .filter(node -> node.getScriptId() != null && !node.getScriptId().isBlank())
+            .collect(java.util.stream.Collectors.groupingBy(
+                SkillFlowNodeExecution::getScriptId, LinkedHashMap::new, java.util.stream.Collectors.toList()
+            )).entrySet().stream()
+            .map(entry -> new BatchScript(entry.getKey(), entry.getValue().size(),
+                entry.getValue().stream().map(SkillFlowNodeExecution::getFlowExecutionId).distinct().toList()))
+            .toList();
+    }
+
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
+    public void rerunBatchScripts(Long flowId, String batchId, String userId, List<String> requestedIds) {
+        Set<String> scriptIds = selectedScriptIds(requestedIds);
+        if (flowId == null || batchId == null || batchId.isBlank()) {
+            throw new IllegalArgumentException("请选择本批次使用的脚本");
+        }
+        teamReports.lock(flowId);
+        List<SkillFlowExecution> batch = mapper.selectObjectBatchForUpdate(flowId, batchId);
+        requireOwnedTeamBatch(batch, userId);
+        requireFinishedBatch(batch);
+        teamReports.checkRetry(batch.get(0));
+
+        rerunScripts(batch, mapper.selectBatchScriptNodes(flowId, batchId, scriptIds), scriptIds);
+    }
+
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
+    public void rerunExecutionScripts(Long executionId, String userId, List<String> requestedIds) {
+        Set<String> scriptIds = selectedScriptIds(requestedIds);
+        SkillFlowExecution candidate = mapper.selectFlowExecutionById(executionId);
+        requireReportProcessScriptRerun(candidate, userId);
+        SkillFlowExecution execution = mapper.selectFlowExecutionForUpdate(executionId);
+        requireReportProcessScriptRerun(execution, userId);
+        if (!execution.getStatus().terminal()) throw new IllegalStateException("请等待本次执行结束再重跑");
+        List<SkillFlowNodeExecution> nodes = safeNodes(mapper.selectNodeExecutions(executionId)).stream()
+            .filter(node -> node.getScriptId() != null && scriptIds.contains(node.getScriptId()))
+            .toList();
+        rerunScripts(List.of(execution), nodes, scriptIds);
+    }
+
+    private static Set<String> selectedScriptIds(List<String> ids) {
+        if (ids == null || ids.isEmpty() || ids.stream().anyMatch(id -> id == null || id.isBlank())) {
+            throw new IllegalArgumentException("请选择要重跑的脚本");
+        }
+        return new java.util.LinkedHashSet<>(ids);
+    }
+
+    private void rerunScripts(List<SkillFlowExecution> executions, List<SkillFlowNodeExecution> nodes, Set<String> scriptIds) {
+        Set<String> matched = nodes.stream().map(SkillFlowNodeExecution::getScriptId)
+            .collect(java.util.stream.Collectors.toSet());
+        if (!matched.equals(scriptIds)) throw new IllegalArgumentException("所选脚本不全在本次执行范围内，请刷新后重试");
+        if (nodes.stream().anyMatch(node -> !hasTerminalStatus(node))) {
+            throw new IllegalStateException("所选脚本还有未结束的节点");
+        }
+        Set<Long> affected = nodes.stream().map(SkillFlowNodeExecution::getFlowExecutionId)
+            .collect(java.util.stream.Collectors.toSet());
+
+        for (SkillFlowNodeExecution node : nodes) {
+            resetForRetry(node);
+            node.setArtifactPath(null);
+            mapper.updateNodeExecution(node);
+        }
+        for (SkillFlowExecution execution : executions) {
+            if (!affected.contains(execution.getId())) continue;
+            execution.setScriptRerun(true);
+            execution.setStatus(FlowExecutionStatus.QUEUED);
+            execution.setCancelRequestedAt(null);
+            execution.setSummaryJson(null);
+            execution.setReportPath(null);
+            execution.setCompletedAt(null);
+            mapper.updateExecution(execution);
+        }
+        events.publishEvent(new FlowQueuedEvent(nodes.get(0).getFlowExecutionId()));
+    }
+
+    private static void requireOwnedTeamBatch(List<SkillFlowExecution> batch, String userId) {
+        if (batch.isEmpty() || batch.stream().anyMatch(execution ->
+            !"团队报告".equals(FlowReportNaming.value(execution, "report_type")))) {
+            throw new IllegalArgumentException("团队报告批次不存在");
+        }
+        batch.forEach(execution -> requireScriptRerunOwner(execution, userId));
+    }
+
+    private static void requireReportProcessScriptRerun(SkillFlowExecution execution, String userId) {
+        requireScriptRerunOwner(execution, userId);
+        if (execution.getFlowId() != null) {
+            throw new IllegalArgumentException("长任务仅支持在团队报告批次中按脚本重跑");
+        }
+    }
+
+    private static void requireScriptRerunOwner(SkillFlowExecution execution, String userId) {
+        if (execution == null) throw new IllegalArgumentException("执行记录不存在");
+        if (userId == null || userId.isBlank() || !Objects.equals(userId, execution.getTriggerUserId())) {
+            throw new IllegalStateException("FlowAccessDenied: 仅本次执行触发人可按脚本重跑");
+        }
+    }
+
     /** 对未发送正式报告的成功自动执行，沿用原执行快照重新运行全部节点。 */
     @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
     public void rerunUnsentAutomaticExecution(Long flowId) {
@@ -963,7 +1169,7 @@ public class FlowCoordinator {
     }
 
     private static void requireRetryableAutomaticExecution(SkillFlowExecution flow) {
-        if (flow == null || flow.getTriggerType() != FlowTriggerType.AUTO_METRIC) return;
+        if (flow == null || flow.effectiveTriggerType() != FlowTriggerType.AUTO_METRIC) return;
         if (flow.getStatus() != FlowExecutionStatus.FAILED && flow.getStatus() != FlowExecutionStatus.PARTIAL_SUCCESS) {
             throw new IllegalStateException("自动触发的长任务仅允许恢复失败或部分成功的执行");
         }
