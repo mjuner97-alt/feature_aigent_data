@@ -8,6 +8,7 @@ import {
   type PptFeedbackReuseOption, type PptTitleDetail,
 } from '../../api/pptAnomaly';
 import { cleanFeedbackHtml, decodeFeedback, encodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
+import { deleteTablePart } from './feedbackTable';
 import PptFeedbackReuseDialog from './PptFeedbackReuseDialog.vue';
 const props = defineProps<{
   finding: Pick<PptFinding, 'id' | 'title' | 'editable' | 'ownerUserId' | 'status'>;
@@ -19,10 +20,9 @@ const props = defineProps<{
   readOnly?: boolean;
   department?: string;
   shared?: boolean;
-  conflict?: boolean;
   showDetailLinks?: boolean;
 }>();
-const emit = defineEmits<{ draft: [FeedbackDraft]; save: []; reviewConflict: [] }>();
+const emit = defineEmits<{ draft: [FeedbackDraft] }>();
 const canEdit = computed(() => props.finding.editable && !props.readOnly);
 const fieldId = useId();
 const error = ref('');
@@ -49,6 +49,7 @@ const editorDisabled = computed(() => !editing.value || props.saving || loadingF
 const rows = ref<number>(3);
 const columns = ref<number>(3);
 const activeImage = ref<HTMLImageElement>();
+const activeCell = ref<HTMLTableCellElement>();
 const images = new Map<number, { file: File; url: string }>();
 let nextImage = 0;
 let caret: Range | undefined;
@@ -66,6 +67,9 @@ onBeforeUnmount(() => {
   for (const { url } of images.values()) URL.revokeObjectURL(url);
 });
 watch(() => props.finding.id, closeReuse);
+watch(() => props.draft?.baseRevision, revision => {
+  if (revision !== undefined) baseRevision.value = revision;
+});
 
 // 切换事项时恢复反馈内容，并取消上一事项尚未完成的图片读取。
 watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanup) => {
@@ -85,6 +89,7 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
   hadCurrent.value = false;
   baseRevision.value = '';
   caret = undefined;
+  activeCell.value = undefined;
   try {
     if (element && props.draft) {
       baseRevision.value = props.draft.baseRevision;
@@ -208,6 +213,7 @@ async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
     element.replaceChildren(content);
     activeImage.value = undefined;
     caret = undefined;
+    activeCell.value = undefined;
     capture();
     closeReuse();
     await nextTick();
@@ -278,7 +284,30 @@ function rememberCaret() {
   const selection = window.getSelection();
   if (editor.value && selection?.rangeCount && editor.value.contains(selection.getRangeAt(0).commonAncestorContainer)) {
     caret = selection.getRangeAt(0).cloneRange();
+    const node = caret.commonAncestorContainer;
+    activeCell.value = (node instanceof Element ? node : node.parentElement)?.closest<HTMLTableCellElement>('td, th') ?? undefined;
+    if (activeCell.value && !editor.value.contains(activeCell.value)) activeCell.value = undefined;
   }
+}
+
+function removeTablePart(part: 'row' | 'column') {
+  const element = editor.value;
+  const cell = activeCell.value;
+  const table = cell?.closest('table');
+  if (editorDisabled.value || !element || !cell || !table || !element.contains(table)) return;
+
+  const range = document.createRange();
+  range.setStartBefore(table);
+  range.collapse(true);
+  const nextCell = deleteTablePart(table, cell, part);
+  if (nextCell) {
+    range.selectNodeContents(nextCell);
+    range.collapse(true);
+  }
+  caret = range;
+  restoreCaret();
+  rememberCaret();
+  capture();
 }
 
 /** 恢复编辑器焦点及最近一次光标位置。 */
@@ -498,6 +527,8 @@ function insertTable() {
             <input type="file" accept="image/png,image/jpeg" multiple :disabled="editorDisabled" @change="chooseFiles" />
           </label>
           <button class="tool" type="button" :disabled="editorDisabled" :aria-expanded="tablePicker" :aria-controls="`${fieldId}-table`" @click="tablePicker = !tablePicker">插入表格</button>
+          <button class="tool" type="button" :disabled="editorDisabled || !activeCell" @mousedown.prevent @click="removeTablePart('row')">删除行</button>
+          <button class="tool" type="button" :disabled="editorDisabled || !activeCell" @mousedown.prevent @click="removeTablePart('column')">删除列</button>
           <template v-if="activeImage">
             <button class="tool" type="button" :disabled="editorDisabled" @click="moveImage">移动图片到光标处</button>
             <button class="tool" type="button" :disabled="editorDisabled" @click="removeImage">移除图片</button>
@@ -515,7 +546,7 @@ function insertTable() {
           :data-placeholder="loadingFeedback ? '正在加载反馈…' : loadFailed ? undefined : '待补充说明'"
           @input="rememberCaret(); capture()" @click="selectImage" @keyup="rememberCaret" @mouseup="rememberCaret" @focusout="rememberCaret" @paste="paste" @drop.prevent />
       </div>
-      <p v-if="editing" :id="`${fieldId}-help`" class="help">支持粘贴 Excel 单元格和图表截图。图片限 PNG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
+      <p v-if="editing" :id="`${fieldId}-help`" class="help">将光标放入单元格后可删除所在行或列。支持粘贴 Excel 单元格和图表截图。图片限 PNG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
       <p v-if="editing && activeImage" class="help">已选中图片。将光标放到目标位置，再点「移动图片到光标处」。</p>
     </template>
     <div v-else-if="!displayedFeedback?.html && !displayedFeedback?.files.length && !error" class="composer">
@@ -526,14 +557,10 @@ function insertTable() {
       </div>
     </div>
     <div v-if="canEdit" class="feedback-actions">
-      <el-button v-if="conflict" size="small" :disabled="loadingFeedback || saving"
-        @click="emit('reviewConflict')">核对最新反馈</el-button>
       <span v-if="draft" class="draft-status" role="status">待提交</span>
       <el-button v-if="editing" size="small" plain type="primary" :disabled="editorDisabled"
         @click="openReuse">复用上一版反馈</el-button>
-      <el-button v-if="editing" size="small" type="primary" :disabled="editorDisabled || !draft || conflict"
-        @click="emit('save')">保存本页</el-button>
-      <el-button v-else size="small" :disabled="saving || loadingFeedback || loadFailed"
+      <el-button v-if="!editing" size="small" :disabled="saving || loadingFeedback || loadFailed"
         @click="startEditing">编辑</el-button>
     </div>
     <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :finding-title="finding.title" :has-content="reuseHasContent"

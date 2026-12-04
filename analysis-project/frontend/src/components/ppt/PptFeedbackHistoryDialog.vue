@@ -1,32 +1,45 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue';
-import { feedbackAttachmentUrl, feedbackEdits, feedbackHistory, type FeedbackNote } from '../../api/pptAnomaly';
-import { unpackFeedback } from './feedbackContent';
+import { feedbackAttachmentUrl, feedbackEdits, type FeedbackNote } from '../../api/pptAnomaly';
+import { decodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
 
-const props = defineProps<{ findingId: number; handler?: string; shared?: boolean; department?: string }>();
-const emit = defineEmits<{ close: []; retry: [revision: string] }>();
+const props = defineProps<{
+  findingId: number;
+  department?: string;
+  conflict?: { action: string; rows: { key: string; label: string; draft: FeedbackDraft; storedExplanation: string }[] };
+}>();
+const emit = defineEmits<{ close: []; overwrite: [] }>();
 
 const historyLoading = ref(true);
 const historyError = ref('');
-const retryRevision = ref('');
 type HistoryContent = ReturnType<typeof unpackFeedback>;
 const historyRows = ref<{
   id: number; changedAt: string; changedBy: string; before: HistoryContent | null; after: HistoryContent;
 }[]>([]);
 const request = new AbortController();
-onBeforeUnmount(() => request.abort());
+const draftUrls: string[] = [];
+onBeforeUnmount(() => {
+  request.abort();
+  draftUrls.forEach(url => URL.revokeObjectURL(url));
+});
+const attachment = (name: string) => feedbackAttachmentUrl(props.findingId, name, props.department);
+const comparisonRows = props.conflict?.rows.map(row => {
+  const urls = row.draft.files.map(file => URL.createObjectURL(file));
+  draftUrls.push(...urls);
+  return {
+    key: row.key,
+    label: row.label,
+    current: unpackFeedback(row.storedExplanation, attachment),
+    edited: decodeFeedback(row.draft.explanation, index => urls[index] ?? null),
+  };
+});
 
 async function loadHistory() {
-  const { findingId, handler, shared, department } = props;
   try {
-    const [edits, current] = await Promise.all([
-      feedbackEdits(findingId, department),
-      handler === undefined ? null : feedbackHistory(findingId, request.signal, handler, shared, department),
-    ]);
+    const edits = await feedbackEdits(props.findingId, props.department);
     if (request.signal.aborted) return;
-    const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name, department));
+    const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', attachment);
     historyRows.value = edits.map(edit => ({ ...edit, before: edit.before ? content(edit.before) : null, after: content(edit.after) }));
-    retryRevision.value = current?.baseRevision ?? '';
   } catch {
     if (!request.signal.aborted) historyError.value = '修改记录加载失败，请重试';
   } finally {
@@ -34,13 +47,35 @@ async function loadHistory() {
   }
 }
 
-void loadHistory();
+if (!props.conflict) void loadHistory();
 </script>
 
 <template>
-  <el-dialog :model-value="true" @update:model-value="emit('close')" class="ppt-feedback-history-dialog" title="反馈修改记录"
+  <el-dialog :model-value="true" @update:model-value="emit('close')" class="ppt-feedback-history-dialog"
+    :title="conflict ? '反馈已被更新' : '反馈修改记录'"
     append-to-body align-center width="min(1120px, calc(100vw - 32px))">
-    <div v-loading="historyLoading" class="edit-history">
+    <div v-if="conflict" class="edit-history">
+      <p class="edit-conflict-note">保存本次内容会替换下方栏位已经保存的反馈。也可以返回编辑，先把需要保留的内容补进来。</p>
+      <article v-for="row in comparisonRows" :key="row.key" class="edit-entry">
+        <header v-if="row.label" class="edit-entry-header"><strong>{{ row.label }}</strong></header>
+        <div class="edit-comparison">
+          <section class="edit-version">
+            <h5>已保存的内容</h5>
+            <div v-if="row.current.html" class="rich" v-html="row.current.html" />
+            <div v-for="name in row.current.files" :key="name" class="rich">
+              <img :src="attachment(name)" alt="已保存的反馈截图" />
+            </div>
+            <p v-if="!row.current.html && !row.current.files.length" class="edit-version-empty">未填写</p>
+          </section>
+          <section class="edit-version edit-version-updated">
+            <h5>本次填写的内容</h5>
+            <div v-if="row.edited" class="rich" v-html="row.edited" />
+            <p v-else class="edit-version-empty">空白</p>
+          </section>
+        </div>
+      </article>
+    </div>
+    <div v-else v-loading="historyLoading" class="edit-history">
       <el-alert v-if="historyError" :title="historyError" type="error" :closable="false" />
       <el-empty v-else-if="!historyLoading && !historyRows.length" description="暂无修改记录" />
       <article v-for="row in historyRows" :key="row.id" class="edit-entry">
@@ -65,8 +100,9 @@ void loadHistory();
         </div>
       </article>
     </div>
-    <template v-if="retryRevision" #footer>
-      <el-button type="primary" @click="emit('retry', retryRevision); emit('close')">确认使用我的草稿</el-button>
+    <template v-if="conflict" #footer>
+      <el-button @click="emit('close')">返回编辑</el-button>
+      <el-button type="primary" @click="emit('overwrite')">{{ conflict.action }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -96,6 +132,7 @@ void loadHistory();
   background: #f3f6fa;
   border-radius: 10px;
 }
+.edit-conflict-note { margin: 0; color: #42536b; line-height: 1.6; }
 .edit-entry {
   min-width: 0;
   padding: clamp(12px, 1.5vw, 18px);

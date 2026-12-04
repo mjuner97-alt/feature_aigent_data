@@ -5,9 +5,9 @@ import { computed, h, nextTick, onMounted, ref, watch } from 'vue';
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Message } from '@element-plus/icons-vue';
+import { CircleCheck, Clock, Document, Message } from '@element-plus/icons-vue';
 import { completePptFeedback, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
-  searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
+  searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFindingFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
 import type { PptFinding, PptVersionWork } from '../../types/pptAnomaly';
@@ -54,11 +54,18 @@ function handlersFor(id: number) {
 const boardContacts = computed(() => directory.value?.contacts ?? {});
 const content = ref<HTMLElement>();
 const visibleFeedback = ref(new Set<number>());
-// 草稿按事项主键隔离，批量提交时只处理当前用户具有编辑权限的条目。
+// 草稿按事项和经办人分栏隔离。保存时提交当前事项的全部修改。
 const drafts = ref(new Map<string, FeedbackDraft>());
-const conflicts = ref(new Set<string>());
 const savedEditors = ref(new Map<string, number>());
-const historyDialog = ref<{ findingId: number; editor?: { key: string; handler: string; shared: boolean } }>();
+const historyDialog = ref<{
+  findingId: number;
+  conflict?: {
+    item: PptFinding;
+    complete: boolean;
+    action: string;
+    rows: { key: string; label: string; draft: FeedbackDraft; storedExplanation: string; revision: string }[];
+  };
+}>();
 const addingFinding = ref(false);
 
 /** 按保存顺序渲染反馈栏，多位经办人用姓名和账号区分填写位置。 */
@@ -98,12 +105,9 @@ const notifyDefaults = ref<PptReportRecipients>({ to: [], cc: [], names: {} });
 let notificationRequestId = 0;
 const saveError = ref('');
 const hasDrafts = computed(() => drafts.value.size > 0);
-const feedbackChanges = computed(() => records.value.filter(item => item.editable).flatMap(item =>
-  feedbackEditors(item.id).flatMap(({ handler, key }) => {
-    const draft = drafts.value.get(key);
-    return draft && !conflicts.value.has(key) ? [{ item, handler, key, ...draft }] : [];
-  }),
-));
+const saveTarget = ref<PptFinding>();
+const saveTargetHasDraft = computed(() => !!saveTarget.value && hasFindingDraft(saveTarget.value.id));
+const saveTargetCompleted = computed(() => !!saveTarget.value && isFeedbackComplete(saveTarget.value));
 const loading = ref(false);
 const error = ref<{ message: string; unavailableNotification?: boolean }>();
 const linkNotice = ref('');
@@ -122,9 +126,12 @@ const fileName = computed(() => directory.value?.fileName ?? versions.value.find
 const pageTitle = computed(() => {
   if (!fileName.value) return '异常反馈';
   const departments = directory.value?.departments ?? [];
-  const label = departmentView.value && resolvedVersionNo.value ? `V${resolvedVersionNo.value} · ${fileName.value}` : fileName.value;
+  const name = fileName.value.replace(/\.pptx$/i, '');
+  const label = departmentView.value && resolvedVersionNo.value ? `V${resolvedVersionNo.value} · ${name}` : name;
   return departments.length ? `${label}-${departments.join('、')}` : label;
 });
+const notificationSentAt = computed(() => directory.value?.notificationSentAt);
+const notificationTimeLabel = computed(() => notificationSentAt.value?.slice(0, 19).replace('T', ' '));
 
 /** 下载当前反馈详情页对应的 PPT 原件。 */
 async function downloadOriginal() {
@@ -164,12 +171,16 @@ async function sendNotification({ to, cc }: { to: string[]; cc: string[] }) {
   if (notifying.value || !to.length) return;
   notifying.value = true;
   notifyError.value = '';
+  const currentLoad = loadId;
   try {
-    await sendPptFeedbackNotification(versionId.value, recordOwner.value, { to, cc }, notifyDepartment.value);
+    const { originalAttached } = await sendPptFeedbackNotification(versionId.value, recordOwner.value, { to, cc }, notifyDepartment.value);
     notifyOpen.value = false;
-    ElMessage.success('通知已发送');
+    if (originalAttached) ElMessage.success('通知已发送');
+    else ElMessage.warning('通知已发送，邮件附有反馈汇总。PPT 原件缺失，未随邮件附送。');
+    if (currentLoad === loadId) await reload(new Set());
   } catch (failure) {
-    notifyError.value = failure instanceof Error ? failure.message : '通知发送失败，请重试';
+    const reason = pptSourceErrorMessage(failure, '');
+    notifyError.value = reason ? `通知未发送。原因：${reason}` : '通知发送失败，请重试。';
   } finally {
     notifying.value = false;
   }
@@ -243,10 +254,6 @@ function setDraft(key: string, draft: FeedbackDraft) {
   if (!readOnly.value) drafts.value.set(key, draft);
 }
 
-function pageList(items: PptFinding[]) {
-  return [...new Set(items.map(item => `P${item.pageNo} ${item.title}`))].join('；');
-}
-
 function updateFindingStatus(id: number, status: string) {
   const current = directory.value;
   if (!current) return;
@@ -258,70 +265,80 @@ function updateFindingStatus(id: number, status: string) {
   };
 }
 
-async function submitFeedback(editorKey?: string) {
-  if (readOnly.value || saving.value || loading.value) return;
-  const changes = feedbackChanges.value.filter(change => editorKey === undefined || change.key === editorKey);
-  if (!changes.length) return;
-  const oversized = changes.filter(({ explanation }) => new TextEncoder().encode(explanation).length > 16 * 1024);
-  if (oversized.length) {
-    saveError.value = `请先缩减以下页面的补充说明（每位经办人最多 16 KB）：${pageList(oversized.map(change => change.item))}`;
-    return;
+function overwriteFeedback() {
+  const conflict = historyDialog.value?.conflict;
+  if (!conflict || saving.value) return;
+  for (const { key, draft, revision } of conflict.rows) {
+    drafts.value.set(key, { ...draft, baseRevision: revision });
   }
-  saving.value = true;
-  saveError.value = '';
-  try {
-    const failed: string[] = [];
-    for (const { item, key, handler, explanation, files, baseRevision } of changes) {
-      try {
-        const result = await saveFeedback(item.id, {
-          judgement: item.status === 'ADJUSTED' ? 'NON_ANOMALY' : 'CONFIRMED', explanation, baseRevision, handler,
-        }, files);
-        drafts.value.delete(key);
-        savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
-        if (result.findingStatus) updateFindingStatus(item.id, result.findingStatus);
-      } catch (cause) {
-        const apiError = cause instanceof PptApiError ? cause : undefined;
-        if (apiError?.status === 409) conflicts.value.add(key);
-        const reason = apiError?.message || '提交失败，请重试';
-        failed.push(`${pageList([item])}（${reason}）`);
-      }
-    }
-    if (failed.length) {
-      saveError.value = `草稿已保留：${[...new Set(failed)].join('；')}`;
-    } else ElMessage.success(editorKey === undefined ? `已保存 ${changes.length} 条反馈` : '反馈已保存');
-  } finally { saving.value = false; }
-}
-
-function retryFeedback(key: string, revision: string) {
-  const draft = drafts.value.get(key);
-  if (!draft) return;
-  drafts.value.set(key, { ...draft, baseRevision: revision });
-  conflicts.value.delete(key);
-  void submitFeedback(key);
+  historyDialog.value = undefined;
+  void submitFeedback(conflict.complete, conflict.item);
 }
 
 function isFeedbackComplete(item: PptFinding) {
   return ['CONFIRMED', 'ADJUSTED'].includes(item.status);
 }
 
-async function finishFeedback(item: PptFinding) {
-  if (saving.value || loading.value || readOnly.value || isFeedbackComplete(item)) return;
+/** 保存当前事项的全部草稿，或将已经保存的事项标记完成。 */
+async function submitFeedback(complete: boolean, item = saveTarget.value) {
+  if (!item || saving.value || loading.value || readOnly.value) return;
+  const editors = feedbackEditors(item.id);
+  const changes = editors.flatMap(({ handler, key, label }) => {
+    const draft = drafts.value.get(key);
+    return draft ? [{ ...draft, handler, key, label }] : [];
+  });
+  saveTarget.value = undefined;
+  if (changes.some(change => new TextEncoder().encode(change.explanation).length > 16 * 1024)) {
+    saveError.value = '请缩减补充说明，每位经办人最多 16 KB。';
+    return;
+  }
+  if (!changes.length && (!complete || isFeedbackComplete(item))) return;
+
+  saveError.value = '';
   saving.value = true;
+  const openedAt = loadId;
   try {
-    const { current, baseRevision } = await feedbackHistory(item.id);
-    const question = current?.explanation?.trim()
-      ? '确认将此事项标记为已反馈？'
-      : '此事项尚未填写反馈，是否仍标记为已反馈？';
-    try {
-      await ElMessageBox.confirm(question + (hasFindingDraft(item.id) ? ' 当前还有未保存的编辑。' : ''), '反馈完成', {
-        type: 'warning', confirmButtonText: '确认完成', cancelButtonText: '取消',
-      });
-    } catch { return; }
-    const result = await completePptFeedback(item.id, baseRevision);
+    const result = changes.length
+      ? await saveFindingFeedback(item.id, changes, complete)
+      : await completePptFeedback(item.id, (await feedbackHistory(item.id)).baseRevision);
+    for (const { key } of changes) drafts.value.delete(key);
+    // 保存后刷新各栏的显示内容和编辑起点。
+    for (const { key } of editors) savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
     updateFindingStatus(item.id, result.findingStatus);
-    ElMessage.success('已标记为已反馈');
+    ElMessage.success(complete ? '反馈已完成' : isFeedbackComplete(item) ? '反馈已保存' : '进度已保存，事项仍待完成');
   } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '标记反馈完成失败，请重试');
+    if (openedAt !== loadId) return;
+    if (changes.length && cause instanceof PptApiError && cause.status === 409) {
+      try {
+        const latest = await Promise.all(changes.map(({ handler }) =>
+          feedbackHistory(item.id, undefined, handler, false, notificationDepartment.value)));
+        if (openedAt !== loadId) return;
+        const rows = changes.flatMap((draft, index) => {
+          const saved = latest[index];
+          return saved.baseRevision === draft.baseRevision ? [] : [{
+            key: draft.key, label: draft.label, draft, revision: saved.baseRevision,
+            storedExplanation: saved.current?.explanation ?? '',
+          }];
+        });
+        // 修订号最后一段表示该栏内容，前缀变动表示识别或责任归属已变。
+        const prefix = (revision: string) => revision.slice(0, revision.lastIndexOf(':'));
+        if (rows.some(row => prefix(row.revision) !== prefix(row.draft.baseRevision))) {
+          saveError.value = '事项的识别结果或归属已变化，本次填写的内容已保留。';
+          return;
+        }
+        if (rows.length) {
+          historyDialog.value = { findingId: item.id, conflict: {
+            item, complete, rows, action: complete ? '仍保存并完成' : '保存本次修改',
+          } };
+          return;
+        }
+      } catch {
+        // 无法读取本栏时沿用保存接口的提示，编辑内容仍保留。
+      }
+    }
+    if (openedAt !== loadId) return;
+    const reason = cause instanceof Error ? cause.message : '保存失败，请重试';
+    saveError.value = changes.length ? `草稿已保留。${reason}` : reason;
   } finally { saving.value = false; }
 }
 
@@ -364,7 +381,6 @@ async function removeFinding(item: PptFinding) {
     await deletePptFinding(targetVersion, item.id);
     for (const { key } of feedbackEditors(item.id)) {
       drafts.value.delete(key);
-      conflicts.value.delete(key);
       savedEditors.value.delete(key);
     }
     await reload();
@@ -402,6 +418,7 @@ async function scrollToFinding(id: number) {
 }
 
 const previewObservers = new WeakMap<HTMLElement, IntersectionObserver>();
+// 原页和反馈编辑区随事项滚动加载，首屏只请求进入可视范围的事项。
 const vPreviewVisible: Directive<HTMLElement, number> = {
   mounted(element, { value }) {
     const activate = () => {
@@ -425,6 +442,37 @@ const vPreviewVisible: Directive<HTMLElement, number> = {
     previewObservers.delete(element);
   },
 };
+
+/** 指定历史版本和反馈记录直接打开，普通通知允许跟随到后续版本。 */
+async function resolveDirectoryVersion(id: number, targetVersion: number) {
+  if (recordOwner.value || historical.value || exactVersion.value) {
+    resolvedFindingId.value = linkedFindingId.value || undefined;
+    return targetVersion;
+  }
+
+  const findingId = linkedFindingId.value;
+  const fromFinding = targetVersion === linkedVersionId.value && findingId > 0;
+  const fromDepartment = departmentView.value && !findingId;
+  if (!fromFinding && !fromDepartment) return targetVersion;
+
+  const link = fromFinding
+    ? await resolveFeedbackLink(targetVersion, findingId)
+    : await resolveFeedbackLink(targetVersion, 0, linkedDepartment.value);
+  if (id !== loadId) return undefined;
+
+  resolvedVersionId.value = link.versionId;
+  resolvedVersionNo.value = link.versionNo;
+  if (fromFinding) {
+    resolvedFindingId.value = link.findingId ?? undefined;
+    if (link.findingId === null) {
+      linkNotice.value = link.titlePresent
+        ? `这条通知无法定位到 v${link.versionNo} 中的反馈事项。`
+        : `此页面已从 v${link.versionNo} 移除，当前版本无需填写此项。`;
+    }
+  }
+  return link.versionId;
+}
+
 /** 加载通知指定版本的反馈目录，并按本人经办情况选择视图。 */
 async function reload(refreshIds?: ReadonlySet<number>) {
   const id = ++loadId;
@@ -438,33 +486,13 @@ async function reload(refreshIds?: ReadonlySet<number>) {
   error.value = undefined;
   linkNotice.value = '';
   try {
-    let targetVersion = requestedVersionId.value;
-    if (recordOwner.value || historical.value || exactVersion.value) {
-      resolvedFindingId.value = linkedFindingId.value || undefined;
-    } else if (!historical.value && targetVersion === linkedVersionId.value && linkedFindingId.value > 0) {
-      const link = await resolveFeedbackLink(targetVersion, linkedFindingId.value);
-      if (id !== loadId) return;
-      targetVersion = link.versionId;
-      resolvedVersionId.value = targetVersion;
-      resolvedVersionNo.value = link.versionNo;
-      resolvedFindingId.value = link.findingId ?? undefined;
-      if (linkedFindingId.value > 0 && link.findingId === null) {
-        linkNotice.value = link.titlePresent
-          ? `这条通知无法定位到 v${link.versionNo} 中的反馈事项。`
-          : `此页面已从 v${link.versionNo} 移除，当前版本无需填写此项。`;
-      }
-    }
-    if (!historical.value && !exactVersion.value && !recordOwner.value && departmentView.value && !linkedFindingId.value) {
-      const link = await resolveFeedbackLink(targetVersion, 0, linkedDepartment.value);
-      if (id !== loadId) return;
-      targetVersion = link.versionId;
-      resolvedVersionId.value = targetVersion;
-      resolvedVersionNo.value = link.versionNo;
-    }
+    const targetVersion = await resolveDirectoryVersion(id, requestedVersionId.value);
+    if (targetVersion === undefined || id !== loadId) return;
     const reuse = previous && targetVersion === previousVersion ? previous : undefined;
     const result = await feedbackDirectory(targetVersion, recordOwner.value, linkedDepartment.value, false);
     if (id === loadId) {
       if (reuse) {
+        // 局部刷新保留未变化的事项引用和已读取的原始标题。
         result.originalTitles = reuse.originalTitles;
         const previousItems = new Map(reuse.departmentFindings.map(item => [item.id, item]));
         const retainUnchanged = (item: PptFinding) => {
@@ -482,6 +510,7 @@ async function reload(refreshIds?: ReadonlySet<number>) {
         scope.value = 'all';
       }
       directory.value = result;
+      // 原始标题需要读取 PPT，目录先展示，标题随后补齐。
       if (!result.originalTitles || !Object.keys(result.originalTitles).length) {
         void feedbackOriginalTitles(targetVersion, notificationDepartment.value).then(titles => {
           if (id === loadId && directory.value) directory.value.originalTitles = titles;
@@ -509,7 +538,6 @@ watch([requestedVersionId, linkedFindingId, linkedDepartment, historical, exactV
   directory.value = undefined;
   visibleFeedback.value.clear();
   drafts.value.clear();
-  conflicts.value.clear();
   savedEditors.value.clear();
   historyDialog.value = undefined;
   addingFinding.value = false;
@@ -518,6 +546,7 @@ watch([requestedVersionId, linkedFindingId, linkedDepartment, historical, exactV
   resolvedVersionNo.value = undefined;
   resolvedFindingId.value = undefined;
   saveError.value = '';
+  saveTarget.value = undefined;
   void reload();
 }, { immediate: true });
 watch([findings, resolvedFindingId, scope], ([items, findingId, currentScope], [, previousId, previousScope]) => {
@@ -558,6 +587,11 @@ onMounted(async () => {
         <h2>{{ pageTitle }}</h2>
       </div>
       <div class="page-actions">
+        <span v-if="notificationSentAt && !error" class="notification-time">
+          <el-icon aria-hidden="true"><Clock /></el-icon>
+          <span>分析结果通知时间</span>
+          <time :datetime="notificationSentAt">{{ notificationTimeLabel }}</time>
+        </span>
         <el-button v-if="canManage && linkedDepartment && directory && !readOnly && !error" type="primary"
           :disabled="loading || saving" @click="addingFinding = true">新增事项</el-button>
         <el-button v-if="findings.length && notifyDepartments.length && !readOnly && !error" :disabled="loading || notifying"
@@ -594,8 +628,6 @@ onMounted(async () => {
             <h3 class="finding-title">{{ feedbackPageTitle(directory?.originalTitles?.[item.pageNo], item.title) }}</h3>
             <div class="finding-actions">
               <span class="feedback-status">{{ feedbackStatuses[item.status] || '-' }}</span>
-              <el-button v-if="!readOnly && !isFeedbackComplete(item)" type="primary" size="small"
-                :disabled="saving || loading" @click="finishFeedback(item)">反馈完成</el-button>
               <el-button v-if="item.canAdjustHandlers && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
                 @click="assignmentDialog = { finding: item, handlersOnly: true }">调整经办人</el-button>
               <el-button v-if="canManage && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
@@ -627,15 +659,19 @@ onMounted(async () => {
             :aria-labelledby="`feedback-title-${item.id}`">
             <header class="feedback-header">
               <h4 :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
-              <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
+              <div class="feedback-header-actions">
+                <el-button v-if="!readOnly && (!isFeedbackComplete(item) || item.editable)" type="primary" size="small"
+                  :disabled="saving || loading || (isFeedbackComplete(item) && !hasFindingDraft(item.id))"
+                  @click="saveTarget = item">保存</el-button>
+                <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
+              </div>
             </header>
             <PptFeedbackForm v-for="editor in feedbackEditors(item.id)"
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly" :department="notificationDepartment" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
-              @draft="setDraft(editor.key, $event)" @save="submitFeedback(editor.key)"
-              @review-conflict="historyDialog = { findingId: item.id, editor }" />
+              :read-only="readOnly" :department="notificationDepartment" :shared="editor.shared"
+              @draft="setDraft(editor.key, $event)" />
           </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">
@@ -650,10 +686,40 @@ onMounted(async () => {
         <el-empty description="暂无反馈事项" />
       </section>
     </main>
+    <el-dialog :model-value="!!saveTarget" class="ppt-feedback-save-dialog" title="保存反馈"
+      width="min(500px, 94vw)" align-center append-to-body
+      @update:model-value="!$event && (saveTarget = undefined)">
+      <template v-if="saveTarget">
+        <p v-if="saveTargetCompleted" class="feedback-save-note">保存本次修改的反馈内容，事项仍为已完成。</p>
+        <div v-else class="feedback-save-options">
+          <div class="feedback-save-option">
+            <span class="feedback-save-icon" aria-hidden="true"><el-icon><Document /></el-icon></span>
+            <h3>保存进度 <span class="feedback-save-status">仍待反馈</span></h3>
+            <p>保存本事项已填写的反馈内容。需要补充材料，或还在等其他经办人填写时，可以先保存进度。</p>
+          </div>
+          <div class="feedback-save-option feedback-save-option--complete">
+            <span class="feedback-save-icon" aria-hidden="true"><el-icon><CircleCheck /></el-icon></span>
+            <h3>保存并完成 <span class="feedback-save-status">标记已反馈</span></h3>
+            <p>确认本事项的反馈已填完时选择。系统保存本次修改后，将整个事项标记为已反馈。</p>
+          </div>
+        </div>
+        <p v-if="!saveTargetCompleted && !saveTargetHasDraft" class="feedback-save-note">
+          当前没有待保存的修改。「保存并完成」会直接更新事项状态。
+        </p>
+      </template>
+      <template #footer>
+        <template v-if="saveTarget">
+          <el-button :type="saveTargetCompleted ? 'primary' : 'default'"
+            :class="{ 'feedback-save-progress': !saveTargetCompleted }"
+            :disabled="!saveTargetHasDraft" @click="submitFeedback(false)">
+            {{ saveTargetCompleted ? '保存修改' : '保存进度' }}
+          </el-button>
+          <el-button v-if="!saveTargetCompleted" type="primary" @click="submitFeedback(true)">保存并完成</el-button>
+        </template>
+      </template>
+    </el-dialog>
     <PptFeedbackHistoryDialog v-if="historyDialog" :department="notificationDepartment" :finding-id="historyDialog.findingId"
-      :handler="historyDialog.editor?.handler" :shared="historyDialog.editor?.shared"
-      @close="historyDialog = undefined"
-      @retry="historyDialog.editor && retryFeedback(historyDialog.editor.key, $event)" />
+      :conflict="historyDialog.conflict" @close="historyDialog = undefined" @overwrite="overwriteFeedback" />
     <PptAssignmentDialog v-if="addingFinding && linkedDepartment" :version-id="versionId" :handlers="[]"
       :new-finding-department="linkedDepartment" title="新增事项" @close="addingFinding = false" @saved="findingAdded" />
     <PptAssignmentDialog v-if="assignmentDialog" :version-id="versionId" :finding="assignmentDialog.finding"
@@ -771,6 +837,21 @@ onMounted(async () => {
 .page-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
 .page-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
 .page-actions .el-button { margin: 0; }
+.notification-time {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-block-size: 32px;
+  padding: 4px 10px;
+  border: 1px solid #dbe5f1;
+  border-radius: 7px;
+  background: #f8fbff;
+  color: #52627a;
+  font-size: 12px;
+}
+.notification-time .el-icon { color: #466587; font-size: 14px; }
+.notification-time time { color: #233d60; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .page-header h2 { margin: 0; font-size: 24px; color: #142441; }
 .page-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .ppt-page p { margin: 0; color: #52627a; font-size: 13px; }
@@ -798,6 +879,71 @@ onMounted(async () => {
   border-radius: 9px;
 }
 .feedback-header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.feedback-header-actions { display: flex; flex-shrink: 0; gap: 8px; }
+.feedback-header-actions .el-button + .el-button { margin-left: 0; }
+:global(.ppt-feedback-save-dialog.el-dialog) {
+  --el-dialog-padding-primary: clamp(16px, 4vw, 24px);
+  --el-dialog-border-radius: 14px;
+  box-shadow: 0 18px 48px rgb(14 30 58 / 24%);
+}
+:global(.ppt-feedback-save-dialog .el-dialog__header) { padding-bottom: 16px; }
+:global(.ppt-feedback-save-dialog .el-dialog__title) { color: #142441; font-size: 19px; font-weight: 650; }
+:global(.ppt-feedback-save-dialog .el-dialog__footer) { margin-top: 20px; padding-top: 16px; border-top: 1px solid #e7eef7; }
+.feedback-save-progress {
+  --el-button-text-color: #234eac;
+  --el-button-bg-color: #eff5ff;
+  --el-button-border-color: #6c91db;
+  --el-button-hover-text-color: #193d8a;
+  --el-button-hover-bg-color: #e2edff;
+  --el-button-hover-border-color: #456fc2;
+  --el-button-active-text-color: #193d8a;
+  --el-button-active-bg-color: #d6e6ff;
+  --el-button-active-border-color: #456fc2;
+  --el-button-disabled-text-color: #506079;
+  --el-button-disabled-bg-color: #eef2f7;
+  --el-button-disabled-border-color: #a8b6ca;
+  font-weight: 600;
+}
+.feedback-save-progress:focus-visible { outline: 2px solid #456fc2; outline-offset: 2px; }
+.feedback-save-options { display: grid; gap: 10px; margin: 0; }
+.feedback-save-option {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: center;
+  gap: 5px 10px;
+  padding: 12px;
+  border: 1px solid #e0e7f1;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+.feedback-save-option--complete { border-color: #c8d9fc; background: #f2f7ff; }
+.feedback-save-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: #eaf0f7;
+  color: #456080;
+  font-size: 18px;
+}
+.feedback-save-option--complete .feedback-save-icon { background: #dfebff; color: #2550bd; }
+.feedback-save-option h3 {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 0;
+  color: #142441; font-size: 14px; font-weight: 650;
+}
+.feedback-save-status {
+  padding: 1px 7px;
+  border-radius: 12px;
+  background: #eaf0f7;
+  color: #405778;
+  font-size: 12px;
+  font-weight: 500;
+}
+.feedback-save-option--complete .feedback-save-status { background: #dfebff; color: #2550bd; }
+.feedback-save-option p { grid-column: 2; margin: 0; color: #40516c; line-height: 1.65; }
+.feedback-save-note { margin: 12px 0 0; color: #52627a; line-height: 1.6; }
+.feedback-save-note:first-child { margin-top: 0; }
 .feedback-title { margin: 0; color: #0000ff; font-size: 17px; font-weight: 600; }
 .board-contact { display: grid; gap: 8px; padding: 0 4px; overflow-wrap: anywhere; }
 .finding-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }

@@ -1,6 +1,7 @@
 package com.agentscopea2a.v2.pptanomaly;
 
 import com.agentscopea2a.v2.skillManager.notification.NotificationSender.MailFile;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -9,7 +10,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
-/** Builds the original PPT and the department feedback export for a report email. */
+/** 准备反馈结果邮件的 Word 汇总和可用的 PPT 原件。 */
 @Component
 @ConditionalOnProperty(prefix = "spring.datasource.hikari.gauss-customer", name = "enabled", havingValue = "true")
 public class PptReportMailFiles {
@@ -23,15 +24,19 @@ public class PptReportMailFiles {
         this.writer = writer;
     }
 
-    List<MailFile> prepare(long versionId, Set<Long> departmentFindings, String operator) {
+    record PreparedReport(List<MailFile> files, boolean originalAttached) {}
+
+    PreparedReport prepare(long versionId, Set<Long> departmentFindings, String operator) {
         if (operator != null && !materials.canDownloadOriginal(versionId, operator)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有发送此 PPT 原件的权限");
         }
-        var original = materials.originalFile(versionId);
-        // Automatic completion mail is already scoped to the queued department's findings.
+        var original = materials.originalFileIfPresent(versionId);
+        // 自动完成通知的事项已按队列中的责任部门限定范围。
         var report = results.generateVisible(versionId, departmentFindings, operator, operator == null);
-        var word = new ByteArrayResource(writer.write(report, operator));
-        return List.of(new MailFile(original.name(), original.resource()),
-                new MailFile(PptResultController.wordFileName(report), word));
+        var word = new ByteArrayResource(writer.write(report, operator, original.isPresent()));
+        var files = new ArrayList<MailFile>(2);
+        original.ifPresent(file -> files.add(new MailFile(file.name(), file.resource())));
+        files.add(new MailFile(PptResultController.wordFileName(report), word));
+        return new PreparedReport(List.copyOf(files), original.isPresent());
     }
 }

@@ -109,6 +109,7 @@ export interface PptFeedbackRecord {
   recipientName: string | null;
   departments: string[];
   configurableTitle: string | null;
+  analysisNotificationTimes?: Record<string, string>;
   page: {
     batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
     recipient: string | null; findingId: number | null; pageNo: number | null; title: string | null; section: string | null;
@@ -265,8 +266,9 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
     canDownloadOriginal: boolean;
     departmentViewOnly: boolean;
+    notificationSentAt?: string | null;
   }>(
-    await fetch(`${base}/versions/${versionId}/feedback-directory?${query}`, { headers: headers() }),
+    await fetch(`${base}/versions/${versionId}/feedback-directory?${query}`, { headers: headers(), cache: 'no-store' }),
   );
 }
 
@@ -278,6 +280,7 @@ export async function sendPptFeedbackNotification(versionId: number, recordOwner
     method: 'POST', headers: jsonHeaders(), body: JSON.stringify(recipients),
   });
   if (!response.ok) await parse(response);
+  return { originalAttached: response.headers.get('X-Ppt-Original-Attached') !== 'false' };
 }
 
 export async function downloadFeedbackDirectory(versionId: number, scope: 'pending' | 'myAssigned' | 'all', recordOwner?: string, department?: string) {
@@ -817,6 +820,23 @@ export async function saveFeedback(id: number, payload: { judgement: string; exp
 export async function completePptFeedback(id: number, baseRevision: string) {
   return parse<{ findingStatus: PptFinding['status'] }>(await fetch(`${base}/findings/${id}/feedback-completion`, {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ baseRevision }),
+  }));
+}
+
+/** 按事项提交已编辑的分栏，截图以各栏的顺序附在同一请求中。 */
+export async function saveFindingFeedback(id: number, drafts: {
+  handler: string; explanation: string; baseRevision: string; files: File[];
+}[], complete: boolean) {
+  const body = new FormData();
+  body.append('submission', new Blob([JSON.stringify({
+    complete,
+    drafts: drafts.map(({ handler, explanation, baseRevision, files }) => ({
+      handler, explanation, baseRevision, attachmentCount: files.length,
+    })),
+  })], { type: 'application/json' }));
+  for (const draft of drafts) for (const file of draft.files) body.append('attachments', file);
+  return parse<{ findingStatus: PptFinding['status'] }>(await fetch(`${base}/findings/${id}/feedback-save`, {
+    method: 'PUT', headers: headers(), body,
   }));
 }
 

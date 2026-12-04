@@ -183,13 +183,14 @@ public class PptFeedbackNotifier {
         String label = persistence.noticeMaterial(version).mailLabel();
         String url = link(version, department, baseUrl);
         String subject = reportSubject(label, department, analysis.pendingCount());
-        String body = reportBody(version, label, department, url, analysis);
+        if (!automaticNotificationsEnabled(version)) return;
+        var reportFiles = reportMailFiles.getObject().prepare(version, analysis.findingIds(), null);
+        String body = reportBody(version, label, department, url, analysis, reportFiles.originalAttached());
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
-        if (!automaticNotificationsEnabled(version)) return;
-        var files = reportMailFiles.getObject().prepare(version, analysis.findingIds(), null);
-        sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
-        persistence.markCompletionReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc));
+        sender.sendWithFiles(payload, reportFiles.files(), LOCAL_HTML_DIRECTORY);
+        var sentAt = LocalDateTime.now(CHINA);
+        persistence.markCompletionReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc), sentAt);
     }
 
     private List<String> configuredRecipients(String stored) {
@@ -254,7 +255,7 @@ public class PptFeedbackNotifier {
                 persistence.markFeedbackNotified(List.of(notice.findingId()), sentAt, feedbackDeadline(sentAt, 1));
             }
             persistence.recordFeedbackMail(notice.versionId(), department, subject, body,
-                    recipientJson(to), recipientJson(cc), "SYSTEM", PptNotificationType.ASSIGNMENT_CHANGE);
+                    recipientJson(to), recipientJson(cc), "SYSTEM", PptNotificationType.ASSIGNMENT_CHANGE, sentAt);
             persistence.finishAssignmentNotice(notice.eventId(), notice.recipient(), "SENT");
         });
     }
@@ -399,10 +400,11 @@ public class PptFeedbackNotifier {
                 null, null, first.versionId(), "SUCCESS", sentAt, recipients, "METRIC", cc);
         var request = sender.prepareRendered(payload);
         sender.sendPrepared(payload, request, LOCAL_HTML_DIRECTORY);
+        var deliveredAt = LocalDateTime.now(CHINA);
         persistence.markFeedbackNotified(group.stream().map(PptAnomalyMapper.FeedbackNotice::findingId).distinct().toList(),
-                LocalDateTime.now(CHINA), feedbackDeadline(sentAt, 2));
+                deliveredAt, feedbackDeadline(sentAt, 2));
         persistence.recordFeedbackMail(first.versionId(), departmentOf(first), subject, body,
-                recipientJson(recipients), recipientJson(cc), "SYSTEM", notificationType);
+                recipientJson(recipients), recipientJson(cc), "SYSTEM", notificationType, deliveredAt);
     }
 
     private List<String> supervisors(long versionId, String department, List<String> recipients) {
@@ -519,23 +521,25 @@ public class PptFeedbackNotifier {
                 writeJson(ids), sentAt == null ? "FAILED" : "SENT", sentAt);
     }
 
-    void sendManual(long versionId, String materialLabel, String department, List<String> to, List<String> cc, String operator) {
+    boolean sendManual(long versionId, String materialLabel, String department, List<String> to, List<String> cc, String operator) {
         String url = link(versionId, department, requestBaseUrl());
-        transaction.executeWithoutResult(status -> {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
             if (!"ANALYZED".equals(persistence.lockVersion(versionId))) {
                 throw new IllegalStateException("材料未完成识别");
             }
             var analysis = departmentAnalysis(versionId, department, true);
             String subject = reportSubject(materialLabel, department, analysis.pendingCount());
-            String body = reportBody(versionId, materialLabel, department, url, analysis);
+            var reportFiles = reportMailFiles.getObject().prepare(versionId, analysis.findingIds(), operator);
+            String body = reportBody(versionId, materialLabel, department, url, analysis, reportFiles.originalAttached());
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
-            var files = reportMailFiles.getObject().prepare(versionId, analysis.findingIds(), operator);
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
-            sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
+            sender.sendWithFiles(payload, reportFiles.files(), LOCAL_HTML_DIRECTORY);
+            var sentAt = LocalDateTime.now(CHINA);
             persistence.recordFeedbackMail(versionId, department, subject, body,
-                    recipientJson(to), recipientJson(cc), operator, PptNotificationType.MANUAL_REPORT);
-        });
+                    recipientJson(to), recipientJson(cc), operator, PptNotificationType.MANUAL_REPORT, sentAt);
+            return reportFiles.originalAttached();
+        }));
     }
 
     private String reportSubject(String materialLabel, String department, long pendingCount) {
@@ -543,11 +547,14 @@ public class PptFeedbackNotifier {
         return prefix + "《" + materialLabel + "》-" + department;
     }
 
-    private String reportBody(long version, String materialLabel, String department, String url, DepartmentAnalysis analysis) {
+    private String reportBody(long version, String materialLabel, String department, String url,
+                              DepartmentAnalysis analysis, boolean originalAttached) {
+        String attachmentNote = originalAttached ? ""
+                : "<p>本次邮件附有反馈汇总。PPT 原件缺失，汇总中省略了原页预览。</p>";
         return "<p>各位好：</p><p style=\"text-indent:2em;\">《" + HtmlUtils.htmlEscape(materialLabel)
                 + "》材料分析如下，本期材料涉及到部门关注事项共" + analysis.findingCount()
                 + "项，请<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>参阅。</p>"
-                + analysis.attachedTable() + feedbackFooter(version, department);
+                + analysis.attachedTable() + attachmentNote + feedbackFooter(version, department);
     }
 
     String reminderBody(long version, String department, int pending, String url,

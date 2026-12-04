@@ -16,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 /** 供确认导入和重识别共用的关键词匹配逻辑，负责生成并写入事项及经办人快照。 */
 final class PptImportSnapshotWriter {
+    private static final Comparator<Hit> HIT_ORDER = Comparator.comparingInt(Hit::fragment).thenComparing(Hit::keyword);
     private final PptAnomalyMapper persistence;
     private final ObjectMapper mapper;
 
@@ -55,9 +56,7 @@ final class PptImportSnapshotWriter {
                     confirmedHandlers.getOrDefault(PptAnomalyService.unnumberedTitle(title), List.of()));
             Map<String, Match> matchesByDepartment = new LinkedHashMap<>();
             // 标题用于定位经办配置；部门关键词扫描整页，不能因存在标题而跳过正文和表格。
-            var matchTexts = new java.util.ArrayList<String>();
-            if (!title.isBlank()) matchTexts.add(slide.title());
-            matchTexts.addAll(read(slide.texts()));
+            var matchTexts = matchTexts(slide.title(), slide.texts());
             for (int index = 0; index < matchTexts.size(); index++) {
                 String text = matchTexts.get(index);
                 for (var mapping : departmentMappings) {
@@ -83,21 +82,48 @@ final class PptImportSnapshotWriter {
                             .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
                 }
                 // 用全部命中片段和关键词计算指纹，固定排序以排除配置顺序的影响。
-                var hits = match.hits().stream().sorted(Comparator.comparingInt(Hit::fragment)
-                        .thenComparing(Hit::keyword)).toList();
+                var hits = match.hits().stream().sorted(HIT_ORDER).toList();
                 var evidence = hits.stream().map(Hit::text).distinct().toList();
                 findings.add(new RecognizedFinding(slide.id(), slide.pageNo(), title, section, department,
                         match.text(), List.copyOf(match.keywords()), handlers.stream().sorted().toList(),
-                        "scan:" + fingerprint(write(hits)), evidence));
+                        hitFingerprint(hits), evidence));
             }
         }
         return findings;
     }
 
+    /** 老记录只存了展示词。按候选词重算旧页命中指纹，排除“一个词含顿号”和“多个词”的歧义。 */
+    boolean matchesLegacyKeywords(String title, String texts, Set<String> keywords, String previousFingerprint) {
+        if (texts == null || previousFingerprint == null || !previousFingerprint.startsWith("scan:")) return false;
+        var fragments = matchTexts(title, texts);
+        var hits = new java.util.ArrayList<Hit>();
+        for (int index = 0; index < fragments.size(); index++) {
+            String fragment = fragments.get(index);
+            for (String keyword : keywords) {
+                if (fragment.contains(keyword)) hits.add(new Hit(index, fragment, keyword));
+            }
+        }
+        hits.sort(HIT_ORDER);
+        return keywords.equals(hits.stream().map(Hit::keyword).collect(java.util.stream.Collectors.toSet()))
+                && previousFingerprint.equals(hitFingerprint(hits));
+    }
+
+    private List<String> matchTexts(String title, String texts) {
+        var fragments = new java.util.ArrayList<String>();
+        if (title != null && !title.isBlank()) fragments.add(title);
+        fragments.addAll(read(texts));
+        return fragments;
+    }
+
+    private String hitFingerprint(List<Hit> hits) {
+        return "scan:" + fingerprint(write(hits));
+    }
+
     /** 保存一条新事项及其经办人，未匹配到经办人时保留为待分派。 */
     void insert(long versionId, int sequence, RecognizedFinding finding) {
         persistence.createDepartmentFinding(versionId, finding.slideId(), sequence, finding.title(), finding.section(),
-                finding.evidenceText(), finding.keywordLabel(), write(List.of(finding.department())), finding.department(),
+                finding.evidenceText(), finding.keywordLabel(), write(finding.sortedKeywords()),
+                write(List.of(finding.department())), finding.department(),
                 finding.handlers().isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK", finding.fingerprint());
         for (String handler : finding.handlers()) persistence.addFindingHandler(versionId, sequence, handler);
     }
@@ -106,6 +132,7 @@ final class PptImportSnapshotWriter {
     record RecognizedFinding(long slideId, int pageNo, String title, String section, String department, String text,
                              List<String> keywords, List<String> handlers, String fingerprint, List<String> evidence) {
         String keywordLabel() { return String.join("、", keywords); }
+        List<String> sortedKeywords() { return keywords.stream().sorted().toList(); }
         String evidenceText() { return String.join("\n", evidence); }
     }
 

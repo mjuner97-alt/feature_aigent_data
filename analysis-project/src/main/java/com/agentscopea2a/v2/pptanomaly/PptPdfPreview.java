@@ -15,16 +15,29 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 /** 配套 PDF 的校验、整页渲染及内容寻址缓存，不承担 PPT 内容识别。调用方控制转换并发及访问权限。 */
 final class PptPdfPreview {
     private static final long MAX_BYTES = 50L * 1024 * 1024;
     private static final int MAX_PAGES = 500;
     private static final int MAX_EDGE = 2400;
+    private static final int MAX_CACHED_SOURCES = 256;
+
+    // 调用方使用同一个预览信号量串行执行读取和替换。
+    private final Map<Path, CachedSource> cachedSources = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Path, CachedSource> eldest) {
+            return size() > MAX_CACHED_SOURCES;
+        }
+    };
 
     byte[] validate(MultipartFile file, int expectedPages) {
         String name = file == null ? null : file.getOriginalFilename();
@@ -71,12 +84,21 @@ final class PptPdfPreview {
     }
 
     void save(Path originalPpt, byte[] bytes) throws IOException {
-        writeAtomic(pdfPath(originalPpt), bytes);
+        Path source = pdfPath(originalPpt);
+        writeAtomic(source, bytes);
+        cachedSources.remove(source);
     }
 
     Path cachedPreview(Path originalPpt, int pageNo) throws IOException {
         Path source = pdfPath(originalPpt);
         if (!Files.isRegularFile(source)) return null;
+        BasicFileAttributes attributes = Files.readAttributes(source, BasicFileAttributes.class);
+        CachedSource cached = cachedSources.get(source);
+        if (cached != null && cached.matches(attributes)) {
+            Path target = previewPath(originalPpt, cached.hash(), pageNo);
+            if (Files.isRegularFile(target)) return target;
+        }
+
         byte[] bytes = Files.readAllBytes(source);
         String hash;
         try {
@@ -84,9 +106,23 @@ final class PptPdfPreview {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
-        Path target = originalPpt.getParent().resolve("pdf-previews-v1").resolve(hash).resolve(pageNo + ".png");
+        Path target = previewPath(originalPpt, hash, pageNo);
         if (!Files.isRegularFile(target)) writeAtomic(target, renderPng(bytes, pageNo));
+        cachedSources.put(source, new CachedSource(attributes, hash));
         return target;
+    }
+
+    private Path previewPath(Path originalPpt, String hash, int pageNo) {
+        return originalPpt.getParent().resolve("pdf-previews-v1").resolve(hash).resolve(pageNo + ".png");
+    }
+
+    private record CachedSource(BasicFileAttributes attributes, String hash) {
+        boolean matches(BasicFileAttributes current) {
+            return attributes.size() == current.size()
+                    && attributes.lastModifiedTime().equals(current.lastModifiedTime())
+                    && attributes.creationTime().equals(current.creationTime())
+                    && Objects.equals(attributes.fileKey(), current.fileKey());
+        }
     }
 
     private static PDDocument open(byte[] bytes) throws IOException {

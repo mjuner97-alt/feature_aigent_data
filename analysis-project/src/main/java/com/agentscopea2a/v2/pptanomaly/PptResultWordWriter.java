@@ -44,6 +44,11 @@ public class PptResultWordWriter {
 
     /** 将批次反馈汇总导出为包含预览图片、反馈说明及附件的 Word 字节流。 */
     public byte[] write(PptResultService.Report report, String userId) {
+        return write(report, userId, true);
+    }
+
+    /** 原件缺失时使用已保存的页标题和反馈内容生成邮件汇总。 */
+    byte[] write(PptResultService.Report report, String userId, boolean includeOriginalPages) {
         try (var document = new XWPFDocument(); var output = new ByteArrayOutputStream()) {
             document.createStyles();
             var section = document.getDocument().getBody().addNewSectPr();
@@ -57,8 +62,9 @@ public class PptResultWordWriter {
             margins.setRight(BigInteger.valueOf(1080));
             String documentTitle = report.fileName().replaceFirst("(?i)\\.pptx$", "");
             heading(document, documentTitle, 20).setAlignment(ParagraphAlignment.CENTER);
-            var originalTitles = service.originalSlideTitlesByPage(report.versionId(),
-                    report.pages().stream().map(PptResultService.Page::pageNo).toList());
+            var originalTitles = includeOriginalPages
+                    ? service.originalSlideTitlesByPage(report.versionId(), report.pages().stream().map(PptResultService.Page::pageNo).toList())
+                    : Map.<Integer, String>of();
             for (var page : report.pages()) {
                 var title = document.createParagraph();
                 title.setSpacingBefore(240);
@@ -71,8 +77,10 @@ public class PptResultWordWriter {
                 String titleWithoutNumber = originalTitle.replaceFirst(
                         "^\\s*[0-9]+(?:[.．。\\-－–—][0-9]+)+[.．。、\\s]*", "").strip();
                 run.setText("P" + page.pageNo() + " · " + label(titleWithoutNumber, originalTitle));
-                try (var input = service.slidePreview(report.versionId(), page.pageNo(), userId, true).getInputStream()) {
-                    picture(document.createParagraph(), input.readAllBytes(), "P" + page.pageNo(), 470);
+                if (includeOriginalPages) {
+                    try (var input = service.slidePreview(report.versionId(), page.pageNo(), userId, true).getInputStream()) {
+                        picture(document.createParagraph(), input.readAllBytes(), "P" + page.pageNo(), 470);
+                    }
                 }
                 if (!page.items().isEmpty()) {
                     heading(document, "补充说明：", 12).getRuns().get(0).setColor(FEEDBACK_BLUE);

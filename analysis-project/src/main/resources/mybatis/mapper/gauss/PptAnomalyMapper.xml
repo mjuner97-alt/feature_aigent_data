@@ -434,6 +434,25 @@
         )
         ORDER BY b.id DESC,v.version_no DESC,v.id DESC
     </select>
+    <!-- 列表和详情共用分析结果通知口径，仅统计成功发出的邮件。 -->
+    <sql id="sentAnalysisNotification">
+        m.status='SENT' AND m.sent_at IS NOT NULL
+        AND m.notification_type IN ('INITIAL_ANALYSIS', 'REANALYSIS', 'COMPLETION_REPORT', 'MANUAL_REPORT')
+    </sql>
+    <select id="latestAnalysisNotificationAt" resultType="java.time.LocalDateTime">
+        SELECT MAX(m.sent_at) FROM digital_qa_ppt_mail_record m
+        WHERE m.version_id=#{versionId} AND <include refid="sentAnalysisNotification"/>
+        <include refid="mailDepartmentScope"/>
+    </select>
+    <!-- 按可见版本批量查询，避免反馈列表逐部门查询。 -->
+    <select id="analysisNotificationTimes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisNotificationTime">
+        SELECT m.version_id,TRIM(m.department) AS department,MAX(m.sent_at) AS sent_at
+        FROM digital_qa_ppt_mail_record m
+        WHERE <include refid="sentAnalysisNotification"/> AND length(TRIM(m.department)) &gt; 0
+          AND m.version_id IN
+          <foreach collection="versionIds" item="versionId" open="(" separator="," close=")">#{versionId}</foreach>
+        GROUP BY m.version_id,TRIM(m.department)
+    </select>
     <select id="hasSentDepartmentNotification" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
@@ -472,13 +491,13 @@
     </delete>
     <update id="markCompletionReportSent">
         UPDATE digital_qa_ppt_mail_record SET subject=#{subject},body=#{body},to_users=#{toUsers},cc_users=#{ccUsers},
-            status='SENT',sent_at=CURRENT_TIMESTAMP
+            status='SENT',sent_at=#{sentAt}
         WHERE id=#{id} AND status='PENDING_REPORT'
     </update>
     <insert id="recordFeedbackMail">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at,
             notification_type)
-        VALUES (#{versionId},#{department},#{subject},#{body},#{toUsers},#{ccUsers},#{sender},'SENT',CURRENT_TIMESTAMP,
+        VALUES (#{versionId},#{department},#{subject},#{body},#{toUsers},#{ccUsers},#{sender},'SENT',#{sentAt},
             #{notificationType})
     </insert>
     <!-- 读取通知表实际列名，兼容历史表结构中的通知时间字段。 -->
@@ -841,28 +860,28 @@
         </choose>
         ORDER BY s.page_no, p.id
     </select>
-    <!-- 按去序号标题和责任部门匹配来源，查询上一已识别版本可继承的有效反馈。 -->
-    <select id="feedbackCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackCarrySource">
+    <!-- 发布时已锁定两版。先按标题和部门配对，再双向消歧，不能用页码或关键词掩盖重名。 -->
+    <sql id="inheritFindingPairs">
         WITH inherit_findings AS (
             SELECT f.id, f.version_id, f.status, f.assignment_revision,
                    <include refid="feedbackTitleKey"><property name="title" value="f.title"/></include> AS title_key,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
             FROM digital_qa_ppt_finding f
-            WHERE f.status NOT IN ('DELETED','NOT_MATCHED') AND (f.version_id=#{id} OR f.version_id=(
-                SELECT prior.id FROM digital_qa_ppt_material_version v
-                JOIN digital_qa_ppt_material_version prior ON prior.batch_id=v.batch_id AND prior.version_no&lt;v.version_no
-                WHERE v.id=#{id} AND prior.status='ANALYZED'
-                ORDER BY prior.version_no DESC LIMIT 1
-            ))
+            WHERE f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id IN (#{id},#{previous})
         ), inherit_candidates AS (
             SELECT f.id AS finding_id, p.id AS prior_id,
                    COUNT(*) OVER (PARTITION BY f.id) AS candidate_count,
                    COUNT(*) OVER (PARTITION BY p.id) AS destination_count
             FROM inherit_findings f
-            JOIN inherit_findings p ON p.version_id&lt;&gt;#{id} AND p.title_key=f.title_key
+            JOIN inherit_findings p ON p.version_id=#{previous} AND p.title_key=f.title_key
                 AND p.department_key=f.department_key
             WHERE f.version_id=#{id} AND length(f.title_key) &gt; 0
-        ), inherit_notes AS (
+        )
+    </sql>
+
+    <!-- 匹配旧反馈时取归属修订内最后一次提交，保持既有反馈继承规则。 -->
+    <select id="feedbackCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackCarrySource">
+        <include refid="inheritFindingPairs"/>, inherit_notes AS (
             SELECT c.finding_id, c.prior_id AS source_finding_id, prior_finding.version_id AS source_version_id,
                    r.id AS feedback_id, r.handler_feedback, r.explanation,
                    ROW_NUMBER() OVER (PARTITION BY c.finding_id ORDER BY r.id DESC) AS priority
@@ -881,6 +900,52 @@
         FROM inherit_notes WHERE priority=1 AND length(explanation) &gt; 0
         ORDER BY finding_id
     </select>
+
+    <!-- 旧版本没有分派快照时，从同部门调整记录的第一笔和最后一笔恢复。 -->
+    <sql id="legacySameDepartmentChange">
+        c.finding_id=p.id AND c.assignment_revision=p.assignment_revision
+        AND c.previous_department=c.department
+    </sql>
+
+    <select id="handlerCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$HandlerCarrySource">
+        <include refid="inheritFindingPairs"/>
+        SELECT f.id AS finding_id,p.id AS source_finding_id,
+               f.recognized_keywords AS keywords,
+               p.anomaly_keyword AS source_keyword,p.recognized_keywords AS source_keywords,p.handler_override,
+               CASE WHEN p.handler_override IS NULL AND p.recognition_revision=0 THEN (
+                   SELECT c.previous_handlers FROM digital_qa_ppt_assignment_change c
+                   WHERE <include refid="legacySameDepartmentChange"/> ORDER BY c.id LIMIT 1
+               ) END AS legacy_automatic,
+               CASE WHEN p.handler_override IS NULL AND p.recognition_revision=0 THEN (
+                   SELECT c.handlers FROM digital_qa_ppt_assignment_change c
+                   WHERE <include refid="legacySameDepartmentChange"/> ORDER BY c.id DESC LIMIT 1
+               ) END AS legacy_selected,
+               p.content_fingerprint AS source_fingerprint,s.title AS source_slide_title,
+               s.extracted_json AS source_slide_text
+        FROM inherit_candidates pair
+        JOIN digital_qa_ppt_finding f ON f.id=pair.finding_id
+        JOIN digital_qa_ppt_finding p ON p.id=pair.prior_id
+        <!-- 只有旧版关键词展示值存在分隔歧义时，才读取原来的命中材料用于核对指纹。 -->
+        LEFT JOIN digital_qa_ppt_slide s ON s.id=p.slide_id
+            AND p.recognized_keywords IS NULL AND position('、' IN p.anomaly_keyword) &gt; 0
+        WHERE pair.candidate_count=1 AND pair.destination_count=1
+          AND f.status='PENDING_FEEDBACK' AND f.assignment_revision=0
+          AND length(trim(f.anomaly_keyword)) &gt; 0
+          AND length(trim(p.anomaly_keyword)) &gt; 0
+    </select>
+
+    <!-- 首次写入分派快照时，兼容曾在同一责任部门多次手调的历史事项。 -->
+    <select id="legacyAutomaticHandlers" resultType="string">
+        SELECT c.previous_handlers
+        FROM digital_qa_ppt_finding p JOIN digital_qa_ppt_assignment_change c
+            ON <include refid="legacySameDepartmentChange"/>
+        WHERE p.id=#{id} AND p.recognition_revision=0
+        ORDER BY c.id LIMIT 1
+    </select>
+
+    <update id="saveHandlerOverride">
+        UPDATE digital_qa_ppt_finding SET handler_override=#{state,jdbcType=VARCHAR} WHERE id=#{id}
+    </update>
 
     <!-- 复制来源说明及作者时间，按应用层整理后的顺序写入分栏。 -->
     <insert id="carryFeedback">
@@ -921,16 +986,21 @@
         </if>
     </select>
 
-    <!-- 批量读取当前事项的分栏；旧反馈未分栏时回传共享说明。 -->
+    <!-- 只为当前详情可见事项取最新反馈。先确定最新记录 ID，再读取较大的分栏内容。 -->
     <select id="feedbackLayouts" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackLayoutRow">
-        SELECT f.id AS finding_id,r.handler_feedback,
-               CASE WHEN r.handler_feedback IS NULL THEN r.explanation END AS explanation
-        FROM digital_qa_ppt_finding f
-        JOIN digital_qa_ppt_finding_feedback r ON r.id=(
-            SELECT MAX(note.id) FROM digital_qa_ppt_finding_feedback note
-            WHERE note.finding_id=f.id AND note.assignment_revision=f.assignment_revision
+        WITH latest_feedback AS (
+            SELECT f.id AS finding_id, MAX(note.id) AS feedback_id
+            FROM digital_qa_ppt_finding f
+            JOIN digital_qa_ppt_finding_feedback note
+              ON note.finding_id=f.id AND note.assignment_revision=f.assignment_revision
+            WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+              AND f.id IN
+              <foreach collection="findingIds" item="findingId" open="(" separator="," close=")">#{findingId}</foreach>
+            GROUP BY f.id
         )
-        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+        SELECT latest.finding_id,r.handler_feedback,
+               CASE WHEN r.handler_feedback IS NULL THEN r.explanation END AS explanation
+        FROM latest_feedback latest JOIN digital_qa_ppt_finding_feedback r ON r.id=latest.feedback_id
     </select>
 
     <!-- 经办人变更时只固化显示顺序，保留原反馈正文、来源及时间。 -->
@@ -951,8 +1021,9 @@
         ORDER BY r.id DESC
     </select>
 
+    <!-- 调整操作持有版本锁，并锁定目标事项以读取一致的经办快照。 -->
     <select id="findingAssignment" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingAssignment">
-        SELECT f.id,s.page_no,f.feedback_department,f.auto_departments,f.assignment_revision,f.status
+        SELECT f.id,s.page_no,f.feedback_department,f.auto_departments,f.assignment_revision,f.status,f.handler_override
         FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
         WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id=#{version} FOR UPDATE OF f
     </select>
@@ -1042,6 +1113,17 @@
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
         WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
         ORDER BY r.finding_id, r.user_id
+    </select>
+
+    <!-- 详情仅返回可见事项的经办人，仍通过视图兼容旧版单人负责人。 -->
+    <select id="visibleFindingHandlers" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ResultHandler">
+        SELECT r.finding_id,r.user_id
+        FROM digital_qa_ppt_finding_recipient r
+        JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+          AND f.id IN
+          <foreach collection="findingIds" item="findingId" open="(" separator="," close=")">#{findingId}</foreach>
+        ORDER BY r.finding_id,r.user_id
     </select>
 
     <!-- 按识别序号查询指定版本的事项。 -->
@@ -1183,10 +1265,11 @@
         WHERE id=#{id}
     </update>
 
-    <!-- 原地更新命中内容与处理状态，已有经办关系和反馈继续关联原事项。 -->
+    <!-- 原地更新命中内容。仅完整关键词相同时保留可跨版本使用的人工分派快照。 -->
     <update id="updateReRecognitionFinding">
         UPDATE digital_qa_ppt_finding
-        SET anomaly_keyword=#{keyword},source_text=#{text},content_fingerprint=#{fingerprint},
+        SET handler_override=CASE WHEN recognized_keywords=#{keywords} THEN handler_override END,
+            anomaly_keyword=#{keyword},recognized_keywords=#{keywords},source_text=#{text},content_fingerprint=#{fingerprint},
             status=#{status},recognition_revision=recognition_revision+1
         WHERE id=#{id}
     </update>
@@ -1476,10 +1559,10 @@
     </update>
     <!-- 按识别出的部门创建事项并记录内容指纹及反馈状态。 -->
     <insert id="createDepartmentFinding">
-        INSERT INTO digital_qa_ppt_finding(version_id,slide_id,sequence_no,title,chapter,source_text,anomaly_keyword,auto_departments,status,content_fingerprint,feedback_department)
+        INSERT INTO digital_qa_ppt_finding(version_id,slide_id,sequence_no,title,chapter,source_text,anomaly_keyword,recognized_keywords,auto_departments,status,content_fingerprint,feedback_department)
         VALUES (#{version},#{slide},#{sequence},#{title},#{section},
             CASE WHEN LENGTH(#{text,jdbcType=VARCHAR}) > 0 THEN #{text,jdbcType=VARCHAR} ELSE ' ' END,
-            #{keyword},#{departments},#{status},#{fingerprint},#{department})
+            #{keyword},#{keywords},#{departments},#{status},#{fingerprint},#{department})
     </insert>
     <!-- 为版本中的指定事项保存经办人快照。 -->
     <insert id="addFindingHandler">

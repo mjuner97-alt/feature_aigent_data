@@ -23,7 +23,7 @@ function feedbackStatusRank(page: Page) {
 /** 按版本和责任部门聚合，人员只作为通知对象，不拆分反馈任务。 */
 type Recipient = {
   key: string; batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
-  departments: string[]; pages: Page[];
+  departments: string[]; pages: Page[]; analysisNotificationAt: string | null;
 };
 
 const router = useRouter();
@@ -78,7 +78,7 @@ const departments = computed(() => [...new Set(records.value.flatMap(record => r
 
 const recipients = computed(() => {
   const groups = new Map<string, Recipient>();
-  for (const { page: recordPage, departments, configurableTitle, recipientName } of records.value) {
+  for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes } of records.value) {
     const page = { ...recordPage, configurableTitle,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
@@ -86,12 +86,18 @@ const recipients = computed(() => {
     const departmentNames = [...new Set(departments.map(name => name.trim()).filter(Boolean))];
     for (const departmentName of departmentNames.length ? departmentNames : ['']) {
       const key = JSON.stringify([page.versionId, departmentName]);
+      const sentAt = analysisNotificationTimes?.[departmentName];
+      const analysisNotificationAt = typeof sentAt === 'string' ? sentAt : null;
       const group = groups.get(key);
-      if (group) group.pages.push(page);
+      if (group) {
+        group.pages.push(page);
+        group.analysisNotificationAt = latest([group.analysisNotificationAt, analysisNotificationAt]);
+      }
       else groups.set(key, {
         key, batchId: page.batchId, batchName: page.batchName, versionId: page.versionId, versionNo: page.versionNo,
         fileName: page.fileName, departments: departmentName ? [departmentName] : [],
         pages: page.findingId === null ? [] : [page],
+        analysisNotificationAt,
       });
     }
   }
@@ -299,24 +305,30 @@ onMounted(load);
           </el-table>
         </template>
       </el-table-column>
-      <el-table-column prop="batchName" label="批次" min-width="125" show-overflow-tooltip />
-      <el-table-column prop="fileName" label="文件名" min-width="175" show-overflow-tooltip />
-      <el-table-column label="部门" min-width="95" show-overflow-tooltip>
+      <el-table-column prop="batchName" label="批次" width="112" show-overflow-tooltip />
+      <el-table-column prop="fileName" label="文件名" min-width="260" show-overflow-tooltip />
+      <el-table-column label="部门" min-width="145" show-overflow-tooltip>
         <template #default="{ row }">{{ row.departments.join('、') || '—' }}</template>
       </el-table-column>
-      <el-table-column label="通知时间" min-width="175">
+      <el-table-column label="通知时间" width="172" align="center">
         <template #default="{ row }">{{ notificationTime(row.notifiedAt) }}</template>
       </el-table-column>
-      <el-table-column label="反馈进度" width="125">
+      <el-table-column label="反馈进度" width="92" align="center">
         <template #default="{ row }">
           {{ row.completed }}/{{ row.total }}
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="130" fixed="right">
+      <el-table-column label="分析结果通知时间" width="172" align="center">
         <template #default="{ row }">
-          <div class="record-actions">
-            <el-button link type="primary" @click="openDetail(row)">详情</el-button>
-          </div>
+          <time v-if="row.analysisNotificationAt" class="analysis-notification-time" :datetime="row.analysisNotificationAt">
+            {{ notificationTime(row.analysisNotificationAt) }}
+          </time>
+          <span v-else>—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="84" align="center" fixed="right">
+        <template #default="{ row }">
+          <el-button link type="primary" @click="openDetail(row)">详情</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -354,9 +366,8 @@ onMounted(load);
 .records-page { padding: clamp(12px, 2vw, 24px); }
 h2 { margin: 0; color: #142441; font-size: 24px; }
 .records-filters { --ppt-filter-width: 156px; margin-bottom: 12px; }
+.analysis-notification-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .page-details { padding-inline: 12px; box-sizing: border-box; }
-.record-actions { display: flex; align-items: center; gap: 16px; flex-wrap: nowrap; white-space: nowrap; }
-.record-actions :deep(.el-button) { margin-left: 0; flex-shrink: 0; }
 .archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }
 .archived-feedback :deep(img) { display: block; max-width: 100%; height: auto; margin: 8px 0; }
 .el-pagination { margin-top: 12px; justify-content: flex-end; }

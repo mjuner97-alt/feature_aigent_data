@@ -22,7 +22,7 @@ public class PptRuleEngine {
         this.service = service;
     }
 
-    /** 发布导入快照，继承上一已发布版本的反馈，提交后排队发送通知。 */
+    /** 发布导入快照，先继承符合条件的经办人，再按最终名单继承反馈和发送通知。 */
     @Transactional(GaussConfig.TX_NAME)
     public int analyze(long versionId) {
         // 与重识别采用相同的加锁顺序，串行处理同一批次的发布与重识别。
@@ -42,9 +42,10 @@ public class PptRuleEngine {
         Long previous = persistence.previous(versionId);
         if (previous != null) persistence.reconcile(versionId, previous);
         // 锁住继承来源，保证读取反馈内容和经办顺序期间不会发生跨事务变更。
-        Long feedbackSource = persistence.previousAnalyzed(versionId);
-        if (feedbackSource != null) persistence.lockVersion(feedbackSource);
-        service.carryFeedback(versionId);
+        Long source = persistence.previousAnalyzed(versionId);
+        if (source != null && "ANALYZED".equals(persistence.lockVersion(source))) {
+            service.inheritPreviousVersion(versionId, source);
+        }
         persistence.markAnalyzed(versionId);
         notifier.notifyVersionAfterCommit(versionId);
         return persistence.findingCount(versionId);

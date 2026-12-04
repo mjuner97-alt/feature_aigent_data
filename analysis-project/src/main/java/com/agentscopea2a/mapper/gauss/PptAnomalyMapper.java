@@ -29,7 +29,7 @@ public interface PptAnomalyMapper {
 
     /** 更新原事项的命中内容和待办状态，并递增重识别修订号。 */
     void updateReRecognitionFinding(@Param("id") long findingId, @Param("keyword") String keyword,
-                                    @Param("text") String text, @Param("fingerprint") String fingerprint,
+                                    @Param("keywords") String keywords, @Param("text") String text, @Param("fingerprint") String fingerprint,
                                     @Param("status") String status);
     /** 督办人配置的账号名单、停用名单及账号到督办部门的 JSON 映射。 */
     record FeedbackSupervisorConfig(String userIds, String disabledUserIds, String departmentAssignments) {}
@@ -152,6 +152,10 @@ public interface PptAnomalyMapper {
                         @Param("notificationType") PptNotificationType notificationType,
                         @Param("departments") List<String> departments);
     List<SentMailFilter> sentMailFilters(@Param("departments") List<String> departments);
+    java.time.LocalDateTime latestAnalysisNotificationAt(@Param("versionId") long versionId,
+                                                         @Param("departments") List<String> departments);
+    record AnalysisNotificationTime(long versionId, String department, java.time.LocalDateTime sentAt) {}
+    List<AnalysisNotificationTime> analysisNotificationTimes(@Param("versionIds") List<Long> versionIds);
     boolean hasSentDepartmentNotification(@Param("versionId") long versionId, @Param("department") String department);
 
     List<FeedbackMailRecord> feedbackMailRecords(@Param("versionId") long versionId,
@@ -163,14 +167,15 @@ public interface PptAnomalyMapper {
     void cancelCompletionReport(@Param("id") long id);
     void markCompletionReportSent(@Param("id") long id, @Param("subject") String subject,
                                    @Param("body") String body, @Param("toUsers") String toUsers,
-                                   @Param("ccUsers") String ccUsers);
+                                   @Param("ccUsers") String ccUsers, @Param("sentAt") java.time.LocalDateTime sentAt);
     List<RecipientNoticeTime> previousFeedbackNoticeTimes(@Param("versionId") long versionId, @Param("subject") String subject);
     List<SentFeedbackMail> sentFeedbackMails(@Param("versionId") long versionId, @Param("department") String department,
                                              @Param("subject") String subject);
     int recordFeedbackMail(@Param("versionId") long versionId, @Param("department") String department,
                            @Param("subject") String subject, @Param("body") String body, @Param("toUsers") String toUsers,
                            @Param("ccUsers") String ccUsers, @Param("sender") String sender,
-                           @Param("notificationType") PptNotificationType notificationType);
+                           @Param("notificationType") PptNotificationType notificationType,
+                           @Param("sentAt") java.time.LocalDateTime sentAt);
     /** 反馈任务、通知及反馈时间关联查询的持久化结果。 */
     record FeedbackRecordRow(long batchId, String batchName, long versionId, int versionNo, String fileName,
                              String recipient, Long findingId, Integer pageNo, String title, String section,
@@ -296,14 +301,14 @@ public interface PptAnomalyMapper {
     /** 分栏数据；旧记录未分栏时返回汇总说明。 */
     record FeedbackLayoutRow(long findingId, String handlerFeedback, String explanation) {}
     /** 批量读取版本内当前事项的最新分栏布局。 */
-    List<FeedbackLayoutRow> feedbackLayouts(@Param("id") long versionId);
+    List<FeedbackLayoutRow> feedbackLayouts(@Param("id") long versionId, @Param("findingIds") Set<Long> findingIds);
     /** 只写入分栏布局，保留原反馈内容、提交时间和作者。 */
     int saveFeedbackLayout(@Param("id") long feedbackId, @Param("layout") String layout);
 
     List<FeedbackRevision> feedbackRevisions(@Param("id") long id);
 
     record FindingAssignment(long id, int page, String department, String departments,
-                             int revision, String status) {}
+                             int revision, String status, String handlerOverride) {}
 
     FindingAssignment findingAssignment(@Param("version") long version, @Param("id") long id);
 
@@ -353,6 +358,9 @@ public interface PptAnomalyMapper {
     record ResultHandler(long findingId, String userId) {}
     /** 查询结果汇总中各事项对应的经办人。 */
     List<ResultHandler> resultHandlers(@Param("id") long id);
+
+    /** 批量读取详情页已通过权限检查的事项经办人。 */
+    List<ResultHandler> visibleFindingHandlers(@Param("id") long versionId, @Param("findingIds") Set<Long> findingIds);
     /** 查询指定用户在版本中负责的事项主键。 */
     List<Long> recipientFindingIds(@Param("version") long versionId, @Param("user") String userId);
     List<String> recipientFindingDepartments(@Param("version") long versionId, @Param("user") String userId);
@@ -391,7 +399,7 @@ public interface PptAnomalyMapper {
     int createDepartmentFinding(@Param("version") long version, @Param("slide") long slide,
                                @Param("sequence") int sequence, @Param("title") String title,
                                @Param("section") String section, @Param("text") String text,
-                               @Param("keyword") String keyword, @Param("departments") String departments,
+                               @Param("keyword") String keyword, @Param("keywords") String keywords, @Param("departments") String departments,
                                @Param("department") String department, @Param("status") String status,
                                @Param("fingerprint") String fingerprint);
     /** 为版本中的指定事项保存经办人快照。 */
@@ -489,7 +497,19 @@ public interface PptAnomalyMapper {
     record FeedbackCarrySource(long findingId, long sourceFindingId, long sourceVersionId, long feedbackId,
                                String handlerFeedback, String explanation) {}
     /** 查询同标题和责任部门可唯一对应的上一已识别版本反馈。 */
-    List<FeedbackCarrySource> feedbackCarrySources(@Param("id") long versionId);
+    List<FeedbackCarrySource> feedbackCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+
+    /** 新旧版本可唯一对应的事项及历史手动分派依据。 */
+    record HandlerCarrySource(long findingId, long sourceFindingId, String keywords,
+                              String sourceKeyword, String sourceKeywords, String handlerOverride,
+                              String legacyAutomatic, String legacySelected, String sourceFingerprint,
+                              String sourceSlideTitle, String sourceSlideText) {}
+
+    List<HandlerCarrySource> handlerCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+
+    String legacyAutomaticHandlers(@Param("id") long findingId);
+
+    void saveHandlerOverride(@Param("id") long findingId, @Param("state") String state);
     /** 复制来源反馈，按传入布局保存旧栏位和新增栏位。 */
     int carryFeedback(@Param("id") long findingId, @Param("source") long feedbackId, @Param("layout") String layout);
     /** 统计指定类别及筛选条件下的配置数量。 */

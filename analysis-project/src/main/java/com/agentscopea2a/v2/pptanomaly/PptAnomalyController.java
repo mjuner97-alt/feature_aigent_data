@@ -20,6 +20,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.core.io.Resource;
 import org.springframework.transaction.annotation.Transactional;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -343,7 +344,7 @@ public class PptAnomalyController {
             Map<Long, PptAnomalyService.BoardContact> contacts,
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
-            boolean departmentViewOnly) {}
+            boolean departmentViewOnly, LocalDateTime notificationSentAt) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -361,12 +362,16 @@ public class PptAnomalyController {
         var assigned = scope.assigned();
         var departmentFindings = scope.departmentFindings();
         var handlers = service.feedbackHandlers(versionId, assigned, departmentFindings);
+        var notificationDepartments = scope.departments().isEmpty()
+                ? departmentFindings.stream().flatMap(finding -> finding.departments().stream()).distinct().toList()
+                : scope.departments();
         return new FeedbackDirectory(scope.fileName(), service.versionMailLabel(versionId),
                 scope.departments(), assigned, departmentFindings, scope.myPending(), scope.myAssigned(),
                 includeOriginalTitles ? service.originalSlideTitles(versionId, departmentFindings) : Map.of(),
                 service.feedbackContacts(versionId, assigned, departmentFindings),
                 handlers, service.feedbackEditors(versionId, handlers),
-                service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly());
+                service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
+                service.latestAnalysisNotificationAt(versionId, notificationDepartments));
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
@@ -442,8 +447,7 @@ public class PptAnomalyController {
     public record FeedbackNotification(List<String> to, List<String> cc) {}
 
     @PostMapping("/versions/{versionId}/feedback-directory/notify")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void notifyFeedback(@PathVariable long versionId, @RequestParam(required = false) String recordOwner,
+    public ResponseEntity<Void> notifyFeedback(@PathVariable long versionId, @RequestParam(required = false) String recordOwner,
             @RequestParam String department,
             @RequestBody FeedbackNotification request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -452,8 +456,7 @@ public class PptAnomalyController {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有发送该部门反馈结果的权限");
         }
         var scope = feedbackScope(versionId, recordOwner, department, userId, false);
-        var directory = feedbackDirectory(versionId, true, userId, scope);
-        if (directory.assigned().isEmpty() && directory.departmentFindings().isEmpty()) {
+        if (scope.assigned().isEmpty() && scope.departmentFindings().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可通知的反馈事项");
         }
         var to = recipientIds(request.to());
@@ -466,7 +469,8 @@ public class PptAnomalyController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "名单中有无法识别的人员");
         }
         try {
-            notifier.sendManual(versionId, directory.materialMailLabel(), department, to, cc, userId);
+            boolean originalAttached = notifier.sendManual(versionId, service.versionMailLabel(versionId), department, to, cc, userId);
+            return ResponseEntity.noContent().header("X-Ppt-Original-Attached", Boolean.toString(originalAttached)).build();
         } catch (ResponseStatusException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -604,6 +608,18 @@ public class PptAnomalyController {
         String findingStatus = service.saveFeedback(findingId, new FeedbackRequest(judgement, explanation, baseRevision, handler),
                 attachments, userId);
         return Map.of("status", "SAVED", "findingStatus", findingStatus);
+    }
+
+    /** 一次提交保存事项的各个反馈栏，可在同一事务内确认完成。 */
+    @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Map<String, String> saveFindingFeedback(@PathVariable long findingId,
+            @RequestPart("submission") PptAnomalyModels.SaveFindingFeedbackRequest submission,
+            @RequestPart(value = "attachments", required = false) List<MultipartFile> attachments,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        String findingStatus = service.saveFindingFeedback(findingId, submission,
+                attachments == null ? List.of() : attachments, userId, canViewAllFeedback(userId));
+        return Map.of("findingStatus", findingStatus);
     }
 
     /** 校验附件与反馈记录的关联及访问权限后读取图片。 */
