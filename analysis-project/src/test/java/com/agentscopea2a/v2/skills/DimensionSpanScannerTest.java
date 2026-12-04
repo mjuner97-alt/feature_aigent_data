@@ -81,6 +81,25 @@ class DimensionSpanScannerTest {
     }
 
     @Test
+    void teamTokenDoesNotSwallowGeAdjacency() {
+        // 2026/12/04 实证:「杭州五部27年1季度人均规模饱和度各组情况」句首到 组 间无排除
+        // 字符, 整段被吞成 span [0,19) 罩住 饱和度 → 层级轨 AND 失败 selector 全体出局,
+        // 直连轨没进整轮让位 LLM。各组 是 drillDown 维度键别名而非组名实体, 不应出 span。
+        DimensionSpanScanner scanner = new DimensionSpanScanner(List::of, () -> null, 30000);
+        String q = SkillTermMatcher.normalize("杭州五部27年1季度人均规模饱和度各组情况");
+        List<int[]> spans = scanner.scan(q);
+        int idx = q.indexOf("饱和度");
+        assertTrue(idx >= 0);
+        assertFalse(DimensionSpanScanner.inSpans(idx, idx + 3, spans), "饱和度 命中不应被 各组 token 吞并");
+        int gezu = q.indexOf("各组");
+        assertFalse(DimensionSpanScanner.inSpans(gezu, gezu + 2, spans), "各组 本身不应出组名 span");
+        // 各个组 同理
+        String q2 = SkillTermMatcher.normalize("缺陷密度各个组情况");
+        int midu = q2.indexOf("缺陷密度");
+        assertFalse(DimensionSpanScanner.inSpans(midu, midu + 4, scanner.scan(q2)), "缺陷密度 命中不应被 各个组 token 吞并");
+    }
+
+    @Test
     void singleCharWordsAreSkipped() {
         DimensionSpanScanner scanner = new DimensionSpanScanner(
                 () -> List.of(alias(PeerDimensionType.TEAM, "组", "我")), () -> null, 30000);

@@ -191,13 +191,30 @@ public class V2SkillConfig {
             com.agentscopea2a.v2.skills.DirectSkillExecutor directSkillExecutor,
             @Value("${harness.a2a.skill-context.routing.enabled:false}") boolean enabled,
             @Value("${harness.a2a.skill-context.max-visible-skills:5}") int maxVisibleSkills,
-            @Value("${harness.a2a.skill-context.fallback-visible-skills:10}") int fallbackVisibleSkills) {
-        log.info("SkillVectorIndexVisibilityFilter: routingEnabled={}, maxVisible={}, fallbackVisible={}",
-                enabled, maxVisibleSkills, fallbackVisibleSkills);
+            @Value("${harness.a2a.skill-context.fallback-visible-skills:10}") int fallbackVisibleSkills,
+            @Value("${harness.a2a.skill-routing.fallback-yield.enabled:false}") boolean fallbackYieldEnabled) {
+        log.info("SkillVectorIndexVisibilityFilter: routingEnabled={}, maxVisible={}, fallbackVisible={}"
+                + ", fallbackYield={}", enabled, maxVisibleSkills, fallbackVisibleSkills, fallbackYieldEnabled);
         return new SkillVectorIndexVisibilityFilter(routingMetadataRepository,
-                new SkillCandidateSelector(maxVisibleSkills, fallbackVisibleSkills,
-                        skillKeywordPriorityRepository::findAllEnabled, dimensionSpanScanner),
+                newSelector(maxVisibleSkills, fallbackVisibleSkills, skillKeywordPriorityRepository,
+                        dimensionSpanScanner, fallbackYieldEnabled),
                 enabled, skillUsageResolver, skillBypassKeywordService, directSkillExecutor);
+    }
+
+    /**
+     * selector 统一构造（docs/202612 卡口误路由方案 F1/F2 拍板③）：开关开启走行表原始行
+     * （组作用域优先级 + 保底池级让位），关闭走旧全局索引构造器（行为逐字节一致）。
+     */
+    private static SkillCandidateSelector newSelector(int maxVisibleSkills, int fallbackVisibleSkills,
+                                                      SkillKeywordPriorityRepository repo,
+                                                      DimensionSpanScanner spanScanner,
+                                                      boolean fallbackYieldEnabled) {
+        if (fallbackYieldEnabled) {
+            return new SkillCandidateSelector(maxVisibleSkills, fallbackVisibleSkills,
+                    repo::findAllLines, spanScanner, true);
+        }
+        return new SkillCandidateSelector(maxVisibleSkills, fallbackVisibleSkills,
+                repo::findAllEnabled, spanScanner);
     }
 
     /**
@@ -237,7 +254,8 @@ public class V2SkillConfig {
             com.agentscopea2a.v2.dimension.DimensionSignalConfigRepository dimensionSignalConfigRepository,
             com.agentscopea2a.v2.skills.S9ShapeConfigService s9ShapeConfigService,
             @Value("${harness.a2a.skill-direct-exec.s9-injection.enabled:false}")
-            boolean s9InjectionEnabled) {
+            boolean s9InjectionEnabled,
+            @Value("${harness.a2a.skill-routing.fallback-yield.enabled:false}") boolean fallbackYieldEnabled) {
         // DB 持久化白名单（管理页第三 Tab）优先于 application.properties 默认值
         String signalKeysFromDb = dimensionSignalConfigRepository.loadFollowupSignalKeys();
         if (signalKeysFromDb != null) {
@@ -246,13 +264,14 @@ public class V2SkillConfig {
             followupSignalKeys = signalKeysFromDb;
         }
         log.info("DirectSkillExecutor: directExecEnabled={}, followupDirectEnabled={}, followupSignalKeys={}"
-                        + ", distributionDrillEnabled={}, multiExecEnabled={}, productLineGroupExpandEnabled={}",
+                        + ", distributionDrillEnabled={}, multiExecEnabled={}, productLineGroupExpandEnabled={}"
+                        + ", fallbackYield={}",
                 enabled, followupDirectEnabled, followupSignalKeys, distributionDrillEnabled,
-                multiExecEnabled, productLineGroupExpandEnabled);
+                multiExecEnabled, productLineGroupExpandEnabled, fallbackYieldEnabled);
         return new com.agentscopea2a.v2.skills.DirectSkillExecutor(
                 routingMetadataRepository,
-                new SkillCandidateSelector(maxVisibleSkills, fallbackVisibleSkills,
-                        skillKeywordPriorityRepository::findAllEnabled, dimensionSpanScanner),
+                newSelector(maxVisibleSkills, fallbackVisibleSkills, skillKeywordPriorityRepository,
+                        dimensionSpanScanner, fallbackYieldEnabled),
                 skillUsageResolver,
                 indexRepo,
                 scriptRegistryMapper,

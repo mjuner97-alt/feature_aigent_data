@@ -4768,6 +4768,30 @@ class DirectSkillExecutorTest {
     }
 
     @Test
+    void fallbackInjectedCandidateYieldsToRealHitInPlanAll() {
+        // F1 方案A (docs/202612 卡口误路由方案, 2026/12/04 拍板①): 真命中候选在场时
+        // 纯保底注入候选出池 → G7 候选数不足回退单执行, top-1 = 真命中 skill
+        SkillCandidateSelector yieldSelector = new SkillCandidateSelector(5, 10,
+                () -> List.of(), null, true);
+        when(metadataRepository.findActive()).thenReturn(List.of(
+                levelMeta("kakou_plan_skill", "script_a", "{\"dept\":\"deptName\"}",
+                        List.of("卡口"), List.of("计划", "合理")),
+                levelMeta("dabiao_skill", "script_b", "{\"dept\":\"deptName\"}",
+                        List.of("卡口"), List.of("达标率", "保底"))));
+        allowAll("alice", "kakou_plan_skill", "dabiao_skill");
+        String q = "卡口计划不合理";
+        mockDeptPreview(q);
+        when(scriptRegistryMapper.selectByScriptId(Mockito.anyString())).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true}]"));
+
+        List<DirectSkillExecutor.DirectExecutionPlan> plans =
+                newMultiExecutor(yieldSelector, true).planAll(q, "alice", null, "conv-1");
+
+        assertEquals(1, plans.size());
+        assertEquals("kakou_plan_skill", plans.get(0).skillName());
+    }
+
+    @Test
     void depthDifferenceKeepsMultiExecEvenWithPriorityRows() {
         // G4 精确化 (拍板⑥): depth 已分出先后的不降级, 即使个别命中词碰巧配了 sort_order;
         // 提及序压过 depth (缺陷密度 depth1 先执行, 未闭环+问题 depth2 后执行)

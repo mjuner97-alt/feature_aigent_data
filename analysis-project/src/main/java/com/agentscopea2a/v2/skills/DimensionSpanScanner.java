@@ -34,11 +34,15 @@ public class DimensionSpanScanner {
 
     /**
      * S3 组名 token（与 DimensionStateManager.EXPLICIT_TEAM 同式）。{2,} 段排除功能词
-     * 字符（的/按/并/列，1A-10 PA-16 挂账）：贪婪回溯曾把「各统计组按缺陷密度排名并列出
-     * 各组」整段吞成一个 span，缺陷密度 命中被实体屏蔽判假 → selector 全体出局整轮让位。
-     * 排除后该形态只出「各统计组」「出各组」短段，指标词命中不再被吞。
+     * 字符（的/按/并/列，1A-10 PA-16 挂账；各，2026/12/04 实证挂账）：贪婪回溯曾把
+     * 「各统计组按缺陷密度排名并列出各组」整段吞成一个 span，缺陷密度 命中被实体屏蔽判假
+     * → selector 全体出局整轮让位。排除 后该形态只出「各统计组」「出各组」短段，指标词
+     * 命中不再被吞。「各」同理：「杭州五部27年1季度人均规模饱和度各组情况」句首到 组 间
+     * 无排除字符，整段被吞成 span [0,19) 罩住 饱和度 → wenshu_baohedu 层级轨 AND 失败
+     * 全体出局直连轨没进；且 各组/各个组 是 drillDown 维度键别名而非组名实体，本就不该
+     * 出 span（真实组名不含 各）。
      */
-    static final Pattern TEAM_TOKEN = Pattern.compile("[[一-龥A-Za-z0-9]&&[^的按并列]]{2,}组");
+    static final Pattern TEAM_TOKEN = Pattern.compile("[[一-龥A-Za-z0-9]&&[^的按并列各]]{2,}组");
 
     /** 单字实体词造成的屏蔽面过大（且无歧义价值），跳过。 */
     static final int MIN_ENTITY_WORD_LENGTH = 2;
