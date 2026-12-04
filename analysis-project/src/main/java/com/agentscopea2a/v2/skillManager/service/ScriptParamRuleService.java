@@ -2,6 +2,7 @@ package com.agentscopea2a.v2.skillManager.service;
 
 import com.agentscopea2a.entity.ScriptRegistryEntry;
 import com.agentscopea2a.mapper.gauss.ScriptRegistryMapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -236,15 +237,19 @@ public class ScriptParamRuleService {
 
     private Map<String, String> loadStrictParamTypes(String scriptId, Map<String, Object> params) {
         try {
-            ScriptRegistryEntry entry = scriptId == null ? null : scriptRegistryMapper.selectByScriptId(scriptId);
-            if (
-                entry == null ||
-                Integer.valueOf(0).equals(entry.getEnabled()) ||
-                entry.getParamsSchema() == null ||
-                entry.getParamsSchema().isBlank()
-            ) throw new IllegalArgumentException("missing enabled script/schema");
+            if (scriptId == null || scriptId.isBlank()) throw new IllegalArgumentException("未配置脚本 ID");
+            ScriptRegistryEntry entry = scriptRegistryMapper.selectByScriptId(scriptId);
+            if (entry == null) {
+                throw new IllegalArgumentException(
+                    scriptRegistryMapper.countByScriptId(scriptId) > 0 ? "脚本已禁用" : "脚本在当前环境未注册"
+                );
+            }
+            if (Integer.valueOf(0).equals(entry.getEnabled())) throw new IllegalArgumentException("脚本已禁用");
+            if (entry.getParamsSchema() == null || entry.getParamsSchema().isBlank()) {
+                throw new IllegalArgumentException("脚本未配置参数定义");
+            }
             JsonNode schema = objectMapper.readTree(entry.getParamsSchema());
-            if (schema == null || !schema.isArray()) throw new IllegalArgumentException("schema must be an array");
+            if (schema == null || !schema.isArray()) throw new IllegalArgumentException("脚本参数定义必须是 JSON 数组");
             Map<String, String> types = new LinkedHashMap<>();
             for (JsonNode p : schema) {
                 if (
@@ -253,19 +258,20 @@ public class ScriptParamRuleService {
                     p.path("name").asText().isBlank() ||
                     !p.path("type").isTextual() ||
                     p.path("type").asText().isBlank()
-                ) throw new IllegalArgumentException("invalid parameter definition");
+                ) throw new IllegalArgumentException("脚本参数定义缺少有效的参数名称或类型");
                 if (
                     types.putIfAbsent(p.get("name").asText(), p.get("type").asText()) != null
-                ) throw new IllegalArgumentException("duplicate parameter definition");
+                ) throw new IllegalArgumentException("脚本参数定义重复声明了参数「" + p.get("name").asText() + "」");
             }
             for (String name : params.keySet())
-                if (!types.containsKey(name)) throw new IllegalArgumentException("unknown parameter " + name);
+                if (!types.containsKey(name)) throw new IllegalArgumentException("脚本参数定义未声明参数「" + name + "」");
             return types;
-        } catch (Exception e) {
-            throw new IllegalStateException(
-                "ScriptParamsInvalid: dynamic schema validation failed: " + e.getMessage(),
-                e
-            );
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("ScriptParamsInvalid: 脚本参数定义不是有效的 JSON", e);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("ScriptParamsInvalid: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("ScriptParamsInvalid: 暂时无法读取脚本注册信息或参数定义", e);
         }
     }
 }

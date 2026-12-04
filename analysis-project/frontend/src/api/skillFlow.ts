@@ -24,8 +24,12 @@ function jsonHeaders(): Record<string, string> {
   return { ...authHeaders(), 'Content-Type': 'application/json' };
 }
 
-async function requestError(res: Response, fallback: string): Promise<Error> {
+async function requestError(res: Response, fallback: string, explainScriptParams = false): Promise<Error> {
   const detail = await apiErrorDetail(res);
+  const scriptParamsPrefix = 'ScriptParamsInvalid: ';
+  if (explainScriptParams && detail.startsWith(scriptParamsPrefix)) {
+    return new Error(`${fallback}：${detail.slice(scriptParamsPrefix.length)}`);
+  }
   const readable = translateFlowError(detail);
   // Keep node/script/parameter context supplied after a business error code.
   if (readable) return new Error(detail.includes(':') ? `${readable}：${detail}` : readable);
@@ -571,7 +575,7 @@ export async function runSkillFlowBatch(
     headers: jsonHeaders(),
     body: JSON.stringify({ teamIds, requestId }),
   });
-  if (!res.ok) throw await requestError(res, '提交批次失败');
+  if (!res.ok) throw await requestError(res, '提交批次失败', true);
   return res.json();
 }
 /** 读取最近一轮手动批次状态，排队对象也属于未结束执行。 */
