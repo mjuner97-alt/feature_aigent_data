@@ -37,23 +37,41 @@ public class PptResultService {
 
     /** 结果汇总中展示的经办人认证号、姓名和所属部门。 */
     public record Handler(String userId, String name, List<String> departments) {}
+    /** Word 导出使用的反馈署名和说明。 */
+    public record Feedback(String label, String explanation) {}
     /** 汇总中的单条事项、经办人和反馈内容。 */
     public record Item(long findingId, List<String> departments, List<Handler> handlers,
                        String sourceText, String judgement, String explanation, String status,
-                       @com.fasterxml.jackson.annotation.JsonIgnore List<String> feedbackExplanations) {}
+                       @com.fasterxml.jackson.annotation.JsonIgnore List<Feedback> feedbackEntries) {}
     /** 单个材料页的经办人和反馈事项集合。 */
     public record Page(int pageNo, String title, List<Handler> handlers, List<Item> items) {}
     /** 指定材料版本按页面组织的反馈汇总结果。 */
     public record Report(long batchId, String batchName, long versionId, int versionNo,
-                         String fileName, List<Page> pages) {}
+                         String fileName, List<Page> pages,
+                         @com.fasterxml.jackson.annotation.JsonIgnore boolean currentHandlersOnly) {
+        public Report(long batchId, String batchName, long versionId, int versionNo, String fileName, List<Page> pages) {
+            this(batchId, batchName, versionId, versionNo, fileName, pages, false);
+        }
+    }
 
     /** 选择批次的目标已识别版本，按页组织事项、经办人和最新反馈。 */
     public Report generate(long batchId, Long versionId) {
-        return generate(batchId, versionId, null);
+        return generate(batchId, versionId, null, false);
     }
 
     @Transactional(GaussConfig.TX_NAME)
     public Report generateVisible(long versionId, Set<Long> findingIds, String userId, boolean admin) {
+        return generateVisible(versionId, findingIds, userId, admin, false);
+    }
+
+    /** 详情页的 Word 仅包含当前经办人的反馈分栏。 */
+    @Transactional(GaussConfig.TX_NAME)
+    public Report generateFeedbackDirectoryWord(long versionId, Set<Long> findingIds, String userId, boolean admin) {
+        return generateVisible(versionId, findingIds, userId, admin, true);
+    }
+
+    private Report generateVisible(long versionId, Set<Long> findingIds, String userId, boolean admin,
+                                   boolean currentHandlersOnly) {
         if (persistence.lockVersion(versionId) == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
         }
@@ -62,10 +80,10 @@ public class PptResultService {
         var allowed = new java.util.HashSet<>(findingIds);
         if (!admin) allowed.removeIf(id -> !service.canReadFeedback(id, userId));
         if (allowed.isEmpty()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可导出的反馈事项");
-        return generate(batchId, versionId, allowed);
+        return generate(batchId, versionId, allowed, currentHandlersOnly);
     }
 
-    private Report generate(long batchId, Long versionId, Set<Long> findingIds) {
+    private Report generate(long batchId, Long versionId, Set<Long> findingIds, boolean currentHandlersOnly) {
         var batch = persistence.batches().stream().filter(row -> row.id() == batchId).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "材料批次不存在"));
         // 未指定版本时选择批次中版本号最大的已识别版本。
@@ -104,12 +122,29 @@ public class PptResultService {
                 pageHandlers.addAll(assigned);
                 items.add(new Item(row.id(), departments(row.departments()), List.copyOf(assigned), row.text(),
                         note == null ? null : note.judgement(), note == null ? null : note.explanation(), row.status(),
-                        note == null ? List.of() : service.feedbackExplanations(note.handlerFeedback(), note.explanation(),
-                                assigned.stream().map(Handler::userId).toList())));
+                        note == null ? List.of() : feedbackEntries(note, assigned, people, currentHandlersOnly)));
             }
             pages.add(new Page(entry.getKey(), entry.getValue().get(0).title(), List.copyOf(pageHandlers), List.copyOf(items)));
         }
-        return new Report(batch.id(), batch.name(), version.id(), version.versionNo(), version.fileName(), List.copyOf(pages));
+        return new Report(batch.id(), batch.name(), version.id(), version.versionNo(), version.fileName(),
+                List.copyOf(pages), currentHandlersOnly);
+    }
+
+    private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
+                                           Map<String, Handler> people, boolean currentHandlersOnly) {
+        var currentHandlers = assigned.stream().map(Handler::userId).toList();
+        var slots = service.feedbackExplanationSlots(note.handlerFeedback(), note.explanation(), currentHandlers);
+        return slots.entrySet().stream()
+                .filter(slot -> !currentHandlersOnly || currentHandlers.contains(slot.getKey()))
+                .filter(slot -> slot.getValue() != null && !slot.getValue().isEmpty())
+                .map(slot -> {
+                    String label = switch (slot.getKey()) {
+                        case PptFeedbackLayout.SHARED -> "共享说明";
+                        case "" -> "未分派";
+                        default -> people.computeIfAbsent(slot.getKey(), this::handler).name();
+                    };
+                    return new Feedback(label, slot.getValue());
+                }).toList();
     }
 
     /** 从人员目录补充经办人的姓名和所属部门。 */

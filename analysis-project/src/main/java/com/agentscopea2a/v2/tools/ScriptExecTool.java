@@ -421,7 +421,8 @@ public class ScriptExecTool {
                 scriptId, describeTransport(command), scriptAbsPath, containerScriptPath,
                 dsList, timeout, paramMap);
 
-        return runProcess(command, env, paramMap, scriptId, timeout);
+        // Long-task reports render tables with their own CSS.
+        return runProcess(command, env, paramMap, scriptId, timeout, !background);
     }
 
     static int resolveScriptTimeout(Integer configured, boolean background) {
@@ -835,7 +836,8 @@ public class ScriptExecTool {
                                        Map<String, String> env,
                                        Map<String, Object> params,
                                        String scriptId,
-                                       int timeoutSeconds) {
+                                       int timeoutSeconds,
+                                       boolean addFallbackTableCss) {
         long start = System.currentTimeMillis();
         // stdout/stderr 落盘到临时文件, 规避 Windows SSH 管道缓冲 ~4KB 死锁:
         // python3 写满 pipe 后阻塞等读端 drain, 但 Java 端在 waitFor 阻塞不读 pipe, 死锁 -> 超时。
@@ -917,7 +919,7 @@ public class ScriptExecTool {
         stdout = extractDownloads(stdout);
         // 统一样式上移 Java 层 v3: 剥 <script> + <style> 作用域重写(保留脚本个性化)
         // + 兜底皮肤 + 包 unified-table 壳 (docs/202611/脚本表格样式上移hooks层统一方案.md §4.1)
-        stdout = ScriptHtmlSanitizer.sanitize(stdout);
+        stdout = ScriptHtmlSanitizer.sanitize(stdout, addFallbackTableCss);
         String stderr = readTemp(tmpErr);
         int exit = p.exitValue();
         long elapsed = System.currentTimeMillis() - start;

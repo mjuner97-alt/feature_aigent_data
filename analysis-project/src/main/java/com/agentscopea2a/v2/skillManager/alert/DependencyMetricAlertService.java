@@ -67,8 +67,9 @@ public class DependencyMetricAlertService {
         this.environment = environment;
     }
 
-    /** 每周一至周五北京时间 09:00 起每 20 分钟检查。 */
-    @Scheduled(cron = "0 */20 9-23 * * MON-FRI", zone = TIME_ZONE)
+    /** 每周一至周五北京时间 09:00 至 17:00，每 20 分钟检查一次。 */
+    @Scheduled(cron = "0 */20 9-16 * * MON-FRI", zone = TIME_ZONE)
+    @Scheduled(cron = "0 0 17 * * MON-FRI", zone = TIME_ZONE)
     public void scheduledCheck() { checkAndNotify(LocalDateTime.now(clock).withSecond(0).withNano(0)); }
 
     /**

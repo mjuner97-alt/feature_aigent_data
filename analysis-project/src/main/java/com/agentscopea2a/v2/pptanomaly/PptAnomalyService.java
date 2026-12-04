@@ -325,6 +325,17 @@ public class PptAnomalyService {
         return link;
     }
 
+    boolean isSharedDepartmentNotification(long versionId, String department) {
+        return department != null && !department.isBlank()
+                && persistence.hasSentDepartmentNotification(versionId, department);
+    }
+
+    PptAnomalyMapper.LatestFeedbackLink originalFeedbackLink(long versionId) {
+        var material = persistence.noticeMaterial(versionId);
+        if (material == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "反馈链接不可用");
+        return new PptAnomalyMapper.LatestFeedbackLink(versionId, material.versionNo(), null, true);
+    }
+
     /** 统计指定版本各板块的负责人和事项数量。 */
     public List<PptAnomalyMapper.SectionWork> sectionWork(long versionId) {
         return persistence.sectionWork(versionId);
@@ -1007,18 +1018,21 @@ public class PptAnomalyService {
     public record FeedbackEdit(long id, String changedBy, LocalDateTime changedAt,
                                PptAnomalyMapper.FeedbackNote before, PptAnomalyMapper.FeedbackNote after) {}
 
-    public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String title,
+    public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String title, String originalTitle,
                                       String chapter, String department) {}
 
     public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation) {}
 
     public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
-        var options = new ArrayList<FeedbackReuseOption>();
         var rows = persistence.feedbackReuseCandidates(findingId, keyword == null ? null : keyword.strip(), null);
+        if (rows.isEmpty()) return List.of();
+        var originalTitles = originalSlideTitlesByPage(rows.get(0).versionId(),
+                rows.stream().map(PptAnomalyMapper.FeedbackReuseRow::pageNo).distinct().toList());
+        var options = new ArrayList<FeedbackReuseOption>();
         for (var row : rows) {
             var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
-                    row.title(), row.chapter(), row.department());
+                    row.title(), originalTitles.get(row.pageNo()), row.chapter(), row.department());
             addFeedbackReuseOptions(options, source, feedbackReuseExplanations(row));
         }
         return options;
@@ -1984,6 +1998,10 @@ public class PptAnomalyService {
 
     /** 反馈目录的可见事项和经办事项复用同一份版本数据。 */
     DirectoryFindings directoryFindings(long versionId, String ownerId, String userId, boolean admin) {
+        return directoryFindings(versionId, ownerId, userId, admin, null);
+    }
+
+    DirectoryFindings directoryFindings(long versionId, String ownerId, String userId, boolean admin, String linkedDepartment) {
         Set<Long> mine = new HashSet<>(persistence.recipientFindingIds(versionId, userId));
         Set<Long> assigned = userId.equals(ownerId) ? mine : new HashSet<>(persistence.recipientFindingIds(versionId, ownerId));
         var ownDepartments = recordDepartments(userId, false);
@@ -1998,7 +2016,8 @@ public class PptAnomalyService {
                 .toList();
         for (var row : rows) {
             boolean myFinding = mine.contains(row.id());
-            if (admin || myFinding || canSeeFinding(row, userId, uploader, ownDepartments, assignedDepartments)) {
+            if (admin || myFinding || (linkedDepartment != null && readList(row.departments()).contains(linkedDepartment))
+                    || canSeeFinding(row, userId, uploader, ownDepartments, assignedDepartments)) {
                 visible.add(finding(row, ownDepartments, admin || manager, myFinding));
             }
             if (assigned.contains(row.id())) {
@@ -2031,6 +2050,13 @@ public class PptAnomalyService {
     boolean canReadFeedback(long findingId, String userId) {
         var finding = persistence.findingOwner(findingId);
         return finding != null && canReadFeedback(findingId, finding.userId(), userId);
+    }
+
+    boolean isSharedDepartmentFinding(long findingId, String department) {
+        if (department == null || department.isBlank()
+                || !readList(persistence.findingDepartments(findingId)).contains(department)) return false;
+        Long versionId = persistence.findingVersionId(findingId);
+        return versionId != null && isSharedDepartmentNotification(versionId, department);
     }
 
     /** 按事项部门、负责人和上传人关系判断可见性。 */
@@ -2083,12 +2109,17 @@ public class PptAnomalyService {
 
     /** 确认当前用户可见页面事项后返回页面元数据。 */
     public Slide feedbackSlide(long versionId, int pageNo, String userId, boolean admin) {
+        return feedbackSlide(versionId, pageNo, userId, admin, null);
+    }
+
+    private Slide feedbackSlide(long versionId, int pageNo, String userId, boolean admin, String department) {
         boolean uploader = userId != null && userId.equals(persistence.versionUploader(versionId));
         Set<Long> mine = new HashSet<>(persistence.recipientFindingIds(versionId, userId));
         var ownDepartments = admin ? List.<String>of() : recordDepartments(userId, false);
         var assignedDepartments = admin || mine.isEmpty() ? Set.<String>of() : assignedDepartments(versionId, userId);
         if (persistence.findingsOnPage(versionId, pageNo).stream()
                 .noneMatch(row -> admin || mine.contains(row.id()) || Objects.equals(row.owner(), userId)
+                            || (department != null && !department.isBlank() && readList(row.departments()).contains(department))
                             || canSeeFinding(row, userId, uploader, ownDepartments, assignedDepartments))) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "页面不存在");
         }
@@ -2102,7 +2133,12 @@ public class PptAnomalyService {
 
     /** 校验预览权限并按需生成和缓存 PPT 页面图片。 */
     public Resource slidePreview(long versionId, int pageNo, String userId, boolean admin) {
-        feedbackSlide(versionId, pageNo, userId, admin);
+        return slidePreview(versionId, pageNo, userId, admin, null);
+    }
+
+    Resource slidePreview(long versionId, int pageNo, String userId, boolean admin, String department) {
+        String sharedDepartment = !admin && isSharedDepartmentNotification(versionId, department) ? department : null;
+        feedbackSlide(versionId, pageNo, userId, admin, sharedDepartment);
         return renderSlidePreview(versionId, pageNo);
     }
 
@@ -2427,14 +2463,10 @@ public class PptAnomalyService {
         return slots.values().stream().filter(value -> value != null && !value.isEmpty()).toList();
     }
 
-    List<String> feedbackExplanations(PptAnomalyMapper.FeedbackState state, List<String> handlers) {
-        if (state == null) return List.of();
-        return feedbackExplanations(state.handlerFeedback(), state.explanation(), handlers);
-    }
-
-    List<String> feedbackExplanations(String handlerFeedback, String explanation, List<String> handlers) {
+    /** 还原反馈分栏的显示顺序及每栏对应的经办人账号。 */
+    Map<String, String> feedbackExplanationSlots(String handlerFeedback, String explanation, List<String> handlers) {
         var order = handlers.isEmpty() ? List.of("") : handlers.stream().sorted().toList();
-        return orderedFeedback(feedbackLayout.slots(handlerFeedback, explanation, order));
+        return feedbackLayout.slots(handlerFeedback, explanation, order);
     }
 
     /** 保留汇总、通知和旧客户端使用的说明格式，并重排各分栏的截图索引。 */

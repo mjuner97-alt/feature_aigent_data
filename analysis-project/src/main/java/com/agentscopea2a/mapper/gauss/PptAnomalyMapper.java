@@ -152,6 +152,8 @@ public interface PptAnomalyMapper {
                         @Param("notificationType") PptNotificationType notificationType,
                         @Param("departments") List<String> departments);
     List<SentMailFilter> sentMailFilters(@Param("departments") List<String> departments);
+    boolean hasSentDepartmentNotification(@Param("versionId") long versionId, @Param("department") String department);
+
     List<FeedbackMailRecord> feedbackMailRecords(@Param("versionId") long versionId,
                                                   @Param("departments") List<String> departments);
     record CompletionReport(long id, long versionId, String department) {}

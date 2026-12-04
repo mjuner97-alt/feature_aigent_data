@@ -6,7 +6,7 @@ import { useRouter } from 'vue-router';
 import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
-import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
+import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
 import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
 import { isPptRecognitionMode, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes } from '../../api/pptAnomaly';
 import type { PptBatchSummary, PptVersion } from '../../types/pptAnomaly';
@@ -124,8 +124,10 @@ async function loadReviewPreview(row?: ReviewRow) {
       reviewPreviewCache.set(row.page, url);
       reviewPreviewUrl.value = url;
     }
-  } catch {
-    if (!request.signal.aborted) reviewPreviewError.value = '原页预览暂时不可用，可继续确认并识别。';
+  } catch (cause) {
+    if (!request.signal.aborted) {
+      reviewPreviewError.value = pptSourceErrorMessage(cause, '无法连接预览服务，请检查网络后重试');
+    }
   } finally {
     if (reviewPreviewRequest === request) reviewPreviewLoading.value = false;
   }
@@ -419,16 +421,19 @@ async function refreshPageRecognition(row: ReviewRow, title: string) {
 }
 
 async function refreshTitleRecognition(title: string) {
-  const failedPages: number[] = [];
+  const failures = new Map<string, number[]>();
   for (const row of reviewRows.value) {
     if (row.title.trim() !== title || !row.pendingRecognition?.has(title)) continue;
     try {
       await refreshPageRecognition(row, title);
-    } catch {
-      failedPages.push(row.page);
+    } catch (cause) {
+      const message = pptSourceErrorMessage(cause, '无法取得匹配结果，请稍后重试');
+      const pages = failures.get(message) ?? [];
+      pages.push(row.page);
+      failures.set(message, pages);
     }
   }
-  return failedPages;
+  return failures;
 }
 
 async function saveRecognitionSettings() {
@@ -448,9 +453,10 @@ async function saveRecognitionSettings() {
         (row.pendingRecognition ??= new Set()).add(target.title);
       }
     }
-    const failedPages = await refreshTitleRecognition(target.title);
-    if (failedPages.length) {
-      recognitionError.value = `全局设置已保存，第 ${failedPages.join('、')} 页匹配失败，请重试。`;
+    const failures = await refreshTitleRecognition(target.title);
+    if (failures.size) {
+      const reasons = [...failures].map(([message, pages]) => `第 ${pages.join('、')} 页：${message}`);
+      recognitionError.value = `全局设置已保存。${reasons.join('；')}`;
       return;
     }
     recognitionEditorOpen.value = false;
@@ -804,8 +810,9 @@ async function openPendingVersion(id: number) {
 async function download(version: PptVersion) {
   try {
     await downloadVersion(version);
-  } catch {
-    error.value = '原文件下载失败';
+  } catch (cause) {
+    ElMessage({ type: 'error', grouping: true,
+      message: pptSourceErrorMessage(cause, '无法连接下载服务，请检查网络后重试') });
   }
 }
 

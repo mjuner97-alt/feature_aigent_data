@@ -434,6 +434,14 @@
         )
         ORDER BY b.id DESC,v.version_no DESC,v.id DESC
     </select>
+    <select id="hasSentDepartmentNotification" resultType="boolean">
+        SELECT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_mail_record
+            WHERE version_id=#{versionId} AND department=#{department}
+              AND status='SENT' AND sent_at IS NOT NULL
+              AND COALESCE(notification_type, 'UNKNOWN') &lt;&gt; 'ASSIGNMENT_CHANGE'
+        )
+    </select>
     <select id="feedbackMailRecords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackMailRecord">
         SELECT id,version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at
         FROM digital_qa_ppt_mail_record m WHERE m.version_id=#{versionId}

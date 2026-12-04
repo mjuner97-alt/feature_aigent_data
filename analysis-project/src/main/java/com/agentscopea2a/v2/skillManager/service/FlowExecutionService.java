@@ -516,23 +516,28 @@ public class FlowExecutionService {
         }
         String batch = requestId == null ? java.util.UUID.randomUUID().toString() : requestId;
         List<SkillFlowExecution> result = new java.util.ArrayList<>();
-        if (definitionNodes(flow).isEmpty()) throw new IllegalStateException("FlowNodesMissing");
+        var nodes = definitionNodes(flow);
+        if (nodes.isEmpty()) throw new IllegalStateException("FlowNodesMissing");
         // 先解析全部对象的参数，再统一创建执行记录，避免后续编辑影响本轮输入。
         java.util.Map<String, java.util.Map<String, String>> frozen = new java.util.LinkedHashMap<>();
         for (var t : targets) {
             java.util.Map<String, String> params = new java.util.LinkedHashMap<>();
-            for (var node : definitionNodes(flow)) {
-                if (node.getScriptId() != null && !node.getScriptId().isBlank()) params.put(
-                    node.getNodeKey(),
-                    json(
-                        paramRules.resolve(
-                            node.getScriptId(),
-                            node.getScriptParamsJson(),
-                            date,
-                            teamReports.publicParams(c, t, date)
-                        )
-                    )
-                );
+            for (var node : nodes) {
+                String scriptId = node.getScriptId();
+                if (scriptId == null || scriptId.isBlank()) continue;
+                try {
+                    var resolved = paramRules.resolve(scriptId, node.getScriptParamsJson(), date, teamReports.publicParams(c, t, date));
+                    params.put(node.getNodeKey(), json(resolved));
+                } catch (IllegalStateException e) {
+                    String prefix = "ScriptParamsInvalid: ";
+                    String detail = e.getMessage();
+                    if (detail == null || !detail.startsWith(prefix)) throw e;
+                    String nodeName = FlowDefinitionService.resolveNodeDisplayName(node.getNodeName(), node.getNodeKey());
+                    throw new IllegalStateException(
+                        prefix + "节点「" + nodeName + "」的脚本「" + scriptId + "」参数校验失败：" + detail.substring(prefix.length()),
+                        e
+                    );
+                }
             }
             frozen.put(t.teamId(), params);
         }

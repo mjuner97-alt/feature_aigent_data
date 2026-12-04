@@ -17,6 +17,7 @@ const props = defineProps<{
   draft?: FeedbackDraft;
   saving: boolean;
   readOnly?: boolean;
+  department?: string;
   shared?: boolean;
   conflict?: boolean;
   showDetailLinks?: boolean;
@@ -93,21 +94,21 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
       editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
       return;
     }
-    const history = await feedbackHistory(findingId, controller.signal, props.handler, props.shared);
+    const history = await feedbackHistory(findingId, controller.signal, props.handler, props.shared, props.department);
     if (controller.signal.aborted) return;
     baseRevision.value = history.baseRevision;
     details.value = toPptTitleDetails(history.detailLinks ?? []);
     hadCurrent.value = !!history.current;
     const note = history.current;
     if (!note) return;
-    const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name));
+    const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name, props.department));
     // 当前分栏只显示已保存的反馈，上一版反馈通过复用入口读取。
     if (!element) {
       displayedFeedback.value = feedback;
       return;
     }
     currentFeedback = feedback;
-    element.replaceChildren(feedbackFragment(feedback, name => feedbackAttachmentUrl(findingId, name)));
+    element.replaceChildren(feedbackFragment(feedback, name => feedbackAttachmentUrl(findingId, name, props.department)));
     editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
   } catch {
     if (!controller.signal.aborted) {
@@ -229,7 +230,7 @@ async function startEditing() {
     loadingFeedback.value = true;
     error.value = '';
     try {
-      const content = feedbackFragment(currentFeedback, name => feedbackAttachmentUrl(findingId, name));
+      const content = feedbackFragment(currentFeedback, name => feedbackAttachmentUrl(findingId, name, props.department));
       await editableFeedback(content, controller.signal);
       if (controller.signal.aborted) return;
       element.replaceChildren(content);
@@ -486,7 +487,7 @@ function insertTable() {
     <div v-if="displayedFeedback?.html || displayedFeedback?.files.length" class="previous-feedback">
       <div class="rich" v-html="displayedFeedback.html" />
       <div v-for="name in displayedFeedback.files" :key="name" class="rich">
-        <img :src="feedbackAttachmentUrl(finding.id, name)" alt="反馈截图" loading="lazy" />
+        <img :src="feedbackAttachmentUrl(finding.id, name, department)" alt="反馈截图" loading="lazy" />
       </div>
     </div>
     <template v-if="canEdit">

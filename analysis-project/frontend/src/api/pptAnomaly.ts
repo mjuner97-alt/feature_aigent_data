@@ -119,8 +119,12 @@ export interface PptFeedbackRecord {
 export async function listFeedbackRecords() {
   return parse<PptFeedbackRecord[]>(await fetch(`${base}/feedback-records`, { headers: headers() }));
 }
-export async function feedbackOriginalTitles(versionId: number) {
-  return parse<Record<number, string>>(await fetch(`${base}/versions/${versionId}/feedback-original-titles`, { headers: headers() }));
+function departmentQuery(department?: string) {
+  return department ? '?' + new URLSearchParams({ department }) : '';
+}
+
+export async function feedbackOriginalTitles(versionId: number, department?: string) {
+  return parse<Record<number, string>>(await fetch(`${base}/versions/${versionId}/feedback-original-titles${departmentQuery(department)}`, { headers: headers() }));
 }
 /** 读取指定材料版本的板块负责人及任务统计。 */
 export async function versionSections(id: number) {
@@ -260,6 +264,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
     canDownloadOriginal: boolean;
+    departmentViewOnly: boolean;
   }>(
     await fetch(`${base}/versions/${versionId}/feedback-directory?${query}`, { headers: headers() }),
   );
@@ -300,8 +305,9 @@ export interface FeedbackEdit {
   after: FeedbackNote;
 }
 /** 读取事项反馈和标题明细；可按经办人取单栏，也可单独读取旧共享说明。 */
-export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string, shared = false) {
+export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string, shared = false, department?: string) {
   const query = new URLSearchParams();
+  if (department) query.set('department', department);
   if (shared) query.set('shared', 'true');
   else if (handler !== undefined) query.set('handler', handler);
   const queryString = query.toString();
@@ -311,8 +317,8 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   );
 }
 
-export async function feedbackEdits(findingId: number) {
-  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits`, { headers: headers() }));
+export async function feedbackEdits(findingId: number, department?: string) {
+  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, { headers: headers() }));
 }
 
 export interface PptFeedbackReuseOption {
@@ -320,6 +326,7 @@ export interface PptFeedbackReuseOption {
   explanation: string;
   source: {
     findingId: number; versionNo: number | null; pageNo: number; title: string | null;
+    originalTitle?: string | null;
     chapter: string | null; department: string | null;
   };
 }
@@ -365,6 +372,10 @@ export class PptApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+export function pptSourceErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof PptApiError && error.message !== '请求失败' ? error.message : fallback;
+}
+
 /** 参数配置只展示可供用户处理的接口提示，其他失败使用操作对应的文案。 */
 export function pptConfigErrorMessage(error: unknown, fallback: string): string {
   if (!(error instanceof PptApiError) || error.status < 400 || error.status >= 500 || typeof error.message !== 'string') return fallback;
@@ -372,7 +383,7 @@ export function pptConfigErrorMessage(error: unknown, fallback: string): string 
   return /^(?:Excel\s+)?\p{Script=Han}/u.test(message) && message !== '请求失败' ? message : fallback;
 }
 /** 统一解析接口响应，处理登录状态和业务错误。 */
-async function parse<T>(response: Response): Promise<T> {
+async function parse<T>(response: Response, fallback?: string): Promise<T> {
   if (response.status === 401) {
     const returnTo = location.pathname + location.search + location.hash;
     location.assign('/login?' + new URLSearchParams({ returnTo }));
@@ -380,7 +391,8 @@ async function parse<T>(response: Response): Promise<T> {
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
-    throw new PptApiError(response.status, error?.message || '请求失败');
+    const message = typeof error?.message === 'string' ? error.message.trim() : '';
+    throw new PptApiError(response.status, (fallback && error?.errorId ? '' : message) || fallback || '请求失败');
   }
   return response.json();
 }
@@ -524,11 +536,19 @@ export interface PptResultReport {
 export async function generateBatchResult(batchId: number, signal?: AbortSignal) {
   return parse<PptResultReport>(await fetch(`${base}/batches/${batchId}/result`, { headers: headers(), signal }));
 }
-/** 获取汇总页面的 PPT 预览图片二进制内容。 */
-export async function resultSlidePreview(versionId: number, pageNo: number, signal: AbortSignal) {
-  const response = await fetch(slidePreviewUrl(versionId, pageNo), { headers: headers(), signal });
-  if (!response.ok) await parse(response);
+/** 读取 PPT 预览图片，并解析非图片错误响应。 */
+export async function fetchPptPreviewImage(url: string, signal: AbortSignal) {
+  const response = await fetch(url, { headers: headers(), cache: 'no-store', signal });
+  if (!response.ok) {
+    const fallback = response.status === 404 ? '该页预览不存在或已不可用'
+      : response.status === 403 ? '无权查看该页预览' : '预览服务暂时不可用，请稍后重试';
+    await parse<never>(response, fallback);
+  }
   return response.blob();
+}
+
+export function resultSlidePreview(versionId: number, pageNo: number, signal: AbortSignal) {
+  return fetchPptPreviewImage(slidePreviewUrl(versionId, pageNo), signal);
 }
 /** 下载指定版本的 Word 反馈汇总并采用服务端文件名。 */
 export async function downloadBatchResult(report: PptResultReport) {
@@ -551,8 +571,11 @@ async function downloadResultWord(path: string, fallbackName: string) {
 /** 下载 PPT 原件并在浏览器触发文件保存。 */
 export async function downloadVersion(version: Pick<PptVersion, 'id'> & Partial<Pick<PptVersion, 'fileName'>>) {
   const response = await fetch(`${base}/versions/${version.id}/file`, { headers: headers() });
-  if (response.status === 403) throw new Error('没有下载此 PPT 原件的权限');
-  if (!response.ok) throw new Error('原文件下载失败');
+  if (!response.ok) {
+    const fallback = response.status === 403 ? '没有下载此 PPT 原件的权限'
+      : response.status === 404 ? '请求的原件不可用' : '下载服务暂时不可用，请稍后重试';
+    await parse<never>(response, fallback);
+  }
   const encodedName = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
@@ -705,7 +728,7 @@ export async function previewPptImportImage(source: { file?: File; previewPdf?: 
   if (source.versionId !== undefined) body.append('versionId', String(source.versionId));
   body.append('pageNo', String(source.pageNo));
   const response = await fetch(`${base}/imports/preview-image`, { method: 'POST', headers: headers(), body, signal });
-  if (!response.ok) await parse<never>(response);
+  if (!response.ok) await parse<never>(response, '原页预览服务暂时不可用，请稍后重试');
   return response.blob();
 }
 
@@ -766,12 +789,12 @@ export async function overview(versionId:number,department:string){return parse<
 /** 读取材料指定页的预览和识别元数据。 */
 export async function slide(versionId:number,pageNo:number){return parse<PptSlide>(await fetch(`${base}/versions/${versionId}/slides/${pageNo}`,{headers:headers()}))}
 /** 生成指定版本页面的预览图片地址。 */
-export function slidePreviewUrl(versionId: number, pageNo: number) {
-  return `${base}/versions/${versionId}/slides/${pageNo}/preview`;
+export function slidePreviewUrl(versionId: number, pageNo: number, department?: string) {
+  return `${base}/versions/${versionId}/slides/${pageNo}/preview${departmentQuery(department)}`;
 }
 /** 生成反馈附件图片的受控访问地址。 */
-export function feedbackAttachmentUrl(id: number, name: string) {
-  return `${base}/findings/${id}/feedback-attachments/${encodeURIComponent(name)}`;
+export function feedbackAttachmentUrl(id: number, name: string, department?: string) {
+  return `${base}/findings/${id}/feedback-attachments/${encodeURIComponent(name)}${departmentQuery(department)}`;
 }
 /** 根据是否包含截图选择 JSON 或表单方式提交反馈。 */
 export async function saveFeedback(id: number, payload: { judgement: string; explanation: string; baseRevision: string; handler?: string }, files: File[] = []) {

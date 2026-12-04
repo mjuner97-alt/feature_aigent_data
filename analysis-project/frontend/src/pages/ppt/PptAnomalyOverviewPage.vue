@@ -7,7 +7,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Message } from '@element-plus/icons-vue';
 import { completePptFeedback, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
-  searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFeedback, pptAnomalyPermissions, PptApiError,
+  searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
 import type { PptFinding, PptVersionWork } from '../../types/pptAnomaly';
@@ -35,10 +35,12 @@ const recordMode = computed(() => linkParams.value.get('mode'));
 const linkedDepartment = computed(() => linkParams.value.get('department') || undefined);
 const historical = computed(() => linkParams.value.get('history') === '1');
 const departmentView = computed(() => !!linkedDepartment.value || (!recordOwner.value && linkParams.value.get('scope') === 'mine'));
-const readOnly = computed(() => historical.value || (!!recordOwner.value && recordMode.value !== 'edit'));
 const scope = ref<'myAssigned' | 'all'>('myAssigned');
 const versions = ref<PptVersionWork[]>([]);
 const directory = ref<Awaited<ReturnType<typeof feedbackDirectory>>>();
+const notificationDepartment = computed(() => directory.value?.departmentViewOnly ? linkedDepartment.value : undefined);
+const readOnly = computed(() => historical.value || directory.value?.departmentViewOnly === true
+  || (!!recordOwner.value && recordMode.value !== 'edit'));
 const assigned = computed(() => directory.value?.assigned ?? []);
 const myAssigned = computed(() => directory.value?.myAssigned ?? []);
 const departmentFindings = computed(() => directory.value?.departmentFindings ?? []);
@@ -103,7 +105,7 @@ const feedbackChanges = computed(() => records.value.filter(item => item.editabl
   }),
 ));
 const loading = ref(false);
-const error = ref('');
+const error = ref<{ message: string; unavailableNotification?: boolean }>();
 const linkNotice = ref('');
 const resolvedVersionId = ref<number>();
 const resolvedVersionNo = ref<number>();
@@ -132,14 +134,15 @@ async function downloadOriginal() {
   try {
     await downloadVersion({ id, fileName: fileName.value });
   } catch (failure) {
-    ElMessage.error(failure instanceof Error ? failure.message : '原文件下载失败');
+    ElMessage({ type: 'error', grouping: true,
+      message: pptSourceErrorMessage(failure, '无法连接下载服务，请检查网络后重试') });
   } finally {
     downloading.value = false;
   }
 }
 
 async function exportFeedback() {
-  if (exporting.value || !findings.value.length) return;
+  if (exporting.value || directory.value?.departmentViewOnly || !findings.value.length) return;
   exporting.value = true;
   try {
     await downloadFeedbackDirectory(versionId.value, scope.value, recordOwner.value, linkedDepartment.value);
@@ -432,7 +435,7 @@ async function reload(refreshIds?: ReadonlySet<number>) {
     return;
   }
   loading.value = !previous;
-  error.value = '';
+  error.value = undefined;
   linkNotice.value = '';
   try {
     let targetVersion = requestedVersionId.value;
@@ -480,15 +483,21 @@ async function reload(refreshIds?: ReadonlySet<number>) {
       }
       directory.value = result;
       if (!result.originalTitles || !Object.keys(result.originalTitles).length) {
-        void feedbackOriginalTitles(targetVersion).then(titles => {
+        void feedbackOriginalTitles(targetVersion, notificationDepartment.value).then(titles => {
           if (id === loadId && directory.value) directory.value.originalTitles = titles;
         }).catch(() => {});
       }
     }
-  } catch {
+  } catch (failure) {
     if (id === loadId) {
-      if (previous) ElMessage.warning('反馈状态刷新失败，请重新打开详情查看最新状态');
-      else error.value = '异常列表加载失败，请重试';
+      if (linkedVersionId.value > 0 && linkedVersionId.value === requestedVersionId.value
+          && failure instanceof PptApiError && failure.status === 404) {
+        error.value = { message: '通知对应的材料或事项已不可用，原材料批次可能已删除。', unavailableNotification: true };
+      } else if (previous) {
+        ElMessage.warning('反馈状态刷新失败，请重新打开详情查看最新状态');
+      } else {
+        error.value = { message: '异常列表加载失败，请重试' };
+      }
     }
   } finally {
     if (id === loadId) loading.value = false;
@@ -536,7 +545,7 @@ onMounted(async () => {
     const context = await overviewContext();
     versions.value = context.versions;
   } catch {
-    if (!requestedVersionId.value) error.value = '无法加载材料版本和部门信息';
+    if (!requestedVersionId.value) error.value = { message: '无法加载材料版本和部门信息' };
   } finally {
     if (!requestedVersionId.value) loading.value = false;
   }
@@ -553,14 +562,19 @@ onMounted(async () => {
           :disabled="loading || saving" @click="addingFinding = true">新增事项</el-button>
         <el-button v-if="findings.length && notifyDepartments.length && !readOnly && !error" :disabled="loading || notifying"
           :loading="notifyLoading" @click="openNotification">通知</el-button>
-        <el-button v-if="findings.length && !error" :disabled="loading" :loading="exporting"
+        <el-button v-if="findings.length && !error && !directory?.departmentViewOnly" :disabled="loading" :loading="exporting"
           @click="exportFeedback">导出</el-button>
         <el-button v-if="directory?.canDownloadOriginal && !error" :loading="downloading" :disabled="loading" @click="downloadOriginal">下载原件</el-button>
       </div>
     </header>
     <el-alert v-if="saveError" :title="saveError" type="error" :closable="false" />
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-alert v-if="linkNotice" :title="linkNotice" type="info" :closable="false" show-icon />
+    <el-result v-if="error?.unavailableNotification" icon="warning" title="通知链接已失效" :sub-title="error.message">
+      <template #extra>
+        <el-button type="primary" @click="router.push('/ppt-anomaly/feedback-records')">返回反馈记录</el-button>
+      </template>
+    </el-result>
+    <el-alert v-else-if="error" :title="error.message" type="error" :closable="false" />
+    <el-alert v-if="linkNotice && !error" :title="linkNotice" type="info" :closable="false" show-icon />
     <el-alert v-if="departmentView && !historical && !loading && !error && !findings.length"
       title="本版本暂无该部门的反馈事项" type="info" :closable="false" />
     <el-button v-if="departmentView && !historical && !loading && !error && linkedVersionId !== versionId"
@@ -607,7 +621,7 @@ onMounted(async () => {
           </header>
           <div :key="`${versionId}:${item.pageNo}`" v-preview-visible="item.id">
             <PptSlideViewer :page-no="item.pageNo"
-              :image-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo) : undefined" />
+              :request-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo, notificationDepartment) : undefined" />
           </div>
           <section v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
             :aria-labelledby="`feedback-title-${item.id}`">
@@ -619,7 +633,7 @@ onMounted(async () => {
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
+              :read-only="readOnly" :department="notificationDepartment" :shared="editor.shared" :conflict="conflicts.has(editor.key)"
               @draft="setDraft(editor.key, $event)" @save="submitFeedback(editor.key)"
               @review-conflict="historyDialog = { findingId: item.id, editor }" />
           </section>
@@ -636,7 +650,7 @@ onMounted(async () => {
         <el-empty description="暂无反馈事项" />
       </section>
     </main>
-    <PptFeedbackHistoryDialog v-if="historyDialog" :finding-id="historyDialog.findingId"
+    <PptFeedbackHistoryDialog v-if="historyDialog" :department="notificationDepartment" :finding-id="historyDialog.findingId"
       :handler="historyDialog.editor?.handler" :shared="historyDialog.editor?.shared"
       @close="historyDialog = undefined"
       @retry="historyDialog.editor && retryFeedback(historyDialog.editor.key, $event)" />

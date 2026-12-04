@@ -119,12 +119,18 @@ public final class ScriptHtmlSanitizer {
     }
 
     public static String sanitize(String stdout) {
+        return sanitize(stdout, true);
+    }
+
+    static String sanitize(String stdout, boolean addFallbackTableCss) {
         if (stdout == null || stdout.isBlank()) return stdout;
-        return sanitizeBareFragments(sanitizeBareDoc(sanitizeFences(stdout)));
+        String cleaned = sanitizeFences(stdout, addFallbackTableCss);
+        cleaned = sanitizeBareDoc(cleaned, addFallbackTableCss);
+        return sanitizeBareFragments(cleaned, addFallbackTableCss);
     }
 
     /** 净化 ```html 围栏块内部，围栏标记原样保留（前端按围栏路由到片段 iframe）。 */
-    private static String sanitizeFences(String stdout) {
+    private static String sanitizeFences(String stdout, boolean addFallbackTableCss) {
         Matcher fence = HTML_FENCE.matcher(stdout);
         if (!fence.find()) return stdout;
         StringBuffer out = new StringBuffer(stdout.length());
@@ -132,7 +138,7 @@ public final class ScriptHtmlSanitizer {
             String cleaned = fence.group(2);
             cleaned = stripScripts(cleaned);
             cleaned = scopeCss(cleaned);
-            cleaned = ensureSkin(cleaned, false);
+            cleaned = ensureSkin(cleaned, false, addFallbackTableCss);
             cleaned = wrapFragment(cleaned);
             fence.appendReplacement(out, Matcher.quoteReplacement(
                     fence.group(1) + cleaned + fence.group(3)));
@@ -142,13 +148,13 @@ public final class ScriptHtmlSanitizer {
     }
 
     /** 净化裸完整文档（独占 stdout 模式）：剥 script + 作用域重写 + 兜底皮肤 + body 包壳。 */
-    private static String sanitizeBareDoc(String stdout) {
+    private static String sanitizeBareDoc(String stdout, boolean addFallbackTableCss) {
         Matcher doc = COMPLETE_DOC.matcher(stdout);
         if (!doc.find()) return stdout;
         String cleaned = doc.group();
         cleaned = stripScripts(cleaned);
         cleaned = scopeCss(cleaned);
-        cleaned = ensureSkin(cleaned, true);
+        cleaned = ensureSkin(cleaned, true, addFallbackTableCss);
         cleaned = wrapCompleteDocBody(cleaned);
         if (cleaned.equals(doc.group())) return stdout;
         return new StringBuilder(stdout.length() + 128)
@@ -163,7 +169,7 @@ public final class ScriptHtmlSanitizer {
      * 个性化 CSS 保持全局生效）；处理与围栏路径同一套变换，对已包壳/已 scope
      * 的内容幂等旁路。下载链接文档（无表格）不满足起点条件，原样保留。
      */
-    private static String sanitizeBareFragments(String stdout) {
+    private static String sanitizeBareFragments(String stdout, boolean addFallbackTableCss) {
         Matcher start = BARE_REGION_START.matcher(stdout);
         if (!start.find()) return stdout;
         StringBuffer out = new StringBuffer(stdout.length());
@@ -178,7 +184,7 @@ public final class ScriptHtmlSanitizer {
             if (!region.toLowerCase().contains("<table")) continue;
             String cleaned = stripScripts(region);
             cleaned = scopeCss(cleaned);
-            cleaned = ensureSkin(cleaned, false);
+            cleaned = ensureSkin(cleaned, false, addFallbackTableCss);
             cleaned = wrapFragment(cleaned);
             out.append(stdout, pos, from).append(cleaned);
             pos = end;
@@ -246,8 +252,8 @@ public final class ScriptHtmlSanitizer {
      * 兜底皮肤注入：块含 {@code <table>} 且未带统一皮肤时注入 BASE_TABLE_CSS
      * （完整文档插到 &lt;/head&gt; 前，其余前置）。已带皮肤的块不动 → 幂等。
      */
-    static String ensureSkin(String html, boolean completeDoc) {
-        if (!html.toLowerCase().contains("<table") || SKIN_MARK.matcher(html).find()) {
+    private static String ensureSkin(String html, boolean completeDoc, boolean addFallbackTableCss) {
+        if (!addFallbackTableCss || !html.toLowerCase().contains("<table") || SKIN_MARK.matcher(html).find()) {
             return html;
         }
         if (completeDoc) {
