@@ -364,8 +364,9 @@ public class VersionPlanAnchorResolver {
         return out;
     }
 
-    /** "2026年4季度" → 该季度 3 个月的月份版本（§2.4：季度时间窗口口径，非季度→版本维度转换）。 */
-    private static List<String> quarterToMonthVersions(String quarter) {
+    /** "2026年4季度" → 该季度 3 个月的月份版本（§2.4：季度时间窗口口径，非季度→版本维度转换）；
+     *  亦被 DimensionStateManager 季度×量词收窄复用（时间识别批量缺陷修复方案.md §2）。 */
+    static List<String> quarterToMonthVersions(String quarter) {
         java.util.regex.Matcher m = QUARTER_NUM.matcher(quarter);
         if (!m.matches()) {
             return List.of();

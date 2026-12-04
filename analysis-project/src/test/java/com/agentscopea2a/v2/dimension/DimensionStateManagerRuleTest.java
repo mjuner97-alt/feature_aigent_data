@@ -561,4 +561,118 @@ class DimensionStateManagerRuleTest {
         DimensionState.TimeDimension omitMonth = extractTime("10月版各组，9月28-30日之前到期的需求");
         assertEquals(List.of(y + "年10月份版本"), omitMonth.getValues());
     }
+
+    // ==================== 时间识别批量缺陷修复（docs/202612/时间识别批量缺陷修复方案.md） ====================
+
+    @Test
+    void quarterAliasWithYearPrefixUsesPrefixYear() {
+        // §4 拍板前缺陷："2027年一季度" alias 轨硬编码当前年 → 2026年1季度
+        DimensionState.TimeDimension time = extractTime("2027年一季度杭州技术部重点项目周期");
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("2027年1季度"), time.getValues());
+
+        // 2位年缩写同样带年前缀
+        assertEquals(List.of("2027年2季度"), extractTime("27年二季度达标率").getValues());
+    }
+
+    @Test
+    void quarterAliasInheritsNearestPrecedingYear() {
+        // §3 继承轨：alias 无年份前缀但句中另有显式年份 token
+        DimensionState.TimeDimension time = extractTime("27年1季度开始一季度的问题复盘");
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertTrue(time.getValues().contains("2027年1季度"));
+        assertFalse(time.getValues().contains(currentYear() + "年1季度"));
+    }
+
+    @Test
+    void monthRangeInheritsNearestPrecedingYear() {
+        // §3 拍板③全句最近前驱："27年1季度1-3月版" 的月份区间继承 "27年"，
+        // 不再落当前年；季度被 VERSION>QUARTER 压制（互不换算拍板前提不变）
+        DimensionState.TimeDimension time = extractTime("27年1季度1-3月版个贷产品线需求项产出");
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertEquals(List.of("2027年1月份版本", "2027年2月份版本", "2027年3月份版本"),
+                time.getValues());
+
+        // 多年份句子取最近前驱："26年12月版和27年1月版" 各自带年不受影响；
+        // "25年11月版和12月版" 尾段继承 2025（原先误落当前年）
+        assertEquals(List.of("2026年12月份版本", "2027年1月份版本"),
+                extractTime("26年12月版和27年1月版的对比").getValues());
+        assertEquals(List.of("2025年11月份版本", "2025年12月份版本"),
+                extractTime("25年11月版和12月版的对比").getValues());
+    }
+
+    @Test
+    void fromToBookendRangeExpandsMiddleMonths() {
+        // §5 拍板前缺陷："从1月版开始到12月版" 区间形态不命中，退化为端点单收
+        DimensionState.TimeDimension time = extractTime("个贷2026年从1月版开始到12月版，插队需求占比");
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        List<String> expected = new java.util.ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            expected.add("2026年" + i + "月份版本");
+        }
+        assertEquals(expected, time.getValues());
+
+        // 无年份两端带版形态 + 继承轨
+        assertEquals(expected.stream().map(v -> v.replace("2026", String.valueOf(currentYear()))).toList(),
+                extractTime("1月版到12月版的缺陷对比").getValues());
+    }
+
+    @Test
+    void bookendRangeDoesNotSwallowDatesOrCrossYear() {
+        // 第二端 (?!N月D日) 守卫："3月版到5月26日" 是日期形态，5月26日 进日期屏蔽
+        String y = String.valueOf(currentYear());
+        DimensionState.TimeDimension time = extractTime("3月版到5月26日之间的需求");
+        assertEquals(List.of(y + "年3月份版本"), time.getValues());
+
+        // 跨年两端带年仍由 RANGE_VERSION_MONTH 先收（11/04 跨年拍板不破）
+        DimensionState.TimeDimension cross = extractTime("2026年11月到2027年2月的缺陷数");
+        assertEquals(List.of("2026年11月份版本", "2026年12月份版本",
+                "2027年1月份版本", "2027年2月份版本"), cross.getValues());
+    }
+
+    @Test
+    void quantifierWithQuarterNarrowsToQuarterVersions() {
+        // §2 拍板②直接修："26年4季度各版本" 量词语义收窄为该季度 3 个月版本，
+        // 不再落当前年 12 版；季度按 VERSION>QUARTER 压制不单出
+        DimensionStateManager manager = managerWithVocab(new DimensionKeyConfig(1L, "versionPlan",
+                "版本计划", true, List.of(
+                        new DimensionKeyConfig.AliasMapping("各版本", "YEAR_V"),
+                        new DimensionKeyConfig.AliasMapping("每个版本", "YEAR_V")), true, null));
+
+        DimensionState.TimeDimension time =
+                manager.analyzeQuestionRuleBased("杭州三部26年4季度各版本跨部门流转的问题数")
+                        .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertEquals(List.of("2026年10月份版本", "2026年11月份版本", "2026年12月份版本"),
+                time.getValues());
+    }
+
+    @Test
+    void quantifierAnchorWithYearStaysQualified() {
+        // §1："26年每个版本" → YEAR_V@2026（紧邻年份限定），不再走在建版本兜底
+        DimensionStateManager manager = managerWithVocab(new DimensionKeyConfig(1L, "versionPlan",
+                "版本计划", true, List.of(
+                        new DimensionKeyConfig.AliasMapping("各版本", "YEAR_V"),
+                        new DimensionKeyConfig.AliasMapping("每个版本", "YEAR_V")), true, null));
+
+        DimensionState.TimeDimension time =
+                manager.analyzeQuestionRuleBased("杭州三部个贷对客渠道组26年每个版本的代码提交节奏")
+                        .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertTrue(time.getValues().contains("YEAR_V@2026"));
+        assertFalse(time.getValues().contains("YEAR_V"));
+    }
+
+    @Test
+    void nonQuantifierYearAnchorDoesNotNarrow() {
+        // §2 边界：裸"今年以来/全年"与季度共存不触发收窄（10/21 互不换算拍板不破）
+        DimensionStateManager manager = managerWithVocab(new DimensionKeyConfig(1L, "versionPlan",
+                "版本计划", true, List.of(
+                        new DimensionKeyConfig.AliasMapping("今年以来", "YEAR_V")), true, null));
+
+        DimensionState.TimeDimension time =
+                manager.analyzeQuestionRuleBased("26年4季度今年以来达标率")
+                        .getExplicitDimensions().getTimeDimension();
+        assertEquals(List.of("YEAR_V"), time.getValues());
+    }
 }

@@ -131,6 +131,7 @@ public class DimensionKeyConfigRepository {
                 + "{\"alias\":\"每月\",\"value\":\"YEAR_V\"},"
                 + "{\"alias\":\"各月\",\"value\":\"YEAR_V\"},"
                 + "{\"alias\":\"各版本\",\"value\":\"YEAR_V\"},"
+                + "{\"alias\":\"每个版本\",\"value\":\"YEAR_V\"},"
                 + "{\"alias\":\"上半年\",\"value\":\"HALF_V:1\"},"
                 + "{\"alias\":\"下半年\",\"value\":\"HALF_V:2\"},"
                 + "{\"alias\":\"近半年\",\"value\":\"LAST:6V\"},"
@@ -163,6 +164,22 @@ public class DimensionKeyConfigRepository {
      * block 条目做删除保护（拍板①：管理员不可删）。
      */
     private static final Map<String, List<DimensionKeyConfig.AliasMapping>> REGEX_SEEDS = buildRegexSeeds();
+
+    /**
+     * 同义词定向补种（时间识别批量缺陷修复方案.md §1 拍板①b）：同义词条目按 alias 缺失
+     * 即追加（ensureSynonymAppendSeeds），与 regex seed 同构。ensureBuiltinVocabSeeds 的
+     * 「行非空不覆盖」语义管的是整行灌入，新增词条靠本表下发；副作用=管理员删过同名
+     * 词条重启会复活（拍板接受，同 regex 条目先例）。
+     */
+    private static final Map<String, List<DimensionKeyConfig.AliasMapping>> SYNONYM_APPEND_SEEDS =
+            buildSynonymAppendSeeds();
+
+    private static Map<String, List<DimensionKeyConfig.AliasMapping>> buildSynonymAppendSeeds() {
+        Map<String, List<DimensionKeyConfig.AliasMapping>> seeds = new LinkedHashMap<>();
+        seeds.put("versionPlan", List.of(new DimensionKeyConfig.AliasMapping(
+                "每个版本", "YEAR_V")));
+        return java.util.Collections.unmodifiableMap(seeds);
+    }
 
     private static DimensionKeyConfig.AliasMapping blockSeed() {
         return new DimensionKeyConfig.AliasMapping("我", "block", DimensionKeyConfig.AliasMapping.TYPE_REGEX);
@@ -396,6 +413,7 @@ public class DimensionKeyConfigRepository {
                 ensureReservedRow(c);
                 ensureBuiltinVocabSeeds(c);
                 ensureRegexSeeds(c);
+                ensureSynonymAppendSeeds(c);
                 tableEnsured = true;
             } catch (SQLException e) {
                 log.warn("dimension_key_config DDL failed (will retry): {}", e.getMessage());
@@ -435,6 +453,62 @@ public class DimensionKeyConfigRepository {
             log.info("dimension_key_config: seeded builtin vocab for '{}'", key);
         }
         invalidateCache();
+    }
+
+    /**
+     * 同义词定向补种（时间识别批量缺陷修复方案.md §1 拍板①b）：SYNONYM_APPEND_SEEDS 中
+     * 同 alias 条目缺失即追加到既有词表尾（保序，既有条目不动）。与 ensureBuiltinVocabSeeds
+     * 的「非空不覆盖」互补：整行灌入防复活，单条追加换新词条可达存量环境。
+     */
+    private void ensureSynonymAppendSeeds(Connection c) throws SQLException {
+        boolean changed = false;
+        for (Map.Entry<String, List<DimensionKeyConfig.AliasMapping>> entry : SYNONYM_APPEND_SEEDS.entrySet()) {
+            String key = entry.getKey();
+            String current;
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT aliases FROM dimension_key_config WHERE key=? LIMIT 1")) {
+                ps.setString(1, key);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        continue; // 行不存在，等 seed/下次启动
+                    }
+                    current = rs.getString(1);
+                }
+            }
+            List<DimensionKeyConfig.AliasMapping> parsed = new ArrayList<>(parseAliases(current));
+            boolean appended = false;
+            for (DimensionKeyConfig.AliasMapping seed : entry.getValue()) {
+                boolean exists = parsed.stream().anyMatch(a -> seed.alias().equals(a.alias()));
+                if (!exists) {
+                    parsed.add(seed);
+                    appended = true;
+                }
+            }
+            if (!appended) {
+                continue;
+            }
+            String serialized;
+            try {
+                serialized = objectMapper.writeValueAsString(
+                        parsed.stream().filter(DimensionKeyConfig.AliasMapping::valid).toList());
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                log.warn("dimension_key_config: synonym append-seed serialize failed for '{}': {}",
+                        key, e.getMessage());
+                continue;
+            }
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE dimension_key_config SET aliases=?, updated_at=now() WHERE key=?")) {
+                ps.setString(1, serialized);
+                ps.setString(2, key);
+                ps.executeUpdate();
+            }
+            log.info("dimension_key_config: synonym append-seeded '{}' for '{}'",
+                    entry.getValue().stream().map(DimensionKeyConfig.AliasMapping::alias).toList(), key);
+            changed = true;
+        }
+        if (changed) {
+            invalidateCache();
+        }
     }
 
     /** regex 型条目补种（我X方案 §8.1）：目标键行缺失同标签 regex 条目时追加（保序，
