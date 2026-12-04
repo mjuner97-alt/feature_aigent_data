@@ -22,10 +22,27 @@ public record AgentFallbackContext(ProbeEvidenceBundle bundle,
                                    String coverageState,
                                    List<String> coverageGaps,
                                    String requestShapeSummary,
-                                   String planSummary) {
+                                   String planSummary,
+                                   JudgeResult judge) {
 
     public AgentFallbackContext {
         coverageGaps = coverageGaps == null ? List.of() : List.copyOf(coverageGaps);
+    }
+
+    /** 旧 6 参形态（无满足度判定），存量测试/调用点兼容。 */
+    public AgentFallbackContext(ProbeEvidenceBundle bundle,
+                                String routeCode,
+                                String coverageState,
+                                List<String> coverageGaps,
+                                String requestShapeSummary,
+                                String planSummary) {
+        this(bundle, routeCode, coverageState, coverageGaps, requestShapeSummary, planSummary, null);
+    }
+
+    /** 满足度判定完成后回写判定结果（PARTIAL/UNSURE 注入用；SATISFIED 轮末清理不落 Agent）。 */
+    public AgentFallbackContext withJudge(JudgeResult judge) {
+        return new AgentFallbackContext(bundle, routeCode, coverageState, coverageGaps,
+                requestShapeSummary, planSummary, judge);
     }
 
     /** Router 判定 + Probe 证据束 → 上下文（stream 服务缝内组装）。 */

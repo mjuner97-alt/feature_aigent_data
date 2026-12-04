@@ -347,6 +347,45 @@ public class V2SkillConfig {
     }
 
     /**
+     * Probe 满足度判定器 (docs/202612/残留门Probe满足度判定终局化方案.md §4.5)：
+     * PROBE_SUCCESS 轮探测渲染后一次性 LLM 裁决, SATISFIED 终局省 Agent 轮 (J-1),
+     * PARTIAL 注入未覆盖清单, 一切失败 fail-closed 回现状。flag OFF 不装配
+     * (T-1 结构性保证, stream 服务 optional 注入判空)。模型实例默认回落
+     * harness.a2a.model.default-model (拍板③, 质量优先), 可切轻量实例观察。
+     */
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+            name = "harness.a2a.probe.satisfaction-judge.enabled", havingValue = "true")
+    public com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge(
+            org.springframework.core.env.Environment env,
+            @Value("${harness.a2a.probe.satisfaction-judge.timeout-millis:30000}") long timeoutMillis,
+            @Value("${harness.a2a.probe.prompt-view.enabled:false}") boolean promptViewEnabled,
+            @Value("${harness.a2a.probe.prompt-view.max-rows:20}") int promptViewMaxRows,
+            @Value("${harness.a2a.probe.prompt-view.max-cols:16}") int promptViewMaxCols) {
+        String instance = env.getProperty("harness.a2a.probe.satisfaction-judge.model-instance", "");
+        if (instance == null || instance.isBlank()) {
+            instance = env.getProperty("harness.a2a.model.default-model", "glm-main");
+        }
+        String apiKey = env.getProperty("harness.a2a.model.instances." + instance + ".api-key", "");
+        String baseUrl = env.getProperty("harness.a2a.model.instances." + instance + ".base-url", "");
+        String modelName = env.getProperty("harness.a2a.model.instances." + instance + ".name", "");
+        log.info("ProbeSatisfactionJudge: enabled=true model-instance={} timeoutMillis={}",
+                instance, timeoutMillis);
+        io.agentscope.extensions.model.openai.OpenAIChatModel judgeModel =
+                io.agentscope.extensions.model.openai.OpenAIChatModel.builder()
+                        .apiKey(apiKey)
+                        .baseUrl(baseUrl)
+                        .modelName(modelName)
+                        .stream(true)
+                        .build();
+        com.agentscopea2a.v2.dimension.OpenAILlmDimensionService callService =
+                new com.agentscopea2a.v2.dimension.OpenAILlmDimensionService(judgeModel);
+        return new com.agentscopea2a.v2.probe.ProbeSatisfactionJudge(callService::call, timeoutMillis,
+                new com.agentscopea2a.v2.probe.PromptStdoutView.Options(
+                        promptViewEnabled, promptViewMaxRows, promptViewMaxCols));
+    }
+
+    /**
      * Evidence-Augmented Agent Fallback 注入 hook (Doc 2 §20/§21；§33 1A-6)：
      * Agent Fallback 轮把 Probe 证据 + 覆盖缺口 + 八项输入以 system prompt 块注入
      * (NG-12 完整原始请求 / NG-13 探测≠完整答案 / ACX-1 不强制复用)。
@@ -356,9 +395,15 @@ public class V2SkillConfig {
     @Bean
     public com.agentscopea2a.v2.hooks.EvidenceInjectionHook evidenceInjectionHook(
             com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore,
-            @Value("${harness.a2a.probe.evidence-injection.enabled:true}") boolean enabled) {
-        log.info("EvidenceInjectionHook: enabled={}", enabled);
-        return new com.agentscopea2a.v2.hooks.EvidenceInjectionHook(probeEvidenceStore, enabled);
+            @Value("${harness.a2a.probe.evidence-injection.enabled:true}") boolean enabled,
+            @Value("${harness.a2a.probe.prompt-view.enabled:false}") boolean promptViewEnabled,
+            @Value("${harness.a2a.probe.prompt-view.max-rows:20}") int promptViewMaxRows,
+            @Value("${harness.a2a.probe.prompt-view.max-cols:16}") int promptViewMaxCols) {
+        log.info("EvidenceInjectionHook: enabled={}, promptViewEnabled={}, maxRows={}, maxCols={}",
+                enabled, promptViewEnabled, promptViewMaxRows, promptViewMaxCols);
+        return new com.agentscopea2a.v2.hooks.EvidenceInjectionHook(probeEvidenceStore, enabled,
+                new com.agentscopea2a.v2.probe.PromptStdoutView.Options(
+                        promptViewEnabled, promptViewMaxRows, promptViewMaxCols));
     }
 
 

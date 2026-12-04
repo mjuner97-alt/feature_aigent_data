@@ -168,4 +168,111 @@ class EvidenceInjectionHookTest {
 
         assertFalse(injected.contains("覆盖缺口"));
     }
+
+    @Test
+    void partialJudgeInjectsVerdictSectionAndNarrowedInstructions() {
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                new com.agentscopea2a.v2.probe.JudgeResult(
+                        com.agentscopea2a.v2.probe.JudgeVerdict.PARTIAL,
+                        List.of("缺陷密度@杭州开发一部"),
+                        List.of("缺陷密度@杭州开发二部"),
+                        "二部脚本执行失败")));
+
+        String injected = injectAndCapture(store, true);
+
+        // 判定段（方案 §6.2）
+        assertTrue(injected.contains("<满足度判定 verdict=PARTIAL reason=二部脚本执行失败>"));
+        assertTrue(injected.contains("已覆盖（引用不重绘）: 缺陷密度@杭州开发一部"));
+        assertTrue(injected.contains("未覆盖（需你补齐）: 缺陷密度@杭州开发二部"));
+        assertTrue(injected.contains("</满足度判定>"));
+        // 指令层收窄：聚焦未覆盖 + ACX-1 裁量权保留 + NG-12 完整原始请求不丢
+        assertTrue(injected.contains("只补齐未覆盖目标"));
+        assertTrue(injected.contains("判定不可信时可全部重跑"));
+        assertTrue(injected.contains("完整原始请求 = 用户本轮消息原文"));
+        assertFalse(injected.contains("理解完整原始请求并识别全部目标"));
+    }
+
+    @Test
+    void unsureJudgeKeepsBaselineInstructionsVerbatim() {
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                com.agentscopea2a.v2.probe.JudgeResult.unsure("judge timeout")));
+
+        String injected = injectAndCapture(store, true);
+
+        // UNSURE：无判定段，指令块逐字节现状
+        assertFalse(injected.contains("<满足度判定"));
+        assertTrue(injected.contains("理解完整原始请求并识别全部目标"));
+        assertTrue(injected.contains("完成探测未覆盖的剩余目标"));
+    }
+
+    @Test
+    void satisfiedJudgeNeverReachesAgentInjection() {
+        // SATISFIED 在 stream 层终局（J-1），证据束即便残留也不应出现 PARTIAL 指令分支
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", fallbackContext().withJudge(
+                new com.agentscopea2a.v2.probe.JudgeResult(
+                        com.agentscopea2a.v2.probe.JudgeVerdict.SATISFIED,
+                        List.of("全部目标"), List.of(), "全部需求点均有显式数据")));
+
+        String injected = injectAndCapture(store, true);
+
+        assertFalse(injected.contains("<满足度判定"));
+        assertTrue(injected.contains("理解完整原始请求并识别全部目标"));
+    }
+
+    // ------------------------------------------------- prompt 视图瘦身 (docs/202612)
+
+    @Test
+    void promptViewDisabledKeepsRawHtmlSummary() {
+        ProbeEvidence ok = new ProbeEvidence("probe-1", "缺陷密度skill", "script_a",
+                1, Map.of("dept", "杭州开发一部"), List.of("缺陷密度"), EvidenceStatus.SUCCESS,
+                "<table><tr><th>部门</th><th>缺陷密度</th></tr>"
+                        + "<tr><td>杭州开发一部</td><td>3.1</td></tr></table>",
+                false, null, null, false);
+        ProbeEvidenceBundle bundle = new ProbeEvidenceBundle("probe-1", "req-1",
+                "缺陷密度", PlanOrigin.NEW_REQUEST.name(), ProbeState.PROBE_SUCCESS,
+                EvidenceStatus.SUCCESS, List.of(ok));
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", new AgentFallbackContext(bundle, "PROBE_THEN_AGENT",
+                "PARTIAL", List.of(), "metricShape=SINGLE_METRIC", "n/a"));
+
+        String injected = injectAndCapture(store, true);
+
+        // 开关关闭（2 参构造）= 现状逐字节：HTML 原样进 prompt
+        assertTrue(injected.contains("结果摘要: <table><tr><th>部门</th>"));
+    }
+
+    @Test
+    void promptViewEnabledConvertsHtmlSummaryToPipeTable() {
+        ProbeEvidence ok = new ProbeEvidence("probe-1", "缺陷密度skill", "script_a",
+                1, Map.of("dept", "杭州开发一部"), List.of("缺陷密度"), EvidenceStatus.SUCCESS,
+                "<div class=\"unified-table\"><table><thead><tr><th>部门</th><th>缺陷密度</th>"
+                        + "</tr></thead><tbody><tr><td>杭州开发一部</td><td>3.1</td></tr>"
+                        + "</tbody></table></div>\n📥 <!DOCTYPE html><html><body>"
+                        + "<a href=\"http://127.0.0.1/dl/r.csv\">r.csv</a></body></html>",
+                false, null, null, false);
+        ProbeEvidenceBundle bundle = new ProbeEvidenceBundle("probe-1", "req-1",
+                "缺陷密度", PlanOrigin.NEW_REQUEST.name(), ProbeState.PROBE_SUCCESS,
+                EvidenceStatus.SUCCESS, List.of(ok));
+        ProbeEvidenceStore store = new ProbeEvidenceStore();
+        store.put("alice", "conv-1", new AgentFallbackContext(bundle, "PROBE_THEN_AGENT",
+                "PARTIAL", List.of(), "metricShape=SINGLE_METRIC", "n/a"));
+        EvidenceInjectionHook hook = new EvidenceInjectionHook(store, true,
+                com.agentscopea2a.v2.probe.PromptStdoutView.Options.DEFAULT);
+        hook.setRuntimeContext(context("alice", "conv-1"));
+        hook.onEvent(event).block();
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(event).appendSystemContent(captor.capture());
+        String injected = captor.getValue();
+
+        // 开关开启：表格转管道行（render 内 \n→\\n 与现状同款），HTML 标记与下载链接剥离
+        assertTrue(injected.contains(
+                "结果摘要: | 部门 | 缺陷密度 |\\n| --- | --- |\\n| 杭州开发一部 | 3.1 |"));
+        assertFalse(injected.contains("<table"));
+        assertFalse(injected.contains("<div"));
+        assertFalse(injected.contains("📥"));
+        assertFalse(injected.contains("href"));
+    }
 }
