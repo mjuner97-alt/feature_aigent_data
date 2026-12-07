@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import MailRecipientDialog from '../components/MailRecipientDialog.vue';
+import TeamRecipientSyncDialog from '../components/TeamRecipientSyncDialog.vue';
 import { searchSkillUsers } from '../api/skill';
 import {
   listTeamConfigGroups, saveTeamConfigGroups, deleteTeamConfigGroup,
@@ -16,6 +17,7 @@ const loading = ref(false), saving = ref(false), optionsLoading = ref(false);
 const addingTeams = ref(false);
 const expanded = ref(new Set<number>());
 const editorOpen = ref(false), editing = ref(false), drafts = ref<TeamConfigGroup[]>([]);
+const syncOpen = ref(false);
 const selectedDepartment = ref(''), selectedTeams = ref<string[]>([]), activeIndex = ref(0);
 const recipientOpen = ref(false), recipientNames = ref<Record<string, string>>({});
 const savedDraft = ref('');
@@ -169,7 +171,7 @@ onMounted(() => { void load(); void loadOptions(); });
 <template>
   <section class="team-config">
     <h2>长任务（团队配置）</h2>
-    <p class="hint">按团队维护默认收件人和抄送人，支持跨部门添加团队及选择人员。保存后用于后续新增报告对象的默认名单，存量任务保留各自已保存的名单。</p>
+    <p class="hint">按团队维护默认收件人和抄送人。保存后可将最新名单同步到选中的团队报告。</p>
     <div class="toolbar">
       <el-select v-model="department" class="org-filter" aria-label="部门" filterable clearable placeholder="全部部门（可搜索）" :loading="optionsLoading" @change="changeDepartment">
         <el-option v-for="name in departments" :key="name" :label="name" :value="name" />
@@ -179,6 +181,7 @@ onMounted(() => { void load(); void loadOptions(); });
       </el-select>
       <el-input v-model="keyword" class="keyword-filter" aria-label="关键词" clearable placeholder="搜索团队、姓名或统一认证号" @keyup.enter="search" @clear="search" />
       <button type="button" class="button" @click="search">查询</button>
+      <button type="button" class="button sync-button" @click="syncOpen = true">同步到团队报告</button>
       <button type="button" class="button primary" @click="beginCreate">新增团队</button>
     </div>
     <div v-loading="loading" class="table-wrap">
@@ -204,6 +207,9 @@ onMounted(() => { void load(); void loadOptions(); });
       </table>
     </div>
     <el-pagination v-model:current-page="page" v-model:page-size="size" :total="total" :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next" @current-change="load" @size-change="search" />
+
+    <TeamRecipientSyncDialog v-if="syncOpen" :options="options" :initial-department="department"
+      :options-loading="optionsLoading" @close="syncOpen = false" />
 
     <el-dialog v-model="editorOpen" :title="editing ? '编辑团队配置' : '新增团队配置'" width="min(1000px, calc(100vw - 32px))" append-to-body :close-on-click-modal="false" :close-on-press-escape="!saving && !addingTeams && !recipientOpen" :show-close="!saving && !addingTeams" :before-close="closeEditor">
       <p class="hint">每个团队独立维护收件人和抄送人，可跨部门选择人员。完成后点击“保存”写入团队配置。</p>
@@ -247,6 +253,8 @@ h2 { margin: 0 0 12px; }
 .button { min-height: 34px; padding: 7px 16px; border: 1px solid #dcdfe6; border-radius: 4px; background: white; color: #475569; cursor: pointer; font: inherit; font-size: 14px; }
 .button:hover { color: #409eff; border-color: #a0cfff; }
 .button.primary { background: #409eff; border-color: #409eff; color: white; }
+.button.sync-button { color: #2161a7; border-color: #bfdbfe; background: #eff6ff; }
+.button.sync-button:hover { background: #dbeafe; border-color: #93c5fd; }
 button:disabled { cursor: not-allowed; opacity: .55; }
 button:focus-visible { outline: 2px solid #409eff; outline-offset: 2px; }
 .table-wrap { overflow-x: auto; }

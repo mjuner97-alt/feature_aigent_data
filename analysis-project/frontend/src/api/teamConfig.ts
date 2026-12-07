@@ -77,3 +77,33 @@ export const listTeamConfigGroups = (keyword: string, page: number, size: number
 };
 export const saveTeamConfigGroups = (groups: TeamConfigGroup[]) => request<void>('/groups', 'POST', groups);
 export const deleteTeamConfigGroup = (id: number, version: number) => request<void>(`/groups/${id}?version=${version}`, 'DELETE');
+
+export interface SyncTeam { department: string; team: string }
+export interface SyncTask { id: number; name: string; teamCount: number }
+export interface SyncRecipients { to: string[]; cc: string[] }
+export interface SyncTarget {
+  taskId: number;
+  taskName: string;
+  teamId: string;
+  team: SyncTeam;
+  before: SyncRecipients;
+  after: SyncRecipients;
+}
+export interface SyncPreview {
+  targets: SyncTarget[];
+  names: Record<string, string>;
+  token: string;
+  total: number;
+  changed: number;
+  clears: number;
+  page: number;
+  pageSize: number;
+}
+interface SyncSelection { teams: SyncTeam[]; taskIds: number[]; token?: string }
+
+export const listRecipientSyncTasks = (teams: SyncTeam[], keyword: string, page: number) =>
+  request<{ items: SyncTask[]; hasMore: boolean }>('/recipient-sync/tasks', 'POST', { teams, keyword, page });
+export const previewRecipientSync = (selection: SyncSelection, page: number) =>
+  request<SyncPreview>(`/recipient-sync/preview?page=${page}`, 'POST', selection);
+export const applyRecipientSync = (selection: SyncSelection) =>
+  request<{ updated: number }>('/recipient-sync/apply', 'POST', selection);

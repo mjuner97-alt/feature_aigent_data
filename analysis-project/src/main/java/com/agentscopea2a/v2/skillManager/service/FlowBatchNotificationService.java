@@ -132,18 +132,21 @@ public class FlowBatchNotificationService {
     private Prepared prepare(SkillFlowExecution execution, BatchNotificationRecipientOverride override) {
         List<String> configuredTo = NotificationReceivers.parse(execution.getNotifyReceiversSnapshot());
         List<String> configuredCc = NotificationReceivers.parse(execution.getCcReceiversSnapshot());
-        SkillFlow flow = mapper.selectFlowById(execution.getFlowId());
-        if (flow != null) {
-            var config = teamReports.config(flow);
-            var target = config == null
-                ? null
-                : config.targets().stream()
-                    .filter(item -> java.util.Objects.equals(item.teamId(), execution.getTeamId()))
-                    .findFirst()
-                    .orElse(null);
-            if (target != null) {
-                configuredTo = target.to();
-                configuredCc = target.cc();
+        // 团队同步只影响后续批次，手动补发同样以该次提交的名单为默认值。
+        if (!"团队报告".equals(FlowReportNaming.value(execution, "report_type"))) {
+            SkillFlow flow = mapper.selectFlowById(execution.getFlowId());
+            if (flow != null) {
+                var config = teamReports.config(flow);
+                var target = config == null
+                    ? null
+                    : config.targets().stream()
+                        .filter(item -> java.util.Objects.equals(item.teamId(), execution.getTeamId()))
+                        .findFirst()
+                        .orElse(null);
+                if (target != null) {
+                    configuredTo = target.to();
+                    configuredCc = target.cc();
+                }
             }
         }
         if (override != null) {

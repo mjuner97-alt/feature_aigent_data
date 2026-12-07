@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.agentscopea2a.v2.skillManager.mapper.TeamRecipientSyncMapper">
+    <sql id="teams">
+        -- 用一个 JSON 参数传递团队集合，避免全选时为每个团队生成绑定参数。
+        SELECT entry ->> 'department', entry ->> 'team'
+        FROM (SELECT json_array_elements(CAST(#{teamsJson} AS json)) AS entry) selected
+    </sql>
+
+    <sql id="matchingTargets">
+        <bind name="teamsJson" value="q.teamsJson"/>
+        WITH selected_teams(department, team) AS (
+            <include refid="teams"/>
+        ), eligible_flows AS (
+            SELECT f.id, f.name, CAST(NULLIF(TRIM(f.team_report_json), '') AS json) AS header
+            FROM skill_flow f
+            WHERE f.deleted_at IS NULL
+            AND (CAST(NULLIF(TRIM(f.team_report_json), '') AS json) ->> 'reportType') = 'TEAM'
+            <if test="!q.admin">
+                AND (f.created_by = #{q.user} OR EXISTS (
+                    SELECT 1 FROM skill_flow_executor e WHERE e.flow_id = f.id AND e.user_id = #{q.user}
+                ))
+            </if>
+            <if test="q.pattern != null">
+                AND (f.name LIKE #{q.pattern} OR f.code LIKE #{q.pattern})
+            </if>
+            <if test="q.ids != null">
+                AND f.id IN <foreach collection="q.ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </if>
+        ), legacy_targets AS (
+            -- 参数池为空的旧任务仍从配置头读取对象，首次有变更才走应用迁移。
+            SELECT f.id, f.name, f.header ->> 'departmentName' AS department,
+                   json_array_elements(f.header -> 'targets') AS target
+            FROM eligible_flows f
+            WHERE json_typeof(f.header -> 'targets') = 'array'
+            AND NOT EXISTS (SELECT 1 FROM long_task_report_param p WHERE p.flow_id = f.id)
+        ), matching_targets AS (
+            -- 参数池是当前配置的权威来源，仅匹配报告中已存在的团队。
+            SELECT f.id AS flow_id, f.name AS flow_name, p.team_id, s.department, s.team,
+                   p.to_receivers_json, p.cc_receivers_json, FALSE AS legacy
+            FROM eligible_flows f
+            JOIN long_task_report_param p ON p.flow_id = f.id
+            JOIN selected_teams s ON s.department = (CAST(p.params_json AS json) ->> 'dev_dept')
+                AND s.team = (CAST(p.params_json AS json) ->> 'stat_group')
+            WHERE LENGTH(TRIM(p.team_id)) &gt; 0 AND (CAST(p.params_json AS json) ->> 'report_type') = '团队报告'
+            UNION ALL
+            SELECT f.id, f.name, target ->> 'teamId', s.department, s.team,
+                   CAST(target -> 'to' AS text), CAST(target -> 'cc' AS text), TRUE
+            FROM legacy_targets f
+            JOIN selected_teams s ON s.department = CASE WHEN (target ->> 'departmentId') IS NULL
+                THEN f.department ELSE target ->> 'departmentName' END
+                AND s.team = (target ->> 'teamName')
+            WHERE LENGTH(TRIM(target ->> 'teamId')) &gt; 0
+        )
+    </sql>
+
+    <!-- 分页返回命中所选团队的可编辑任务，同一任务可包含多个已选团队。 -->
+    <select id="tasks" resultType="map">
+        <include refid="matchingTargets"/>
+        SELECT flow_id, flow_name, COUNT(*) AS team_count FROM matching_targets
+        GROUP BY flow_id, flow_name ORDER BY flow_name, flow_id LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <!-- 读取确认范围的通知名单，按稳定顺序生成并发校验凭据。 -->
+    <select id="targets" resultType="map">
+        <include refid="matchingTargets"/>
+        SELECT flow_id, flow_name, team_id, department, team, to_receivers_json, cc_receivers_json, legacy
+        FROM matching_targets ORDER BY flow_id, department, team, team_id
+    </select>
+
+    <!-- 一次读取已选团队的有效名单，左连接区分空名单和已删除团队。 -->
+    <select id="sources" resultType="map">
+        WITH selected_teams(department, team) AS (<include refid="teams"/>)
+        SELECT g.dev_dept, g.stat_group, p.user_id, p.user_name, p.recipient_type
+        FROM selected_teams s
+        JOIN long_task_report_notify_person g ON g.record_kind = 'TEAM'
+            AND g.dev_dept = s.department AND g.stat_group = s.team
+        LEFT JOIN long_task_report_notify_person p ON p.record_kind = 'PERSON' AND p.enabled = TRUE
+            AND p.dev_dept = g.dev_dept AND p.stat_group = g.stat_group AND LENGTH(TRIM(p.user_id)) &gt; 0
+        ORDER BY g.dev_dept, g.stat_group, p.sort_order, p.id
+    </select>
+
+    <!-- 锁定任务定义以串行化批次提交、编排保存与名单同步。 -->
+    <select id="lockFlows" resultType="long" flushCache="true" useCache="false">
+        SELECT id FROM skill_flow WHERE deleted_at IS NULL AND id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        ORDER BY id FOR UPDATE
+    </select>
+
+    <!-- 只更新目标对象的 TO/CC 名单及更新时间，避免覆盖其他报告设置。 -->
+    <update id="updateRecipients">
+        UPDATE long_task_report_param p
+        SET to_receivers_json = v.to_json, cc_receivers_json = v.cc_json, updated_at = CURRENT_TIMESTAMP
+        FROM (VALUES
+        <foreach collection="updates" item="row" separator=",">
+            (CAST(#{row.flowId} AS bigint), CAST(#{row.teamId} AS text),
+             CAST(#{row.toJson} AS text), CAST(#{row.ccJson} AS text))
+        </foreach>
+        ) AS v(flow_id, team_id, to_json, cc_json)
+        WHERE p.flow_id = v.flow_id AND p.team_id = v.team_id
+    </update>
+</mapper>

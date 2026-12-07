@@ -525,7 +525,7 @@ public class SkillFlowController {
             .body(queryService.nodeReport(id, nodeId, userId));
     }
 
-    /** Latest saved notification defaults, restricted to the execution's triggering user. */
+    /** 查询执行 id 的补发默认名单，userId 须为触发人，团队报告返回提交时的名单快照。 */
     @GetMapping("/api/skill-flow-executions/{id}/notifications/recipients")
     public NotifySettingsDto getNotificationRecipients(
         @PathVariable(name = "id") Long id,
@@ -547,15 +547,16 @@ public class SkillFlowController {
                           .filter(t -> java.util.Objects.equals(t.teamId(), execution.getTeamId()))
                           .findFirst()
                           .orElse(null);
-            // 已删除的对象仍保留执行快照，支持单次补发。
+            // 团队配置同步不会改变已提交批次的补发名单；已删除对象也仍可用快照补发。
+            boolean useSnapshot = target == null || "团队报告".equals(FlowReportNaming.value(execution, "report_type"));
             var to =
-                target == null
+                useSnapshot
                     ? com.agentscopea2a.v2.skillManager.notification.NotificationReceivers.parse(
                           execution.getNotifyReceiversSnapshot()
                       )
                     : target.to();
             var cc =
-                target == null
+                useSnapshot
                     ? com.agentscopea2a.v2.skillManager.notification.NotificationReceivers.parse(
                           execution.getCcReceiversSnapshot()
                       )

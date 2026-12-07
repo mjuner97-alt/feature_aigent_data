@@ -298,6 +298,11 @@ function findingFeedbackStatus(item: PptFinding) {
   return feedbackStatuses[item.status] || '-';
 }
 
+function feedbackSlotReadOnly(item: PptFinding, handler: string) {
+  return readOnly.value || (handlersFor(item.id).length > 1 && handler !== directory.value?.viewerId
+    && !canManage.value && !item.departments.some(department => ownDepartments.value.includes(department)));
+}
+
 async function submitFeedback(complete: boolean, item = saveTarget.value, editorKey?: string, baseRevision?: string) {
   if (!item || saving.value || loading.value || readOnly.value) return;
   const editors = feedbackEditors(item.id).filter(editor => editorKey === undefined || editor.key === editorKey);
@@ -687,9 +692,6 @@ onMounted(async () => {
             <header class="feedback-header">
               <h4 :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
               <div class="feedback-header-actions">
-                <el-button v-if="handlersFor(item.id).length <= 1 && !readOnly && (!isFeedbackComplete(item) || item.editable)" type="primary" size="small"
-                  :disabled="saving || loading || (isFeedbackComplete(item) && !hasFindingDraft(item.id))"
-                  @click="saveTarget = item">保存</el-button>
                 <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
               </div>
             </header>
@@ -697,10 +699,17 @@ onMounted(async () => {
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly || (handlersFor(item.id).length > 1 && editor.handler !== directory?.viewerId)"
+              :read-only="feedbackSlotReadOnly(item, editor.handler)"
               :save-per-handler="handlersFor(item.id).length > 1"
+              :requires-draft-to-save="editor.handler !== directory?.viewerId"
               :department="notificationDepartment" :shared="editor.shared"
-              @draft="setDraft(editor.key, $event)" @save="submitFeedback(false, item, editor.key, $event)" />
+              @draft="setDraft(editor.key, $event)" @save="submitFeedback(false, item, editor.key, $event)">
+              <template #save-action>
+                <el-button type="primary" size="small"
+                  :disabled="saving || loading || (isFeedbackComplete(item) && !hasFindingDraft(item.id))"
+                  @click="saveTarget = item">保存</el-button>
+              </template>
+            </PptFeedbackForm>
           </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">
@@ -910,7 +919,6 @@ onMounted(async () => {
 }
 .feedback-header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .feedback-header-actions { display: flex; flex-shrink: 0; gap: 8px; }
-.feedback-header-actions .el-button + .el-button { margin-left: 0; }
 :global(.ppt-feedback-save-dialog.el-dialog) {
   --el-dialog-padding-primary: clamp(16px, 4vw, 24px);
   --el-dialog-border-radius: 14px;

@@ -2536,9 +2536,13 @@ public class PptAnomalyService {
     }
 
     private void requireFeedbackEditor(long findingId, List<String> departments, String userId) {
-        if (!isFeedbackManager(userId) && !inDepartment(departments, userId) && !isCurrentHandler(findingId, userId)) {
+        if (!canEditDepartmentFeedback(departments, userId) && !isCurrentHandler(findingId, userId)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "仅产品部、责任部门成员或当前经办人可以编辑反馈");
         }
+    }
+
+    private boolean canEditDepartmentFeedback(List<String> departments, String userId) {
+        return isFeedbackManager(userId) || inDepartment(departments, userId);
     }
 
     /** 持有版本锁时读取最新反馈，仅更新本次提交的经办人分栏。 */
@@ -2587,7 +2591,7 @@ public class PptAnomalyService {
 
     public record FeedbackSaveResult(String findingStatus, List<String> completedHandlers) {}
 
-    /** 多经办人逐栏提交，保存内容与登记完成使用同一事务。 */
+    /** 逐栏保存反馈和附件，在同一事务登记所提交栏位对应的经办人已完成。 */
     @Transactional(GaussConfig.TX_NAME)
     public FeedbackSaveResult saveFindingFeedback(long findingId, PptAnomalyModels.SaveFindingFeedbackRequest request,
                                       List<MultipartFile> attachments, String userId, boolean admin) {
@@ -2608,9 +2612,8 @@ public class PptAnomalyService {
         var state = persistence.feedbackState(findingId);
         var handlers = feedbackHandlerIds(findingId);
         boolean multiple = handlers.size() > 1;
-        if (multiple && (request.drafts().size() != 1 || request.drafts().get(0) == null
-                || !userId.equals(request.drafts().get(0).handler()) || !handlers.contains(userId))) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请保存本人的反馈");
+        if (multiple && request.drafts().size() != 1) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请逐个经办人保存反馈");
         }
         var slots = feedbackSlots(state, handlers);
         var changedHandlers = new HashSet<String>();
@@ -2620,6 +2623,10 @@ public class PptAnomalyService {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "反馈栏位不正确");
             }
             requireFeedbackSlot(handlers, draft.handler());
+            boolean ownFeedback = userId.equals(draft.handler());
+            if (multiple && !ownFeedback && !canEditDepartmentFeedback(departments, userId)) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请保存本人的反馈");
+            }
             // 编辑器从反馈历史接口读取分栏修订，其他栏位的更新不构成本栏冲突。
             String revision = slotRevision(state, draft.handler(), slots.get(draft.handler()));
             if (!revision.equals(draft.baseRevision())) {
@@ -2627,7 +2634,7 @@ public class PptAnomalyService {
             }
             int count = draft.attachmentCount();
             if (!changedHandlers.add(draft.handler()) || count < 0 || count > attachments.size() - offset
-                    || (draft.explanation() == null && (!multiple || count != 0))) {
+                    || (draft.explanation() == null && (!multiple || !ownFeedback || count != 0))) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "反馈栏位或截图数量不正确");
             }
             offset += count;
@@ -2650,7 +2657,9 @@ public class PptAnomalyService {
             persistence.feedback(findingId, judgement, "[]", combinedFeedback(slots), userId, feedbackLayout.encode(slots));
         }
         boolean alreadyComplete = PptFeedbackMailTable.isAnalyzed(finding.status());
-        if (multiple && !alreadyComplete) recordHandlerFeedbackCompletion(findingId, userId);
+        if (multiple && !alreadyComplete) {
+            recordHandlerFeedbackCompletion(findingId, request.drafts().get(0).handler());
+        }
         var completed = multiple ? (alreadyComplete ? handlers : completedFeedbackHandlers(findingId)) : List.<String>of();
         String status = finding.status();
         if (!alreadyComplete && (multiple ? completed.containsAll(handlers) : request.complete())) {

@@ -3,6 +3,7 @@ package com.agentscopea2a.v2.skillManager.controller;
 import com.agentscopea2a.v2.common.PageResponse;
 import com.agentscopea2a.v2.skillManager.service.TeamConfigService;
 import com.agentscopea2a.v2.skillManager.service.TeamConfigGroupService;
+import com.agentscopea2a.v2.skillManager.service.TeamRecipientSyncService;
 import java.util.Map;
 import java.util.List;
 import org.springframework.http.HttpStatus;
@@ -15,10 +16,38 @@ import org.springframework.web.server.ResponseStatusException;
 public class TeamConfigController {
     private final TeamConfigService service;
     private final TeamConfigGroupService groups;
-    public TeamConfigController(TeamConfigService service, TeamConfigGroupService groups) {
+    private final TeamRecipientSyncService recipientSync;
+
+    /** 组装团队配置、名单维护及报告同步入口。 */
+    public TeamConfigController(TeamConfigService service, TeamConfigGroupService groups,
+                                TeamRecipientSyncService recipientSync) {
         this.service = service;
         this.groups = groups;
+        this.recipientSync = recipientSync;
     }
+
+    /** 查询 input 所选团队对应的任务，返回 user 可编辑的候选页。 */
+    @PostMapping("/recipient-sync/tasks")
+    public TeamRecipientSyncService.TaskPage syncTasks(@RequestBody TeamRecipientSyncService.TaskSearch input,
+                                                      @RequestHeader("X-User-Id") String user) {
+        return recipientSync.tasks(input, user);
+    }
+
+    /** 预览 user 选择的 input 范围内第 page 页报告对象的名单变更。 */
+    @PostMapping("/recipient-sync/preview")
+    public TeamRecipientSyncService.Preview syncPreview(@RequestBody TeamRecipientSyncService.Selection input,
+                                                       @RequestHeader("X-User-Id") String user,
+                                                       @RequestParam(defaultValue = "1") int page) {
+        return recipientSync.preview(input, user, page);
+    }
+
+    /** 按 input 的预览凭据确认同步，返回 user 实际更新的对象数。 */
+    @PostMapping("/recipient-sync/apply")
+    public TeamRecipientSyncService.Result syncApply(@RequestBody TeamRecipientSyncService.Selection input,
+                                                    @RequestHeader("X-User-Id") String user) {
+        return recipientSync.apply(input, user);
+    }
+
     @GetMapping("/groups")
     public PageResponse<TeamConfigGroupService.Group> groups(@RequestParam(defaultValue = "") String keyword,
             @RequestParam(defaultValue = "") String department, @RequestParam(defaultValue = "") String team,
