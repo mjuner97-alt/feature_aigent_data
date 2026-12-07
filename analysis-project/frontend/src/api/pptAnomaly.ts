@@ -264,6 +264,8 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
+    viewerId: string;
+    completedHandlers: Partial<Record<number, string[]>>;
     canDownloadOriginal: boolean;
     departmentViewOnly: boolean;
     notificationSentAt?: string | null;
@@ -828,7 +830,7 @@ export async function completePptFeedback(id: number, baseRevision: string) {
 
 /** 按事项提交已编辑的分栏，截图以各栏的顺序附在同一请求中。 */
 export async function saveFindingFeedback(id: number, drafts: {
-  handler: string; explanation: string; baseRevision: string; files: File[];
+  handler: string; explanation: string | null; baseRevision: string; files: File[];
 }[], complete: boolean) {
   const body = new FormData();
   body.append('submission', new Blob([JSON.stringify({
@@ -838,7 +840,7 @@ export async function saveFindingFeedback(id: number, drafts: {
     })),
   })], { type: 'application/json' }));
   for (const draft of drafts) for (const file of draft.files) body.append('attachments', file);
-  return parse<{ findingStatus: PptFinding['status'] }>(await fetch(`${base}/findings/${id}/feedback-save`, {
+  return parse<{ findingStatus: PptFinding['status']; completedHandlers: string[] }>(await fetch(`${base}/findings/${id}/feedback-save`, {
     method: 'PUT', headers: headers(), body,
   }));
 }

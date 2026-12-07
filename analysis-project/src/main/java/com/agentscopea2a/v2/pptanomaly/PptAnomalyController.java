@@ -350,7 +350,8 @@ public class PptAnomalyController {
             Map<Long, PptAnomalyService.BoardContact> contacts,
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
-            boolean departmentViewOnly, LocalDateTime notificationSentAt) {}
+            boolean departmentViewOnly, LocalDateTime notificationSentAt,
+            String viewerId, Map<Long, List<String>> completedHandlers) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -360,24 +361,28 @@ public class PptAnomalyController {
             @RequestParam(defaultValue = "true") boolean includeOriginalTitles,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         var scope = feedbackScope(versionId, recordOwner, department, userId, true);
-        return feedbackDirectory(versionId, includeOriginalTitles, userId, scope);
+        return feedbackDirectory(versionId, includeOriginalTitles, userId, recordOwner, scope);
     }
 
     private FeedbackDirectory feedbackDirectory(long versionId, boolean includeOriginalTitles,
-                                                String userId, FeedbackScope scope) {
+                                                String userId, String recordOwner, FeedbackScope scope) {
         var assigned = scope.assigned();
         var departmentFindings = scope.departmentFindings();
         var handlers = service.feedbackHandlers(versionId, assigned, departmentFindings);
+        var completed = service.completedFeedbackHandlers(handlers.keySet());
         var notificationDepartments = scope.departments().isEmpty()
                 ? departmentFindings.stream().flatMap(finding -> finding.departments().stream()).distinct().toList()
                 : scope.departments();
         return new FeedbackDirectory(scope.fileName(), service.versionMailLabel(versionId),
-                scope.departments(), assigned, departmentFindings, scope.myPending(), scope.myAssigned(),
+                scope.departments(), assigned, departmentFindings, scope.myPending().stream()
+                        .filter(item -> !completed.getOrDefault(item.id(), List.of())
+                                .contains(recordOwner == null ? userId : recordOwner))
+                        .toList(), scope.myAssigned(),
                 includeOriginalTitles ? service.originalSlideTitles(versionId, departmentFindings) : Map.of(),
                 service.feedbackContacts(versionId, assigned, departmentFindings),
                 handlers, service.feedbackEditors(versionId, handlers),
                 service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
-                service.latestAnalysisNotificationAt(versionId, notificationDepartments));
+                service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed);
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
@@ -618,14 +623,13 @@ public class PptAnomalyController {
 
     /** 一次提交保存事项的各个反馈栏，可在同一事务内确认完成。 */
     @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public Map<String, String> saveFindingFeedback(@PathVariable long findingId,
+    public PptAnomalyService.FeedbackSaveResult saveFindingFeedback(@PathVariable long findingId,
             @RequestPart("submission") PptAnomalyModels.SaveFindingFeedbackRequest submission,
             @RequestPart(value = "attachments", required = false) List<MultipartFile> attachments,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        String findingStatus = service.saveFindingFeedback(findingId, submission,
+        return service.saveFindingFeedback(findingId, submission,
                 attachments == null ? List.of() : attachments, userId, canViewAllFeedback(userId));
-        return Map.of("findingStatus", findingStatus);
     }
 
     /** 校验附件与反馈记录的关联及访问权限后读取图片。 */

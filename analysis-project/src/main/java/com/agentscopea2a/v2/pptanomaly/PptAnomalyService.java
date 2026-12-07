@@ -848,15 +848,17 @@ public class PptAnomalyService {
         } else {
             id = existing.id();
             if (!transferred && new HashSet<>(previousHandlers).equals(new HashSet<>(selected))) return;
+            if (!transferred) rememberCompletedAssignment(id, existing.status(), previousHandlers);
             if (!transferred) preserveFeedbackLayout(id, previousHandlers, selected);
             revision = existing.revision() + (transferred ? 1 : 0);
             String updatedStatus = transferred || "UNASSIGNED".equals(existing.status()) || "PENDING_FEEDBACK".equals(existing.status())
                     ? "PENDING_FEEDBACK" : existing.status();
             persistence.updateFindingAssignment(id, target, departments, revision, updatedStatus);
-            persistence.deleteAssignmentHandlers(id);
             if (transferred) {
+                persistence.deleteAssignmentHandlers(id);
                 persistence.saveHandlerOverride(id, null);
             } else {
+                persistence.deleteRemovedAssignmentHandlers(id, selected);
                 handlerInheritance.remember(id, existing.handlerOverride(), previousHandlers, selected);
             }
         }
@@ -893,8 +895,9 @@ public class PptAnomalyService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择人员台账中的经办人");
         }
         preserveFeedbackLayout(findingId, previousHandlers, selected);
+        rememberCompletedAssignment(findingId, finding.status(), previousHandlers);
         persistence.prepareFindingHandlerChange(findingId);
-        persistence.deleteAssignmentHandlers(findingId);
+        persistence.deleteRemovedAssignmentHandlers(findingId, selected);
         handlerInheritance.remember(findingId, finding.handlerOverride(), previousHandlers, selected);
         saveHandlerChange(versionId, findingId, finding.revision(), department, department, previousHandlers, selected, editor);
     }
@@ -911,6 +914,9 @@ public class PptAnomalyService {
     private void saveHandlerChange(long versionId, long id, int revision, String previousDepartment, String department,
                                    List<String> previousHandlers, List<String> selected, String editor) {
         for (String handler : selected) persistence.addAssignmentHandler(id, handler);
+        if (Objects.equals(previousDepartment, department)) {
+            refreshFeedbackCompletion(id, versionId, department, selected);
+        }
         String previous = write(previousHandlers);
         persistence.recordAssignmentChange(id, revision, previousDepartment, department, previous, write(selected), editor);
         String event = UUID.randomUUID().toString();
@@ -919,6 +925,43 @@ public class PptAnomalyService {
                 persistence.enqueueAssignmentNotice(event, versionId, id, handler, previousDepartment, previous);
             }
         }
+    }
+
+    private void rememberCompletedAssignment(long id, String status, List<String> handlers) {
+        if (PptFeedbackMailTable.isAnalyzed(status)) {
+            for (String handler : handlers) recordHandlerFeedbackCompletion(id, handler);
+        }
+    }
+
+    private void recordHandlerFeedbackCompletion(long id, String handler) {
+        // 历史负责人可能仍通过事项的 owner_user_id 分派，首次登记时补齐经办人行。
+        persistence.addAssignmentHandler(id, handler);
+        persistence.markHandlerFeedbackComplete(id, handler);
+    }
+
+    private void refreshFeedbackCompletion(long id, long versionId, String department, List<String> handlers) {
+        var current = persistence.findingAssignment(versionId, id);
+        if (completedFeedbackHandlers(id).containsAll(handlers)) {
+            if (!PptFeedbackMailTable.isAnalyzed(current.status())) {
+                markFeedbackComplete(id, versionId, List.of(department), persistence.feedbackState(id).judgement());
+            }
+        } else if (PptFeedbackMailTable.isAnalyzed(current.status())) {
+            persistence.findingStatus(id, "PENDING_FEEDBACK");
+        }
+    }
+
+    Map<Long, List<String>> completedFeedbackHandlers(Set<Long> findingIds) {
+        var completed = new HashMap<Long, List<String>>();
+        if (!findingIds.isEmpty()) {
+            for (var row : persistence.completedFeedbackHandlers(findingIds)) {
+                completed.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
+            }
+        }
+        return completed;
+    }
+
+    private List<String> completedFeedbackHandlers(long findingId) {
+        return completedFeedbackHandlers(Set.of(findingId)).getOrDefault(findingId, List.of());
     }
 
     /** 在变更经办人前保存旧分栏顺序，原说明、附件及反馈时间随原栏保留。 */
@@ -1932,13 +1975,17 @@ public class PptAnomalyService {
                     var selected = new LinkedHashSet<>(finding.handlers());
                     selected.addAll(change.addedHandlers());
                     if (!change.addedHandlers().isEmpty()) {
+                        rememberCompletedAssignment(finding.id(), finding.status(), finding.handlers());
                         preserveFeedbackLayout(finding.id(), finding.handlers(), List.copyOf(selected));
                         for (String handler : change.addedHandlers()) persistence.addAssignmentHandler(finding.id(), handler);
                     }
-                    // 仅补经办人时保留原完成状态，除非操作人明确选择重新确认。
                     if (change.action() == PptReRecognition.Action.ASSIGN && !reopenKeys.contains(change.key())) {
-                        if ("UNASSIGNED".equals(finding.status())) persistence.findingStatus(finding.id(), "PENDING_FEEDBACK");
+                        if ("UNASSIGNED".equals(finding.status())
+                                || (selected.size() > 1 && !change.addedHandlers().isEmpty())) {
+                            persistence.findingStatus(finding.id(), "PENDING_FEEDBACK");
+                        }
                     } else {
+                        persistence.resetHandlerFeedbackCompletion(finding.id());
                         persistence.updateReRecognitionFinding(finding.id(), match.keywordLabel(), write(match.sortedKeywords()),
                                 match.evidenceText(), match.fingerprint(),
                                 selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
@@ -2538,9 +2585,11 @@ public class PptAnomalyService {
         return attachments.isEmpty() && isEmptyFeedbackExplanation(explanation) ? "" : explanation;
     }
 
-    /** 提交整个事项的一批修改。内容和完成状态一起提交，任一栏失败时保留提交前的状态。 */
+    public record FeedbackSaveResult(String findingStatus, List<String> completedHandlers) {}
+
+    /** 多经办人逐栏提交，保存内容与登记完成使用同一事务。 */
     @Transactional(GaussConfig.TX_NAME)
-    public String saveFindingFeedback(long findingId, PptAnomalyModels.SaveFindingFeedbackRequest request,
+    public FeedbackSaveResult saveFindingFeedback(long findingId, PptAnomalyModels.SaveFindingFeedbackRequest request,
                                       List<MultipartFile> attachments, String userId, boolean admin) {
         if (request.drafts() == null || request.drafts().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "没有需要保存的反馈");
@@ -2558,6 +2607,11 @@ public class PptAnomalyService {
         requireFeedbackEditor(findingId, departments, userId);
         var state = persistence.feedbackState(findingId);
         var handlers = feedbackHandlerIds(findingId);
+        boolean multiple = handlers.size() > 1;
+        if (multiple && (request.drafts().size() != 1 || request.drafts().get(0) == null
+                || !userId.equals(request.drafts().get(0).handler()) || !handlers.contains(userId))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请保存本人的反馈");
+        }
         var slots = feedbackSlots(state, handlers);
         var changedHandlers = new HashSet<String>();
         int offset = 0;
@@ -2572,7 +2626,8 @@ public class PptAnomalyService {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "反馈内容已更新，请核对后再保存");
             }
             int count = draft.attachmentCount();
-            if (!changedHandlers.add(draft.handler()) || count < 0 || count > attachments.size() - offset) {
+            if (!changedHandlers.add(draft.handler()) || count < 0 || count > attachments.size() - offset
+                    || (draft.explanation() == null && (!multiple || count != 0))) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "反馈栏位或截图数量不正确");
             }
             offset += count;
@@ -2585,17 +2640,23 @@ public class PptAnomalyService {
         offset = 0;
         for (var draft : request.drafts()) {
             int end = offset + draft.attachmentCount();
-            slots.put(draft.handler(), prepareFeedbackExplanation(findingId, state, draft.explanation(), attachments.subList(offset, end)));
+            if (draft.explanation() != null) {
+                slots.put(draft.handler(), prepareFeedbackExplanation(findingId, state, draft.explanation(), attachments.subList(offset, end)));
+            }
             offset = end;
         }
         String judgement = Objects.requireNonNullElse(state.judgement(), "CONFIRMED");
         if (!slots.equals(original)) {
             persistence.feedback(findingId, judgement, "[]", combinedFeedback(slots), userId, feedbackLayout.encode(slots));
         }
-        if (request.complete() && !PptFeedbackMailTable.isAnalyzed(finding.status())) {
-            return markFeedbackComplete(findingId, versionId, departments, judgement);
+        boolean alreadyComplete = PptFeedbackMailTable.isAnalyzed(finding.status());
+        if (multiple && !alreadyComplete) recordHandlerFeedbackCompletion(findingId, userId);
+        var completed = multiple ? (alreadyComplete ? handlers : completedFeedbackHandlers(findingId)) : List.<String>of();
+        String status = finding.status();
+        if (!alreadyComplete && (multiple ? completed.containsAll(handlers) : request.complete())) {
+            status = markFeedbackComplete(findingId, versionId, departments, judgement);
         }
-        return finding.status();
+        return new FeedbackSaveResult(status, completed);
     }
 
     @Transactional(GaussConfig.TX_NAME)
@@ -2608,6 +2669,9 @@ public class PptAnomalyService {
         }
         if (!"ANALYZED".equals(versionStatus)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成材料识别");
+        }
+        if (feedbackHandlerIds(findingId).size() > 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请由各经办人分别保存反馈");
         }
         if (PptFeedbackMailTable.isAnalyzed(finding.status())) return finding.status();
         var state = persistence.feedbackState(findingId);

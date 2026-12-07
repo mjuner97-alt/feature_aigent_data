@@ -215,6 +215,12 @@
             WHERE newer.batch_id=v.batch_id AND newer.version_no &gt; v.version_no AND newer.status='ANALYZED'
         )
     </sql>
+    <sql id="handlerFeedbackPending">
+        NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_finding_handler done
+            WHERE done.finding_id=f.id AND done.user_id=${handler} AND done.feedback_completed_at IS NOT NULL
+        )
+    </sql>
     <sql id="reminderDepartment">COALESCE(NULLIF(TRIM(f.feedback_department),''),'未分配部门')</sql>
     <select id="dueFeedbackReminderScopes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ReminderScope">
         SELECT DISTINCT v.id AS version_id, <include refid="reminderDepartment"/> AS department
@@ -243,6 +249,7 @@
         <include refid="feedbackReminderSettingsJoin"/>
         WHERE v.id=#{scope.versionId} AND <include refid="reminderDepartment"/>=#{scope.department}
             AND <include refid="dueFeedbackReminder"/>
+            AND <include refid="handlerFeedbackPending"><property name="handler" value="r.user_id"/></include>
         ORDER BY f.id,r.user_id FOR UPDATE OF f
     </select>
     <update id="markFeedbackReminded">
@@ -336,6 +343,7 @@
     </sql>
     <sql id="initialNoticePending">
         v.status='ANALYZED' AND f.status='PENDING_FEEDBACK' AND handler.user_id IS NOT NULL
+        AND <include refid="handlerFeedbackPending"><property name="handler" value="handler.user_id"/></include>
         AND NOT EXISTS (SELECT 1 FROM digital_qa_ppt_assignment_change changed WHERE changed.finding_id=f.id)
         AND NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version newer
@@ -724,7 +732,9 @@
     <select id="versionWork" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$VersionWork">
         SELECT v.id,v.batch_id,v.version_no,v.version_name,v.file_name,b.name AS batch_name,
                COUNT(f.id) AS total, COUNT(CASE WHEN handler.user_id IS NOT NULL THEN 1 END) AS mine,
-               COUNT(CASE WHEN handler.user_id IS NOT NULL AND f.status='PENDING_FEEDBACK' THEN 1 END) AS my_pending
+               COUNT(CASE WHEN handler.user_id IS NOT NULL AND f.status='PENDING_FEEDBACK'
+                   AND <include refid="handlerFeedbackPending"><property name="handler" value="handler.user_id"/></include>
+                   THEN 1 END) AS my_pending
         FROM digital_qa_ppt_material_version v JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
         LEFT JOIN digital_qa_ppt_finding f ON f.version_id=v.id AND f.status NOT IN ('DELETED','NOT_MATCHED')
         LEFT JOIN digital_qa_ppt_finding_recipient handler ON handler.finding_id=f.id AND handler.user_id=#{user}
@@ -1085,6 +1095,31 @@
         SELECT user_id FROM digital_qa_ppt_finding_recipient WHERE finding_id=#{id} ORDER BY user_id
     </select>
 
+    <!-- 批量读取可见事项中已反馈的经办人。 -->
+    <select id="completedFeedbackHandlers" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ResultHandler">
+        SELECT finding_id,user_id
+        FROM digital_qa_ppt_finding_handler
+        WHERE feedback_completed_at IS NOT NULL AND finding_id IN
+        <foreach collection="findingIds" item="id" open="(" close=")" separator=",">#{id}</foreach>
+    </select>
+
+    <!-- 提交和分派共用版本锁，重复保存只登记一次。 -->
+    <update id="markHandlerFeedbackComplete">
+        UPDATE digital_qa_ppt_finding_handler SET feedback_completed_at=CURRENT_TIMESTAMP
+        WHERE finding_id=#{id} AND user_id=#{user} AND feedback_completed_at IS NULL
+    </update>
+
+    <!-- 事项重新开放反馈时，重置现有经办人的个人完成状态。 -->
+    <update id="resetHandlerFeedbackCompletion">
+        UPDATE digital_qa_ppt_finding_handler SET feedback_completed_at=NULL WHERE finding_id=#{id}
+    </update>
+
+    <!-- 保留仍在名单中的经办人行及其完成时间。 -->
+    <delete id="deleteRemovedAssignmentHandlers">
+        DELETE FROM digital_qa_ppt_finding_handler WHERE finding_id=#{id} AND user_id NOT IN
+        <foreach collection="handlers" item="handler" open="(" close=")" separator=",">#{handler}</foreach>
+    </delete>
+
     <delete id="deleteAssignmentHandlers">
         DELETE FROM digital_qa_ppt_finding_handler WHERE finding_id=#{id}
     </delete>
@@ -1118,8 +1153,13 @@
         )
     </select>
 
+    <!-- 补齐经办人关联，保留已有记录及其反馈完成时间。 -->
     <insert id="addAssignmentHandler">
-        INSERT INTO digital_qa_ppt_finding_handler(finding_id,user_id) VALUES (#{id},#{user})
+        INSERT INTO digital_qa_ppt_finding_handler(finding_id,user_id)
+        SELECT #{id},#{user}
+        WHERE NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_finding_handler WHERE finding_id=#{id} AND user_id=#{user}
+        )
     </insert>
 
     <!-- 无原文时用一个空格保留 source_text 的非空约束。 -->

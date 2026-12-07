@@ -100,12 +100,17 @@ function reset() {
   visualFrame.value = null;
 }
 
-/** 对文档及嵌套 srcdoc 子文档递归开启 designMode——所见即所得编辑的入口。 */
+function flowReportBody(doc: Document): HTMLElement | null {
+  return doc.getElementById('report-node-content') ?? doc.querySelector<HTMLElement>('.report');
+}
+
+/** 对报告及嵌套 srcdoc 子文档递归开启可视化编辑。 */
 function enableVisualEditing(frameWindow: Window) {
   const doc = frameWindow.document;
+  const report = props.kind === 'flow' ? flowReportBody(doc) : null;
   if (props.kind === 'flow') {
     doc.designMode = 'off';
-    doc.querySelector('.report')?.setAttribute('contenteditable', 'true');
+    report?.setAttribute('contenteditable', 'true');
     doc.querySelectorAll<HTMLElement>('.report-toc').forEach(toc => {
       toc.setAttribute('contenteditable', 'false');
       toc.style.userSelect = 'none';
@@ -114,8 +119,7 @@ function enableVisualEditing(frameWindow: Window) {
     doc.designMode = 'on';
   }
   doc.addEventListener('input', event => {
-    const target = event.target as Element;
-    if (props.kind === 'flow' && !target?.closest?.('.report')) return;
+    if (props.kind === 'flow' && !report?.contains(event.target as Node)) return;
     visualDirty.value = true;
     if (props.kind === 'flow') syncFlowToc(doc);
   });
@@ -134,7 +138,6 @@ function enableVisualEditing(frameWindow: Window) {
       event.preventDefault();
       target.scrollIntoView({ block: 'start', behavior: 'smooth' });
     });
-    const report = doc.querySelector('.report');
     if (report && !doc.documentElement.dataset.tocSyncObserver) {
       doc.documentElement.dataset.tocSyncObserver = 'true';
       new MutationObserver(mutations => {
@@ -182,7 +185,7 @@ function onVisualFrameLoad() {
 /** 序列化前清理渲染产物：清空 echarts 容器(移除运行时 canvas)，嵌套 srcdoc 子文档自底向上回写。 */
 function cleanForSerialize(doc: Document) {
   if (props.kind === 'flow') {
-    doc.querySelector('.report')?.removeAttribute('contenteditable');
+    flowReportBody(doc)?.removeAttribute('contenteditable');
     doc.querySelectorAll<HTMLElement>('.report-toc').forEach(toc => {
       toc.removeAttribute('contenteditable');
       toc.style.userSelect = '';

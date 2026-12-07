@@ -315,6 +315,18 @@ public interface PptAnomalyMapper {
 
     List<String> assignmentHandlers(@Param("id") long id);
 
+    /** 批量查询指定事项中已完成反馈的经办人。 */
+    List<ResultHandler> completedFeedbackHandlers(@Param("findingIds") Set<Long> findingIds);
+
+    /** 登记指定事项的经办人首次完成反馈的时间。 */
+    void markHandlerFeedbackComplete(@Param("id") long id, @Param("user") String user);
+
+    /** 事项重新开放反馈时，清空当前经办人的完成时间。 */
+    void resetHandlerFeedbackCompletion(@Param("id") long id);
+
+    /** 删除指定事项中不在新名单内的经办人记录。 */
+    void deleteRemovedAssignmentHandlers(@Param("id") long id, @Param("handlers") List<String> handlers);
+
     int deleteAssignmentHandlers(@Param("id") long id);
 
     int addAssignmentHandler(@Param("id") long id, @Param("user") String user);

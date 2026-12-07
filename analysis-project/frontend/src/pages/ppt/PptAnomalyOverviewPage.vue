@@ -62,6 +62,7 @@ const historyDialog = ref<{
   conflict?: {
     item: PptFinding;
     complete: boolean;
+    editorKey?: string;
     action: string;
     rows: { key: string; label: string; draft: FeedbackDraft; storedExplanation: string; revision: string }[];
   };
@@ -260,14 +261,17 @@ function setDraft(key: string, draft: FeedbackDraft) {
   if (!readOnly.value) drafts.value.set(key, draft);
 }
 
-function updateFindingStatus(id: number, status: string) {
+function updateFindingStatus(id: number, status: string, completed?: string[]) {
   const current = directory.value;
   if (!current) return;
   const update = (item: PptFinding) => item.id === id && item.status !== status ? { ...item, status } : item;
   const myAssigned = current.myAssigned.map(update);
+  const completedHandlers = completed ? { ...current.completedHandlers, [id]: completed } : current.completedHandlers;
+  const owner = recordOwner.value ?? current.viewerId;
   directory.value = {
     ...current, assigned: current.assigned.map(update), departmentFindings: current.departmentFindings.map(update),
-    myAssigned, myPending: myAssigned.filter(item => item.status === 'PENDING_FEEDBACK'),
+    completedHandlers, myAssigned, myPending: myAssigned.filter(item => item.status === 'PENDING_FEEDBACK'
+      && !completedHandlers[item.id]?.includes(owner)),
   };
 }
 
@@ -278,17 +282,26 @@ function overwriteFeedback() {
     drafts.value.set(key, { ...draft, baseRevision: revision });
   }
   historyDialog.value = undefined;
-  void submitFeedback(conflict.complete, conflict.item);
+  void submitFeedback(conflict.complete, conflict.item, conflict.editorKey);
 }
 
 function isFeedbackComplete(item: PptFinding) {
   return ['CONFIRMED', 'ADJUSTED'].includes(item.status);
 }
 
-/** 保存当前事项的全部草稿，或将已经保存的事项标记完成。 */
-async function submitFeedback(complete: boolean, item = saveTarget.value) {
+function findingFeedbackStatus(item: PptFinding) {
+  const handlers = handlersFor(item.id);
+  if (item.status === 'PENDING_FEEDBACK' && handlers.length > 1) {
+    const completed = directory.value?.completedHandlers[item.id] ?? [];
+    return `待反馈（${handlers.filter(handler => completed.includes(handler.userId)).length}/${handlers.length}）`;
+  }
+  return feedbackStatuses[item.status] || '-';
+}
+
+async function submitFeedback(complete: boolean, item = saveTarget.value, editorKey?: string, baseRevision?: string) {
   if (!item || saving.value || loading.value || readOnly.value) return;
-  const editors = feedbackEditors(item.id);
+  const editors = feedbackEditors(item.id).filter(editor => editorKey === undefined || editor.key === editorKey);
+  const editor = editors[0];
   const changes = editors.flatMap(({ handler, key, label }) => {
     const draft = drafts.value.get(key);
     return draft ? [{ ...draft, handler, key, label }] : [];
@@ -298,20 +311,26 @@ async function submitFeedback(complete: boolean, item = saveTarget.value) {
     saveError.value = '请缩减补充说明，每位经办人最多 16 KB。';
     return;
   }
-  if (!changes.length && (!complete || isFeedbackComplete(item))) return;
+  const unchangedSlot = editorKey !== undefined && editor && baseRevision
+    ? { handler: editor.handler, explanation: null, baseRevision, files: [] }
+    : undefined;
+  if (!changes.length && !unchangedSlot && (!complete || isFeedbackComplete(item))) return;
 
   saveError.value = '';
   saving.value = true;
   const openedAt = loadId;
   try {
-    const result = changes.length
-      ? await saveFindingFeedback(item.id, changes, complete)
-      : await completePptFeedback(item.id, (await feedbackHistory(item.id)).baseRevision);
+    const submissions = changes.length ? changes : unchangedSlot ? [unchangedSlot] : [];
+    const result = submissions.length
+      ? await saveFindingFeedback(item.id, submissions, complete)
+      : { ...await completePptFeedback(item.id, (await feedbackHistory(item.id)).baseRevision), completedHandlers: undefined };
+    if (openedAt !== loadId) return;
     for (const { key } of changes) drafts.value.delete(key);
     // 保存后刷新各栏的显示内容和编辑起点。
     for (const { key } of editors) savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
-    updateFindingStatus(item.id, result.findingStatus);
-    ElMessage.success(complete ? '反馈已完成' : isFeedbackComplete(item) ? '反馈已保存' : '进度已保存，事项仍待完成');
+    updateFindingStatus(item.id, result.findingStatus, result.completedHandlers);
+    ElMessage.success(editorKey !== undefined ? '反馈已保存'
+      : complete ? '反馈已完成' : isFeedbackComplete(item) ? '反馈已保存' : '进度已保存，事项仍待完成');
   } catch (cause) {
     if (openedAt !== loadId) return;
     if (changes.length && cause instanceof PptApiError && cause.status === 409) {
@@ -334,7 +353,7 @@ async function submitFeedback(complete: boolean, item = saveTarget.value) {
         }
         if (rows.length) {
           historyDialog.value = { findingId: item.id, conflict: {
-            item, complete, rows, action: complete ? '仍保存并完成' : '保存本次修改',
+            item, complete, editorKey, rows, action: editorKey === undefined && complete ? '仍保存并完成' : '保存本次修改',
           } };
           return;
         }
@@ -625,7 +644,7 @@ onMounted(async () => {
       <PptSidebarIndex :pages="findings" :original-titles="directory?.originalTitles" :selected-id="selected?.id" @select="select">
         <template #filters>
           <el-radio-group v-model="scope" size="small" aria-label="异常筛选">
-            <el-radio-button v-if="myAssigned.length" value="myAssigned">待我分析（共{{ myAssigned.length }}项）</el-radio-button>
+            <el-radio-button v-if="myAssigned.length" value="myAssigned">我的事项（待反馈 {{ directory?.myPending.length ?? 0 }} 项）</el-radio-button>
             <el-radio-button value="all">全部</el-radio-button>
           </el-radio-group>
         </template>
@@ -635,7 +654,7 @@ onMounted(async () => {
           <header class="finding-header">
             <h3 class="finding-title">{{ feedbackPageTitle(directory?.originalTitles?.[item.pageNo], item.title) }}</h3>
             <div class="finding-actions">
-              <span class="feedback-status">{{ feedbackStatuses[item.status] || '-' }}</span>
+              <span class="feedback-status">{{ findingFeedbackStatus(item) }}</span>
               <el-button v-if="item.canAdjustHandlers && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
                 @click="assignmentDialog = { finding: item, handlersOnly: true }">调整经办人</el-button>
               <el-button v-if="canManage && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
@@ -668,7 +687,7 @@ onMounted(async () => {
             <header class="feedback-header">
               <h4 :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
               <div class="feedback-header-actions">
-                <el-button v-if="!readOnly && (!isFeedbackComplete(item) || item.editable)" type="primary" size="small"
+                <el-button v-if="handlersFor(item.id).length <= 1 && !readOnly && (!isFeedbackComplete(item) || item.editable)" type="primary" size="small"
                   :disabled="saving || loading || (isFeedbackComplete(item) && !hasFindingDraft(item.id))"
                   @click="saveTarget = item">保存</el-button>
                 <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
@@ -678,8 +697,10 @@ onMounted(async () => {
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="readOnly" :department="notificationDepartment" :shared="editor.shared"
-              @draft="setDraft(editor.key, $event)" />
+              :read-only="readOnly || (handlersFor(item.id).length > 1 && editor.handler !== directory?.viewerId)"
+              :save-per-handler="handlersFor(item.id).length > 1"
+              :department="notificationDepartment" :shared="editor.shared"
+              @draft="setDraft(editor.key, $event)" @save="submitFeedback(false, item, editor.key, $event)" />
           </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">

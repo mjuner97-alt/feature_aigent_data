@@ -21,8 +21,9 @@ const props = defineProps<{
   department?: string;
   shared?: boolean;
   showDetailLinks?: boolean;
+  savePerHandler?: boolean;
 }>();
-const emit = defineEmits<{ draft: [FeedbackDraft] }>();
+const emit = defineEmits<{ draft: [FeedbackDraft]; save: [baseRevision: string] }>();
 const canEdit = computed(() => props.finding.editable && !props.readOnly);
 const fieldId = useId();
 const error = ref('');
@@ -562,6 +563,9 @@ function insertTable() {
         @click="openReuse">复用上一版反馈</el-button>
       <el-button v-if="!editing" size="small" :disabled="saving || loadingFeedback || loadFailed"
         @click="startEditing">编辑</el-button>
+      <el-button v-if="savePerHandler" type="primary" size="small"
+        :disabled="saving || loadingFeedback || loadFailed || !baseRevision"
+        @click="emit('save', baseRevision)">保存</el-button>
     </div>
     <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :finding-title="finding.title" :has-content="reuseHasContent"
       :applying="reuseApplying" :apply-error="reuseError" @close="closeReuse" @use="usePreviousFeedback" />
