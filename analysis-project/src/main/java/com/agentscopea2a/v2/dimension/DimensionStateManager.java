@@ -381,6 +381,18 @@ public class DimensionStateManager {
     private static final Pattern RANGE_VERSION_MONTH = Pattern.compile(
             YEAR_PREFIX + "(\\d{1,2})月\\s*[-~～—至到]\\s*" + YEAR_PREFIX
                     + "(\\d{1,2})月(?!\\s*\\d{1,2}[日号])");
+    // 版本区间两端带"版"/"从…开始到"噪声形态（时间识别批量缺陷修复方案.md §5）：
+    // "从1月版开始到12月版"/"1月版到12月版"/"2026年从1月版到12月版"。RANGE_VERSION 连接符
+    // 须紧随首月数字、RANGE_VERSION_MONTH 首端后不允许"版"，此形态整体不命中、退化为
+    // 端点单收（中段月份丢失）。须跑在日期屏蔽与 RANGE_VERSION_MONTH 之后（跨年两端带年
+    // 形态由后者先收）；跨年不做自动推导（11/04 拍板）：两端年份都显式且不同 → 弃收不屏蔽，
+    // 端点由单数正则各带年收。第一端年可省（继承轨），"2026年从" 的 "从" 由端点前
+    // (?:从|自)? 吃掉。第一端 (?!延后) 防吃 "10月延后"。
+    private static final Pattern RANGE_VERSION_BOOKEND = Pattern.compile(
+            "(?:从|自)?" + YEAR_PREFIX + "(?:从|自)?\\s*(\\d{1,2})月份?(?!延后)(?:版本?)?"
+                    + "\\s*(?:开始)?\\s*[-~～—至到]\\s*"
+                    + YEAR_PREFIX + "(?:从|自)?\\s*(\\d{1,2})月份?(?!延后)(?:版本?)?"
+                    + "(?!\\s*\\d{1,2}[日号])");
     // "9月份"（无"版本"后缀）也算版本计划；(?!版本|延后) 防止与 EXPLICIT_VERSION/DELAYED 重复计数值，
     // "9月份版本" 会由 MONTH 退回匹配 "9月" 归一出同一值，Set 去重后指纹一致；
     // "10月延后" 是延后版标准值的前缀，不得按普通月份版本归一
@@ -418,9 +430,15 @@ public class DimensionStateManager {
     private static final Pattern LAST_N_MONTHS =
             Pattern.compile("(?:近|最近)\\s*[一两二三四五六七八九十0-9]{1,3}\\s*个月(?!\\s*个?版)");
     // 一季度~四季度 alias — normalised to "{year}年{n}季度" for fingerprint stability.
-    // 裸 Q1-Q4 不算季度口语值 (2026-10-22): QI卡口 指标值就叫 Q1/Q2/Q3/Q4, 撞词后由词表按卡口解析
+    // 裸 Q1-Q4 不算季度口语值 (2026-10-22): QI卡口 指标值就叫 Q1/Q2/Q3/Q4, 撞词后由词表按卡口解析。
+    // 带年份前缀（时间识别批量缺陷修复方案.md §4）："2027年一季度" 原先 alias 轨无视年份
+    // 落当前年；无前缀时走年份继承轨（§3）。
     private static final Pattern EXPLICIT_QUARTER_ALIAS =
-            Pattern.compile("([一二三四])季度");
+            Pattern.compile(YEAR_PREFIX + "([一二三四])季度");
+    // 年份继承轨（§3 拍板③全句最近前驱）：全句显式年份 token（剔除日期 span 内的），
+    // 时间 span 无自身年份前缀时向前继承最近前驱年；全句无 token 才落当前年。
+    // (?<!\d) 防长数字串尾段误吃（"编号12345年"）；"2026年" 优先 4 位分支不吃出 "26年"
+    private static final Pattern YEAR_TOKEN = Pattern.compile("(?<!\\d)(20\\d{2}|\\d{2})年");
     // KNOWLEDGE.md §部门 标准枚举 — 漏掉非"杭州开发X部"的会让用户连问 N 次也触发不了同指纹。
     // 别名按"长前短后"排列，避免"杭州服务支持部"被"服务支持"截胡；命中后经 normalizeDepartment 映射回标准名
     // 口语值方案 §3.2：补 杭[一二三四五]部?（"杭一"/"杭二部"极简形，放 [一二三四五]部 之前保整段占用）
@@ -1214,6 +1232,23 @@ public class DimensionStateManager {
         return y.length() == 2 ? "20" + y : y;
     }
 
+    /**
+     * 年份继承轨版 yearOf（时间识别批量缺陷修复方案.md §3 拍板③全句最近前驱）：
+     * 自身年份前缀优先；无前缀时取 match 起点之前最近的显式年份 token（"27年1季度1-3月版"
+     * 的 "1-3月版" 继承 "27年"）；全句无年份 token 才落 fallback（当前年）。
+     * nearestYearAt 为预计算最近前驱表（extractExplicitDimensions 内构建），屏蔽串
+     * maskSpanUnion 等长替换，qTime 匹配位置与原句对齐。
+     */
+    private static String yearOfInherit(Matcher m, String fallback, String[] nearestYearAt) {
+        String y = m.group(1);
+        if (y != null) {
+            return y.length() == 2 ? "20" + y : y;
+        }
+        int start = Math.min(m.start(), nearestYearAt.length - 1);
+        String inherited = nearestYearAt[start];
+        return inherited != null ? inherited : fallback;
+    }
+
     private QuestionAnalysis.ExplicitDimensions extractExplicitDimensions(
             String q, AliasResolver.AliasResolution aliasRes, BuiltinVocabHits vocab) {
         QuestionAnalysis.ExplicitDimensions explicit = new QuestionAnalysis.ExplicitDimensions();
@@ -1231,12 +1266,38 @@ public class DimensionStateManager {
         // 防止 EXPLICIT_VERSION/EXPLICIT_MONTH 从日期里吃出 "10月" 版本值
         List<int[]> dateSpans = dateShieldSpans(q);
 
+        // 年份继承轨（时间识别批量缺陷修复方案.md §3）：全句显式年份 token（剔除日期 span
+        // 内的），预计算"每个位置的最近前驱年份"；时间 span 无自身年份前缀时继承之，
+        // 全句无 token 才落当前年
+        String[] nearestYearAt = new String[q.length() + 1];
+        Matcher yearTokenMatcher = YEAR_TOKEN.matcher(q);
+        List<int[]> yearTokenSpans = new ArrayList<>();
+        while (yearTokenMatcher.find()) {
+            int s = yearTokenMatcher.start();
+            int e = yearTokenMatcher.end();
+            boolean inDate = dateSpans.stream().anyMatch(p -> s < p[1] && e > p[0]);
+            if (!inDate) {
+                yearTokenSpans.add(new int[] {s, e});
+            }
+        }
+        String lastYear = null;
+        int yearTokenIdx = 0;
+        for (int i = 0; i <= q.length(); i++) {
+            while (yearTokenIdx < yearTokenSpans.size() && yearTokenSpans.get(yearTokenIdx)[1] <= i) {
+                String raw = q.substring(yearTokenSpans.get(yearTokenIdx)[0],
+                        yearTokenSpans.get(yearTokenIdx)[1] - 1);
+                lastYear = raw.length() == 2 ? "20" + raw : raw;
+                yearTokenIdx++;
+            }
+            nearestYearAt[i] = lastYear;
+        }
+
         // 共享后缀列举先跑 ("10、11月版" → 10月+11月两个版本), 否则前段裸数字漏收;
         // 末段与 EXPLICIT_VERSION 归一产物相同, Set 去重指纹不变
         List<int[]> sharedTimeSpans = new ArrayList<>();
         Matcher sharedMatcher = SHARED_SUFFIX_VERSION.matcher(q);
         while (sharedMatcher.find()) {
-            String y = yearOf(sharedMatcher, currentYear);
+            String y = yearOfInherit(sharedMatcher, currentYear, nearestYearAt);
             versions.add(y + "年" + sharedMatcher.group(2) + "月份版本");
             for (String part : sharedMatcher.group(3).split("[、，,和与]\\s*")) {
                 if (!part.isBlank()) {
@@ -1250,7 +1311,7 @@ public class DimensionStateManager {
         // span 并入共享屏蔽集，防 EXPLICIT_VERSION 从尾段重复收值
         Matcher rangeVersionMatcher = RANGE_VERSION.matcher(maskSpanUnion(q, dateSpans));
         while (rangeVersionMatcher.find()) {
-            String y = yearOf(rangeVersionMatcher, currentYear);
+            String y = yearOfInherit(rangeVersionMatcher, currentYear, nearestYearAt);
             addRangeValues(rangeVersionMatcher, y, "月份版本", 12, versions);
             sharedTimeSpans.add(new int[] {rangeVersionMatcher.start(), rangeVersionMatcher.end()});
         }
@@ -1259,8 +1320,34 @@ public class DimensionStateManager {
         // 单数正则之前；span 并入共享屏蔽集，防 EXPLICIT_VERSION 从两端重复收值
         Matcher rangeMonthMatcher = RANGE_VERSION_MONTH.matcher(maskSpanUnion(q, dateSpans));
         while (rangeMonthMatcher.find()) {
-            addRangeMonthValues(rangeMonthMatcher, currentYear, versions);
+            addRangeMonthValues(rangeMonthMatcher, currentYear, nearestYearAt, versions);
             sharedTimeSpans.add(new int[] {rangeMonthMatcher.start(), rangeMonthMatcher.end()});
+        }
+
+        // 两端带"版"/"从…开始到"区间（时间识别批量缺陷修复方案.md §5）：跑在
+        // RANGE_VERSION_MONTH 之后（其 span 已屏蔽，跨年两端带年形态不会到这），
+        // span 并入共享屏蔽集防单数正则重复收端点。两端年份都显式且不同 → 跨年
+        // 不自动推导（11/04 拍板），弃收不屏蔽，端点由单数正则各带年收。
+        Matcher bookendMatcher =
+                RANGE_VERSION_BOOKEND.matcher(maskSpanUnion(q, dateSpans, sharedTimeSpans));
+        while (bookendMatcher.find()) {
+            String y1 = yearOfInherit(bookendMatcher, currentYear, nearestYearAt);
+            String y2Raw = bookendMatcher.group(3);
+            if (y2Raw != null && !y2Raw.isBlank()) {
+                String y2 = y2Raw.length() == 2 ? "20" + y2Raw : y2Raw;
+                if (!y2.equals(y1)) {
+                    continue;
+                }
+            }
+            int m1 = Integer.parseInt(bookendMatcher.group(2));
+            int m2 = Integer.parseInt(bookendMatcher.group(4));
+            if (m1 < 1 || m1 > 12 || m2 < 1 || m2 > 12 || m1 > m2) {
+                continue;
+            }
+            for (int i = m1; i <= m2; i++) {
+                versions.add(y1 + "年" + i + "月份版本");
+            }
+            sharedTimeSpans.add(new int[] {bookendMatcher.start(), bookendMatcher.end()});
         }
 
         // 共享 span + 日期 span 屏蔽后再跑单数正则: 显式年份≠当前年时, 末段会被单数正则按
@@ -1269,13 +1356,13 @@ public class DimensionStateManager {
 
         Matcher versionMatcher = EXPLICIT_VERSION.matcher(qTime);
         while (versionMatcher.find()) {
-            String y = yearOf(versionMatcher, currentYear);
+            String y = yearOfInherit(versionMatcher, currentYear, nearestYearAt);
             versions.add(y + "年" + versionMatcher.group(2) + "月份版本");
         }
 
         Matcher sharedQuarterMatcher = SHARED_SUFFIX_QUARTER.matcher(q);
         while (sharedQuarterMatcher.find()) {
-            String y = yearOf(sharedQuarterMatcher, currentYear);
+            String y = yearOfInherit(sharedQuarterMatcher, currentYear, nearestYearAt);
             quarters.add(y + "年" + sharedQuarterMatcher.group(2) + "季度");
             for (String part : sharedQuarterMatcher.group(3).split("[、，,和与]\\s*")) {
                 if (!part.isBlank()) {
@@ -1289,7 +1376,7 @@ public class DimensionStateManager {
         // 与共享列举并存（"1-3季度和5季度" → 区间展开 + 单数并存）
         Matcher rangeQuarterMatcher = RANGE_QUARTER.matcher(q);
         while (rangeQuarterMatcher.find()) {
-            String y = yearOf(rangeQuarterMatcher, currentYear);
+            String y = yearOfInherit(rangeQuarterMatcher, currentYear, nearestYearAt);
             addRangeValues(rangeQuarterMatcher, y, "季度", 4, quarters);
             sharedTimeSpans.add(new int[] {rangeQuarterMatcher.start(), rangeQuarterMatcher.end()});
         }
@@ -1299,7 +1386,7 @@ public class DimensionStateManager {
 
         Matcher quarterMatcher = EXPLICIT_QUARTER.matcher(qTime);
         while (quarterMatcher.find()) {
-            String y = yearOf(quarterMatcher, currentYear);
+            String y = yearOfInherit(quarterMatcher, currentYear, nearestYearAt);
             quarters.add(y + "年" + quarterMatcher.group(2) + "季度");
         }
 
@@ -1307,7 +1394,7 @@ public class DimensionStateManager {
         // （MONTH 已有 (?!延后) 守卫，此处顺序仅保证延后版写法优先归一）
         Matcher delayedMatcher = DELAYED_VERSION.matcher(q);
         while (delayedMatcher.find()) {
-            String y = yearOf(delayedMatcher, currentYear);
+            String y = yearOfInherit(delayedMatcher, currentYear, nearestYearAt);
             versions.add(y + "年" + delayedMatcher.group(2) + "月延后版");
         }
 
@@ -1323,7 +1410,7 @@ public class DimensionStateManager {
         while (cnMonthMatcher.find()) {
             Integer m = cnMonthToNumber(cnMonthMatcher.group(2));
             if (m != null) {
-                String y = yearOf(cnMonthMatcher, currentYear);
+                String y = yearOfInherit(cnMonthMatcher, currentYear, nearestYearAt);
                 versions.add(y + "年" + m + "月份版本");
             }
         }
@@ -1333,7 +1420,7 @@ public class DimensionStateManager {
         // 按 "无年份→补当前年" 重复收末段
         Matcher monthMatcher = EXPLICIT_MONTH.matcher(qTime);
         while (monthMatcher.find()) {
-            String y = yearOf(monthMatcher, currentYear);
+            String y = yearOfInherit(monthMatcher, currentYear, nearestYearAt);
             versions.add(y + "年" + monthMatcher.group(2) + "月份版本");
         }
 
@@ -1348,15 +1435,17 @@ public class DimensionStateManager {
         // 执行期经 VersionPlanAnchorResolver monthVersions(year,1,12) 展开该年 12 个月版本）
         Matcher annualMatcher = ANNUAL_YEAR.matcher(q);
         while (annualMatcher.find()) {
-            versions.add("YEAR_V@" + yearOf(annualMatcher, currentYear));
+            versions.add("YEAR_V@" + yearOfInherit(annualMatcher, currentYear, nearestYearAt));
         }
 
         // Quarter aliases: "一季度"~"四季度" — normalise so user shorthand maps to the same
         // fingerprint as "2026年1季度". Without this, "一季度 杭一部" and "1季度 杭一部" are different
         // candidates and the auto-synth counter never accumulates. 裸 "Q1"~"Q4" 不再算季度 (QI卡口撞词)。
+        // 带年份前缀走前缀年，无前缀走年份继承轨（时间识别批量缺陷修复方案.md §4），
+        // 全句无年份 token 才落当前年
         Matcher aliasMatcher = EXPLICIT_QUARTER_ALIAS.matcher(q);
         while (aliasMatcher.find()) {
-            String qNum = switch (aliasMatcher.group(1)) {
+            String qNum = switch (aliasMatcher.group(2)) {
                 case "一" -> "1";
                 case "二" -> "2";
                 case "三" -> "3";
@@ -1364,7 +1453,7 @@ public class DimensionStateManager {
                 default -> null;
             };
             if (qNum != null) {
-                quarters.add(currentYear + "年" + qNum + "季度");
+                quarters.add(yearOfInherit(aliasMatcher, currentYear, nearestYearAt) + "年" + qNum + "季度");
             }
         }
 
@@ -1373,6 +1462,22 @@ public class DimensionStateManager {
         if (vocab != null) {
             versions.addAll(vocab.versionValues());
             quarters.addAll(vocab.quarterValues());
+        }
+
+        // 季度×版本量词收窄（时间识别批量缺陷修复方案.md §2 拍板②直接修）：
+        // "26年4季度各版本" 的量词语义是"该季度内的各版本"而非全年——无限定量词锚点与
+        // 显式季度共存时按季度展开月份版本并移除锚点（否则执行期 YEAR_V 落当前年展开全年
+        // 12 版，季度又被 VERSION>QUARTER 压制丢弃）。10/21"版本/季度互不换算"拍板不破：
+        // 只提季度不含量词时仍不换算；@yyyy 限定锚点（"26年各版本"）也不触发。
+        if (vocab != null && !vocab.quantifierAnchors().isEmpty() && !quarters.isEmpty()) {
+            // THIS_Q 等非标准季度锚点展开为空，此时不剥量词锚点（"当季各版本"语义不丢）
+            List<String> quarterMonths = quarters.stream()
+                    .flatMap(qr -> VersionPlanAnchorResolver.quarterToMonthVersions(qr).stream())
+                    .toList();
+            if (!quarterMonths.isEmpty()) {
+                versions.removeAll(vocab.quantifierAnchors());
+                versions.addAll(quarterMonths);
+            }
         }
 
         if (!versions.isEmpty()) {
@@ -1551,8 +1656,9 @@ public class DimensionStateManager {
     /** 两侧带月闭区间跨年展开（年月区间方案 §2.2）："2026年6月到2026年12月" → 7 个版本。
      *  第二端年份缺省继承第一端（非当前年）；月份越界/倒序/同月弃收（与 addRangeValues
      *  start>end 弃收口径一致）；展开跨度 >24 个月整段弃收防病态输入撑爆 params。 */
-    private static void addRangeMonthValues(Matcher m, String currentYear, Set<String> out) {
-        String y1 = yearOf(m, currentYear);
+    private static void addRangeMonthValues(
+            Matcher m, String currentYear, String[] nearestYearAt, Set<String> out) {
+        String y1 = yearOfInherit(m, currentYear, nearestYearAt);
         int m1 = Integer.parseInt(m.group(2));
         String y2Raw = m.group(3);
         String y2 = y2Raw == null || y2Raw.isBlank() ? y1
@@ -1604,17 +1710,23 @@ public class DimensionStateManager {
         return "YEAR_V".equals(value) || value != null && value.matches("HALF_V:[12]");
     }
 
-    /** 内置键词表命中集（各 Set 均非 null，可为空）。 */
+    /** 内置键词表命中集（各 Set 均非 null，可为空）。quantifierAnchors 仅收无限定量词锚点
+     *  （各版本/每个版本等，时间识别批量缺陷修复方案.md §2），供季度×量词收窄判定。 */
     record BuiltinVocabHits(
-            Set<String> versionValues, Set<String> quarterValues, Set<String> deptValues) {
+            Set<String> versionValues, Set<String> quarterValues, Set<String> deptValues,
+            Set<String> quantifierAnchors) {
 
         static final BuiltinVocabHits EMPTY =
-                new BuiltinVocabHits(Set.of(), Set.of(), Set.of());
+                new BuiltinVocabHits(Set.of(), Set.of(), Set.of(), Set.of());
 
         boolean isEmpty() {
             return versionValues.isEmpty() && quarterValues.isEmpty() && deptValues.isEmpty();
         }
     }
+
+    /** 季度×量词收窄触发的版本量词别名（§2 拍板④）：裸"每月/各月/今年以来/全年"不触发。 */
+    private static final Set<String> QUANTIFIER_VERSION_ALIASES =
+            Set.of("各版本", "每个版本", "各月度版本", "每个月度版本", "各个月度版本");
 
     /**
      * 扫描 dimension_key_config 白名单内置键的词表行：问题 contains alias 即收集 value
@@ -1639,6 +1751,7 @@ public class DimensionStateManager {
         Set<String> versions = new LinkedHashSet<>();
         Set<String> quarters = new LinkedHashSet<>();
         Set<String> depts = new LinkedHashSet<>();
+        Set<String> quantifiers = new LinkedHashSet<>();
         for (DimensionKeyConfig row : rows) {
             if (!VOCAB_MERGE_KEYS.contains(row.key()) || row.aliases().isEmpty()) {
                 continue;
@@ -1668,7 +1781,14 @@ public class DimensionStateManager {
                             }
                         }
                         switch (row.key()) {
-                            case "versionPlan" -> versions.add(value);
+                            case "versionPlan" -> {
+                                versions.add(value);
+                                // 无限定（无 @yyyy）量词锚点单记，供季度×量词收窄（§2）
+                                if (!value.contains("@")
+                                        && QUANTIFIER_VERSION_ALIASES.contains(alias.alias())) {
+                                    quantifiers.add(value);
+                                }
+                            }
                             case "vestQuarter" -> quarters.add(alias.value());
                             case "deptName" -> depts.add(alias.value());
                             default -> { }
@@ -1678,7 +1798,7 @@ public class DimensionStateManager {
                 }
             }
         }
-        return new BuiltinVocabHits(versions, quarters, depts);
+        return new BuiltinVocabHits(versions, quarters, depts, quantifiers);
     }
 
     /** 中文数字月 → 1~12；超界/无法解析返回 null（整段跳过）。"十一"=11、"二十"=20(拒绝)。 */

@@ -49,10 +49,11 @@ class DimensionKeyConfigRepositoryTest {
         assertTrue(ddl.getAllValues().get(1).contains("CREATE TABLE IF NOT EXISTS dimension_key_config"));
         verify(seedPs, times(12)).addBatch();
         ArgumentCaptor<String> key = ArgumentCaptor.forClass(String.class);
-        // setString(1, ...) 共 23 次: 12 内置键 seed + timeRange 探测 + 补种 INSERT
+        // setString(1, ...) 共 24 次: 12 内置键 seed + timeRange 探测 + 补种 INSERT
         // + 白名单内置键 (versionPlan/vestQuarter/deptName) 词表 seed 探测 ×3
         // + regex seed 探测 (deptName/groupName/appName/productLine/perNo/perRole) ×6
-        verify(seedPs, times(23)).setString(org.mockito.ArgumentMatchers.eq(1), key.capture());
+        // + synonym 定向补种探测 (versionPlan) ×1
+        verify(seedPs, times(24)).setString(org.mockito.ArgumentMatchers.eq(1), key.capture());
         assertTrue(key.getAllValues().contains("versionPlan"));
         assertTrue(key.getAllValues().contains("subItemNo"));
         assertTrue(key.getAllValues().contains("projectNo"));
@@ -81,9 +82,10 @@ class DimensionKeyConfigRepositoryTest {
         new DimensionKeyConfigRepository(dataSource, new ObjectMapper(), 0L).findAllForAdmin();
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-        // 23 次 setString(1): 12 内置键补种 INSERT (存量表全缺) + timeRange 探测 + 补种 INSERT
+        // 24 次 setString(1): 12 内置键补种 INSERT (存量表全缺) + timeRange 探测 + 补种 INSERT
         // + 3 个白名单内置键词表探测 + 6 个 regex seed 探测 (均 rs.next()=false → 行不存在跳过)
-        verify(ps, times(23)).setString(org.mockito.ArgumentMatchers.eq(1), sql.capture());
+        // + synonym 定向补种探测 (versionPlan) ×1
+        verify(ps, times(24)).setString(org.mockito.ArgumentMatchers.eq(1), sql.capture());
         assertEquals("versionPlan", sql.getAllValues().get(0));
         assertEquals("subItemNo", sql.getAllValues().get(7));
         assertEquals("projectNo", sql.getAllValues().get(8));
@@ -265,6 +267,54 @@ class DimensionKeyConfigRepositoryTest {
         assertEquals("[{\"alias\":\"Q1卡口\",\"value\":\"Q1\"}]", json.getAllValues().get(0));
         assertEquals("[{\"alias\":\"移动展业组\",\"value\":\"移动展业组\"},"
                 + "{\"alias\":\"我\",\"value\":\"block\",\"type\":\"regex\"}]", json.getAllValues().get(1));
+    }
+
+    @Test
+    void synonymAppendSeedAddsMissingAliasToExistingRow() throws Exception {
+        DataSource dataSource = mock(DataSource.class);
+        Connection connection = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(dataSource.getConnection()).thenReturn(connection);
+        when(connection.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true);
+        when(rs.getString(1)).thenReturn("[{\"alias\":\"各版本\",\"value\":\"YEAR_V\"}]");
+
+        java.lang.reflect.Method m = DimensionKeyConfigRepository.class
+                .getDeclaredMethod("ensureSynonymAppendSeeds", Connection.class);
+        m.setAccessible(true);
+        m.invoke(new DimensionKeyConfigRepository(dataSource, new ObjectMapper(), 0L), connection);
+
+        ArgumentCaptor<String> json = ArgumentCaptor.forClass(String.class);
+        // setString(1, ...): SELECT 探测 1 次 + UPDATE 序列化 JSON 1 次
+        verify(ps, times(2)).setString(org.mockito.ArgumentMatchers.eq(1), json.capture());
+        assertTrue(json.getAllValues().get(1).contains("每个版本"));
+        assertTrue(json.getAllValues().get(1).contains("各版本")); // 既有条目保序不动
+        verify(ps).setString(org.mockito.ArgumentMatchers.eq(2), anyString());
+    }
+
+    @Test
+    void synonymAppendSeedSkipsWhenAliasAlreadyPresent() throws Exception {
+        DataSource dataSource = mock(DataSource.class);
+        Connection connection = mock(Connection.class);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        ResultSet rs = mock(ResultSet.class);
+        when(dataSource.getConnection()).thenReturn(connection);
+        when(connection.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true);
+        when(rs.getString(1)).thenReturn(
+                "[{\"alias\":\"各版本\",\"value\":\"YEAR_V\"},{\"alias\":\"每个版本\",\"value\":\"YEAR_V\"}]");
+
+        java.lang.reflect.Method m = DimensionKeyConfigRepository.class
+                .getDeclaredMethod("ensureSynonymAppendSeeds", Connection.class);
+        m.setAccessible(true);
+        m.invoke(new DimensionKeyConfigRepository(dataSource, new ObjectMapper(), 0L), connection);
+
+        // 仅 SELECT 探测 setString(1,key)，无 UPDATE（UPDATE 才有 setString(2,key)）
+        verify(ps, org.mockito.Mockito.never())
+                .setString(org.mockito.ArgumentMatchers.eq(2), anyString());
     }
 
     private static void markSchemaReady(DimensionKeyConfigRepository repository) throws Exception {

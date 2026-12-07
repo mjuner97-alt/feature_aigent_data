@@ -112,6 +112,8 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     private volatile com.agentscopea2a.v2.probe.DirectProbeExecutor directProbeExecutor;
     /** 1A-6 Probe 证据暂存 (Probe 轮 put, EvidenceInjectionHook 读, 轮末 clear); optional 注入。 */
     private volatile com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore;
+    /** 满足度判定器 (docs/202612 方案 §4, PROBE_SUCCESS 轮渲染后裁决); flag OFF 不装配。 */
+    private volatile com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge;
 
     /** tool_call_start 事件的 toolInput JSON 序列化用; ObjectMapper 读写线程安全。 */
     private static final com.fasterxml.jackson.databind.ObjectMapper EVENT_JSON =
@@ -162,6 +164,12 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setProbeEvidenceStore(com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore) {
         this.probeEvidenceStore = probeEvidenceStore;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setProbeSatisfactionJudge(
+            com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge) {
+        this.probeSatisfactionJudge = probeSatisfactionJudge;
     }
 
     /**
@@ -621,21 +629,85 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                     : directProbeExecutor.probe(plans);
             renderProbeOutcome(ctx, outcome);
             stashProbeEvidence(ctx, routed == null ? null : routed.decision(), question, outcome, plans);
+            // 满足度判定终局化（docs/202612/残留门Probe满足度判定终局化方案.md §4/§5）：
+            // 仅 PROBE_SUCCESS 触发；SATISFIED 复用直执收尾直接终局不落 Agent（J-1，
+            // 不 recordResult，ISO-1/ISO-5 维持）；PARTIAL 注入未覆盖指标清单让 Agent
+            // 仅补缺口（指令层收窄）；UNSURE/判定缺失落现状。
+            if (probeSatisfactionJudge != null
+                    && outcome.state() == com.agentscopea2a.v2.probe.ProbeState.PROBE_SUCCESS) {
+                com.agentscopea2a.v2.probe.JudgeResult judge = probeSatisfactionJudge.judge(
+                        question, outcome, routed == null ? null : routed.decision(), plans);
+                if (judge.verdict() == com.agentscopea2a.v2.probe.JudgeVerdict.SATISFIED) {
+                    finalizeProbeSatisfied(ctx, strategy);
+                    return;
+                }
+                restashProbeEvidenceWithJudge(ctx, routed == null ? null : routed.decision(),
+                        question, outcome, plans, judge);
+            }
             strategy.sendThink(ctx, ThinkPayload.progress(
                     "以上为只读探测结果，接下来交给分析智能体补充完整结论…"));
         } catch (Exception e) {
             // PR-2/ISO-8: Probe 失败不阻断 Agent 链路, 降级为纯 Agent 轮
             log.error("Probe round failed, degrading to pure agent: sessionId={}",
                     ctx.conversationId, e);
+        }
+        try {
+            if (ctx.hasSentExecuting.get()) {
+                strategy.sendThink(ctx, ThinkPayload.done("分析智能体"));
+            }
+        } catch (Exception e) {
+            log.warn("Probe think-done 发送失败: sessionId={}", ctx.conversationId, e);
+        }
+        launchAgentStream(ctx, strategy, userMsg, runtimeCtx, inFlight);
+    }
+
+    /**
+     * SATISFIED 终局收尾（方案 §5.1，runDirectExecution :954-1000 同款语义）：
+     * think done → done 终态事件（resultAll = 探测段全文，前端整段替换）→ trace 成功
+     * → emitter.complete()（onCompletion 触发幂等 cleanup，clearProbeEvidence 走既有
+     * 单轮生命周期）。不 recordResult（§3.3 拍板，ISO-1/ISO-5 维持）。
+     */
+    private void finalizeProbeSatisfied(StreamContext ctx, ResponseStrategy strategy) {
+        try {
+            if (ctx.hasSentExecuting.get()) {
+                strategy.sendThink(ctx, ThinkPayload.done("分析智能体"));
+            }
+            strategy.sendText(ctx, TextPayload.chunk(
+                    ctx.answerContent.toString().stripLeading(), true));
+            if (ctx.traceCtx != null) {
+                ctx.traceCtx.markSuccess();
+            }
+        } catch (Exception e) {
+            log.error("Probe satisfied finalization send failed: sessionId={}", ctx.conversationId, e);
         } finally {
             try {
-                if (ctx.hasSentExecuting.get()) {
-                    strategy.sendThink(ctx, ThinkPayload.done("分析智能体"));
-                }
+                ctx.emitter.complete();
             } catch (Exception e) {
-                log.warn("Probe think-done 发送失败: sessionId={}", ctx.conversationId, e);
+                log.warn("emitter.complete() 失败: sessionId={}", ctx.conversationId, e);
             }
-            launchAgentStream(ctx, strategy, userMsg, runtimeCtx, inFlight);
+        }
+    }
+
+    /** 判定完成后回写证据束（PARTIAL/UNSURE 落 Agent 时 EvidenceInjectionHook 读到判定段）。 */
+    private void restashProbeEvidenceWithJudge(StreamContext ctx,
+                                               com.agentscopea2a.v2.router.RouterDecision decision,
+                                               String question,
+                                               com.agentscopea2a.v2.probe.ProbeOutcome outcome,
+                                               java.util.List<DirectSkillExecutor.DirectExecutionPlan> plans,
+                                               com.agentscopea2a.v2.probe.JudgeResult judge) {
+        if (probeEvidenceStore == null) {
+            return;
+        }
+        try {
+            com.agentscopea2a.v2.probe.ProbeEvidenceBundle bundle =
+                    com.agentscopea2a.v2.probe.ProbeEvidenceMapper.toBundle(outcome, question,
+                            ctx.conversationId, DirectSkillExecutor.PlanOrigin.NEW_REQUEST, plans);
+            probeEvidenceStore.put(ctx.userId, ctx.conversationId,
+                    com.agentscopea2a.v2.probe.AgentFallbackContext.of(decision, bundle, plans)
+                            .withJudge(judge));
+        } catch (Exception e) {
+            log.warn("Probe 判定回写失败 (降级为无判定段注入, 不阻塞): sessionId={}",
+                    ctx.conversationId, e);
         }
     }
 

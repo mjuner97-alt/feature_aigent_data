@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +44,19 @@ import java.util.stream.Collectors;
  * 全局关键词优先级（拍板⑧）由可选的 {@code prioritySupplier} 提供（表
  * {@code skill_keyword_priority}），空表 = 功能天然关闭。截断两档：榜首命中链完整
  * （或显式点名）截到 maxVisibleSkills，否则放宽到 fallbackVisibleSkills。
+ *
+ * <p><b>保底让位 + 组作用域优先级（2026/12/04 卡口计划误路由修复，docs/202612/
+ * 卡口计划问法误路由达标率skill分析与修复方案.md F1/F2，拍板①方案A+②同落）</b>，
+ * 由 {@code fallbackYieldEnabled} 单开关门控（默认 false = 两条均为现状行为）：
+ * <ul>
+ *   <li><b>F1 池级让位</b>：层级轨候选中存在任一「真命中」候选（每个配置了的下层都有
+ *       span 外真命中）时，纯保底注入候选（L2/L3 命中全部来自保留字注入）不入池——
+ *       组内有专 skill 接得住时轮不到兜底；全池皆保底注入时兜底照常顶上。</li>
+ *   <li><b>F2 组作用域优先级</b>：优先级位次索引按 L1 分组隔离（key = 组|层|词），
+ *       候选的组归属 = 其配置的全部 L1 词命中行表 L1 格拆词后的组集合。修跨组同名词
+ *       （尤其保留字「保底」）污染位次的泄漏；候选不属于任何已配置组 = 无优先级（MAX）。
+ *       数据源为行表原始行（{@code skill_keyword_line}），L1 仍无优先级（不进位次索引）。</li>
+ * </ul>
  */
 public class SkillCandidateSelector {
 
@@ -63,6 +78,16 @@ public class SkillCandidateSelector {
      * 词条命中落在实体 span 内 = 假主题信号不计分；null = 屏蔽关闭（行为同 2026/10/28 前）。
      */
     private final DimensionSpanScanner spanScanner;
+    /**
+     * 行表原始行来源（F2 组作用域索引用，docs/202612 卡口误路由方案 F2）；null = 退回
+     * {@code prioritySupplier} 全局索引。仅 fallbackYieldEnabled=true 时消费。
+     */
+    private final Supplier<List<SkillKeywordPriorityLine>> lineSupplier;
+    /**
+     * 保底让位开关（2026/12/04 拍板③）：false = F1 池级让位与 F2 组作用域索引均关闭，
+     * 行为与本修复前逐字节一致。
+     */
+    private final boolean fallbackYieldEnabled;
 
     public SkillCandidateSelector(int maxVisibleSkills, int fallbackVisibleSkills) {
         this(maxVisibleSkills, fallbackVisibleSkills, null, null);
@@ -76,10 +101,28 @@ public class SkillCandidateSelector {
     public SkillCandidateSelector(int maxVisibleSkills, int fallbackVisibleSkills,
                                   Supplier<List<SkillKeywordPriority>> prioritySupplier,
                                   DimensionSpanScanner spanScanner) {
+        this(maxVisibleSkills, fallbackVisibleSkills, prioritySupplier, spanScanner, null, false);
+    }
+
+    /** F1/F2 修复构造器（2026/12/04）：行表原始行来源 + 保底让位开关。 */
+    public SkillCandidateSelector(int maxVisibleSkills, int fallbackVisibleSkills,
+                                  Supplier<List<SkillKeywordPriorityLine>> lineSupplier,
+                                  DimensionSpanScanner spanScanner,
+                                  boolean fallbackYieldEnabled) {
+        this(maxVisibleSkills, fallbackVisibleSkills, null, spanScanner, lineSupplier, fallbackYieldEnabled);
+    }
+
+    private SkillCandidateSelector(int maxVisibleSkills, int fallbackVisibleSkills,
+                                   Supplier<List<SkillKeywordPriority>> prioritySupplier,
+                                   DimensionSpanScanner spanScanner,
+                                   Supplier<List<SkillKeywordPriorityLine>> lineSupplier,
+                                   boolean fallbackYieldEnabled) {
         this.maxVisibleSkills = Math.max(1, maxVisibleSkills);
         this.fallbackVisibleSkills = Math.max(this.maxVisibleSkills, fallbackVisibleSkills);
         this.prioritySupplier = prioritySupplier;
         this.spanScanner = spanScanner;
+        this.lineSupplier = lineSupplier;
+        this.fallbackYieldEnabled = fallbackYieldEnabled;
     }
 
     public SkillCandidateSelection select(List<AgentSkill> allSkills,
@@ -109,7 +152,7 @@ public class SkillCandidateSelector {
         String normalizedQuestion = normalize(question);
         // 维度实体 span 屏蔽（§4）：一次扫描全池共用；scanner 缺席/空 span = 关闭
         List<int[]> entitySpans = spanScanner == null ? List.of() : spanScanner.scan(normalizedQuestion);
-        Map<String, Integer> priorityIndex = buildPriorityIndex();
+        KeywordPriorityIndex priorityIndex = buildPriorityIndex();
 
         // ── 分流: 显式点名 / 层级轨 (AND 判定) / 存量轨 (三层全空) ────────────────
         // domain 点名 (2026/10/28 方案, 2026/10/29 收紧): 问题命中任一 domain_tags →
@@ -121,17 +164,28 @@ public class SkillCandidateSelector {
         List<Candidate> explicitPool = new ArrayList<>();
         List<Candidate> levelPool = new ArrayList<>();
         List<Candidate> restPool = new ArrayList<>();
+        // F1 池级让位（拍板①方案A）: 开关开启时层级轨先全量收集, 存在真命中候选则
+        // 剔除纯保底注入候选后再入池; 开关关闭 = 逐个直入 levelPool（现状行为）。
+        List<Candidate> levelQualified = new ArrayList<>();
         for (SkillRoutingMetadata entry : metadata) {
             if (!entry.active() || (nameFilter != null && !nameFilter.test(entry.skillName()))) {
                 continue;
             }
             if (contains(normalizedQuestion, entry.skillName())) {
-                explicitPool.add(new Candidate(entry, true, 0, List.of(), List.of(), List.of()));
+                explicitPool.add(new Candidate(entry, true, 0, List.of(), List.of(), List.of(), false));
                 continue;
             }
             List<String> l1Terms = matchedTermsIn(normalizedQuestion, entry.level1Keywords(), entitySpans);
             List<String> l2Terms = matchedTermsIn(normalizedQuestion, entry.level2Keywords(), entitySpans);
             List<String> l3Terms = matchedTermsIn(normalizedQuestion, entry.level3Keywords(), entitySpans);
+            // F1: 注入前的真实命中空判（injectFallbackHits 会原地改写 l2/l3 列表）。
+            // 纯保底候选（拍板①方案A口径）= 配置了下层词且 L2/L3 全部零真命中（入池全靠保留字注入）。
+            boolean l2RealEmpty = l2Terms.isEmpty();
+            boolean l3RealEmpty = l3Terms.isEmpty();
+            boolean hasLowerConfig = !entry.level2Keywords().isEmpty() || !entry.level3Keywords().isEmpty();
+            boolean fallbackDependent = hasLowerConfig
+                    && (entry.level2Keywords().isEmpty() || l2RealEmpty)
+                    && (entry.level3Keywords().isEmpty() || l3RealEmpty);
             injectFallbackHits(entry, l1Terms, l2Terms, l3Terms);
             boolean hasLevelConfig = !entry.level1Keywords().isEmpty() || !entry.level2Keywords().isEmpty()
                     || !entry.level3Keywords().isEmpty();
@@ -143,15 +197,25 @@ public class SkillCandidateSelector {
                         && (entry.level2Keywords().isEmpty() || !l2Terms.isEmpty())
                         && (entry.level3Keywords().isEmpty() || !l3Terms.isEmpty())
                         && (!domainActive || hasAnyDomain(entry.domainTags(), requestedDomains))) {
-                    levelPool.add(new Candidate(entry, false,
+                    levelQualified.add(new Candidate(entry, false,
                             matchedTerms(normalizedQuestion, entry.keywords(), entitySpans),
-                            l1Terms, l2Terms, l3Terms));
+                            l1Terms, l2Terms, l3Terms, fallbackDependent));
                 }
                 continue;
             }
             restPool.add(new Candidate(entry, false,
                     matchedTerms(normalizedQuestion, entry.keywords(), entitySpans),
-                    l1Terms, l2Terms, l3Terms));
+                    l1Terms, l2Terms, l3Terms, false));
+        }
+        // F1 池级让位: 有真命中候选在场时纯保底注入候选出局 (docs/202612 卡口误路由方案 F1 方案A)。
+        boolean fallbackYield = fallbackYieldEnabled && levelQualified.stream().anyMatch(c -> !c.fallbackDependent());
+        for (Candidate c : levelQualified) {
+            if (fallbackYield && c.fallbackDependent()) {
+                log.info("SkillCandidateSelector: fallback-injected candidate {} yields to real-hit candidates",
+                        c.entry().skillName());
+                continue;
+            }
+            levelPool.add(c);
         }
         if (explicitPool.isEmpty() && levelPool.isEmpty() && restPool.isEmpty()) {
             return new SkillCandidateSelection(List.of(), false, false, false);
@@ -334,14 +398,27 @@ public class SkillCandidateSelector {
         return false;
     }
 
-    // ── 全局关键词优先级 (拍板⑧) ────────────────────────────────────────────
+    // ── 全局关键词优先级 (拍板⑧; F2 组作用域见 docs/202612 卡口误路由方案) ─────────
 
-    /** level|keyword → 最小 sort_order (重复行取最优); 词未配置 → MAX_VALUE 排已配置词之后。 */
-    private Map<String, Integer> buildPriorityIndex() {
+    /**
+     * 优先级索引（F2, 2026/12/04）：fallbackYieldEnabled 时按 L1 分组作用域化——
+     * 位次 key = 组|层|词, 候选组归属 = 其配置 L1 词命中行表 L1 格拆词后的组集合;
+     * 组串来自行表 L1 格原文（skill 元数据 L1 串与组串不相等, 只能按词 join）。
+     * 关闭时沿用全局 key = 层|词 的拍板⑧行为。
+     */
+    private record KeywordPriorityIndex(Map<String, Integer> rankByKey,
+                                        Map<String, Set<String>> groupsByWord,
+                                        boolean groupScoped) {
+    }
+
+    private KeywordPriorityIndex buildPriorityIndex() {
+        if (fallbackYieldEnabled && lineSupplier != null) {
+            return buildGroupScopedIndex();
+        }
         Map<String, Integer> index = new HashMap<>();
         List<SkillKeywordPriority> rows = prioritySupplier == null ? List.of() : prioritySupplier.get();
         if (rows == null) {
-            return index;
+            return new KeywordPriorityIndex(index, Map.of(), false);
         }
         for (SkillKeywordPriority row : rows) {
             if (row == null || !row.valid()) {
@@ -350,15 +427,67 @@ public class SkillCandidateSelector {
             String key = row.level() + "|" + normalize(row.keyword());
             index.merge(key, row.sortOrder() == null ? Integer.MAX_VALUE : row.sortOrder(), Math::min);
         }
-        return index;
+        return new KeywordPriorityIndex(index, Map.of(), false);
     }
 
-    /** skill 在其最深命中层的最优命中词全局位次 (取各命中词位次最小者)。 */
-    private static int bestGlobalRank(Map<String, Integer> index, int depth, Candidate c) {
+    /** 组作用域索引（F2）：位次 = 组内行序（同 expand 口径, 按行序重推不读存储列）；L1 词只登记组归属不进位次。 */
+    private KeywordPriorityIndex buildGroupScopedIndex() {
+        Map<String, Integer> rankByKey = new HashMap<>();
+        Map<String, Set<String>> groupsByWord = new HashMap<>();
+        List<SkillKeywordPriorityLine> lines = lineSupplier.get();
+        if (lines == null) {
+            return new KeywordPriorityIndex(rankByKey, groupsByWord, true);
+        }
+        Map<String, Integer> nextOrderByGroup = new LinkedHashMap<>();
+        for (SkillKeywordPriorityLine line : lines) {
+            if (line == null) {
+                continue;
+            }
+            String group = normalize(line.level1Keywords());
+            int r = nextOrderByGroup.getOrDefault(group, 0);
+            nextOrderByGroup.put(group, r + 1);
+            for (String word : SkillKeywordPriorityRepository.splitWords(line.level2Keywords())) {
+                rankByKey.merge(group + "|2|" + normalize(word), r, Math::min);
+            }
+            for (String word : SkillKeywordPriorityRepository.splitWords(line.level3Keywords())) {
+                rankByKey.merge(group + "|3|" + normalize(word), r, Math::min);
+            }
+            for (String word : SkillKeywordPriorityRepository.splitWords(line.level1Keywords())) {
+                groupsByWord.computeIfAbsent(normalize(word), k -> new LinkedHashSet<>()).add(group);
+            }
+        }
+        return new KeywordPriorityIndex(rankByKey, groupsByWord, true);
+    }
+
+    /** skill 在其最深命中层的最优命中词位次（取各命中词位次最小者）。 */
+    private static int bestGlobalRank(KeywordPriorityIndex index, int depth, Candidate c) {
         List<String> terms = depth == 3 ? c.l3Terms() : depth == 2 ? c.l2Terms() : c.l1Terms();
+        if (index.groupScoped()) {
+            // F2: 候选组归属 = 配置 L1 词（全集, 与问题命中无关）命中的组集合; 无组 = 无优先级。
+            Set<String> groups = new HashSet<>();
+            for (String word : c.entry().level1Keywords()) {
+                Set<String> gs = index.groupsByWord().get(normalize(word));
+                if (gs != null) {
+                    groups.addAll(gs);
+                }
+            }
+            if (groups.isEmpty()) {
+                return Integer.MAX_VALUE;
+            }
+            int best = Integer.MAX_VALUE;
+            for (String term : terms) {
+                for (String group : groups) {
+                    Integer rank = index.rankByKey().get(group + "|" + depth + "|" + normalize(term));
+                    if (rank != null && rank < best) {
+                        best = rank;
+                    }
+                }
+            }
+            return best;
+        }
         int best = Integer.MAX_VALUE;
         for (String term : terms) {
-            Integer rank = index.get(depth + "|" + normalize(term));
+            Integer rank = index.rankByKey().get(depth + "|" + normalize(term));
             if (rank != null && rank < best) {
                 best = rank;
             }
@@ -503,5 +632,6 @@ public class SkillCandidateSelector {
                                boolean domainHit) {}
 
     private record Candidate(SkillRoutingMetadata entry, boolean explicit, int keywordHits,
-                             List<String> l1Terms, List<String> l2Terms, List<String> l3Terms) {}
+                             List<String> l1Terms, List<String> l2Terms, List<String> l3Terms,
+                             boolean fallbackDependent) {}
 }
