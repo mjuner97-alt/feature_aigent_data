@@ -698,6 +698,7 @@ onMounted(async () => {
             <PptFeedbackForm v-for="editor in feedbackEditors(item.id)"
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
+              :original-title="directory?.originalTitles?.[item.pageNo]"
               :draft="drafts.get(editor.key)" :saving="saving"
               :read-only="feedbackSlotReadOnly(item, editor.handler)"
               :save-per-handler="editor.handler.length > 0"

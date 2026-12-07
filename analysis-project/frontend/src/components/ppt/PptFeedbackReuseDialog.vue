@@ -10,12 +10,12 @@ import { feedbackPageTitle } from './feedbackPageTitle';
 import PptSlideViewer from './PptSlideViewer.vue';
 
 const props = defineProps<{
-  findingId: number; findingTitle: string; hasContent: boolean; applying: boolean; applyError: string;
+  findingId: number; originalTitle?: string; hasContent: boolean; applying: boolean; applyError: string;
 }>();
 const emit = defineEmits<{ close: []; use: [PptFeedbackReuseOption[]] }>();
 const options = ref<PptFeedbackReuseOption[]>([]);
 const selected = ref(new Map<string, PptFeedbackReuseOption>());
-const keyword = ref(props.findingTitle?.trim() ? feedbackPageTitle(props.findingTitle) : '');
+const keyword = ref(props.originalTitle?.trim() ? feedbackPageTitle(props.originalTitle) : '');
 const appliedKeyword = ref('');
 const preview = ref<PptFeedbackReuseOption['source']>();
 const loading = ref(true);
@@ -88,7 +88,7 @@ onBeforeUnmount(() => request?.abort());
     :close-on-click-modal="false" :close-on-press-escape="!confirming" @close="emit('close')">
     <form v-if="!unavailable" class="reuse-search" role="search" aria-label="搜索上一版反馈"
       @submit.prevent="search(keyword)">
-      <el-input v-model="keyword" :prefix-icon="Search" placeholder="按事项标题搜索" aria-label="搜索上一版反馈标题"
+      <el-input v-model="keyword" :prefix-icon="Search" placeholder="按 PPT 原页标题搜索" aria-label="搜索上一版反馈标题"
         clearable :disabled="applying" @clear="search('')" />
       <el-button native-type="submit" :disabled="applying">搜索</el-button>
     </form>
@@ -126,7 +126,7 @@ onBeforeUnmount(() => request?.abort());
               <span class="reuse-content">
                 <span class="reuse-source">
                   <span class="reuse-page">P{{ option.source.pageNo }}</span>
-                  <span>{{ feedbackPageTitle(option.source.originalTitle, option.source.title) }}</span>
+                  <span>{{ option.source.originalTitle?.trim() ? feedbackPageTitle(option.source.originalTitle) : '原始标题不可用' }}</span>
                 </span>
                 <span v-if="feedback.html" class="reuse-rich" v-html="feedback.html" />
                 <img v-for="name in feedback.files" :key="name" class="reuse-image"

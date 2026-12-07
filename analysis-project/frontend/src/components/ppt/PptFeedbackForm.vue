@@ -11,9 +11,10 @@ import { cleanFeedbackHtml, decodeFeedback, encodeFeedback, unpackFeedback, type
 import { deleteTablePart } from './feedbackTable';
 import PptFeedbackReuseDialog from './PptFeedbackReuseDialog.vue';
 const props = defineProps<{
-  finding: Pick<PptFinding, 'id' | 'title' | 'editable' | 'ownerUserId' | 'status'>;
+  finding: Pick<PptFinding, 'id' | 'editable' | 'ownerUserId' | 'status'>;
   handler: string;
   label: string;
+  originalTitle?: string;
   showAccount?: boolean;
   draft?: FeedbackDraft;
   saving: boolean;
@@ -569,7 +570,7 @@ function insertTable() {
         @click="emit('save', baseRevision)">保存</el-button>
       <slot v-else name="save-action" />
     </div>
-    <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :finding-title="finding.title" :has-content="reuseHasContent"
+    <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :original-title="originalTitle" :has-content="reuseHasContent"
       :applying="reuseApplying" :apply-error="reuseError" @close="closeReuse" @use="usePreviousFeedback" />
     <section v-if="showDetailLinks && details.length" class="detail-links">
       <h4 class="field-label">明细地址</h4>

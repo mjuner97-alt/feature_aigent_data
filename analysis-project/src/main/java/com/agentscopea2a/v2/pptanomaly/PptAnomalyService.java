@@ -1152,16 +1152,22 @@ public class PptAnomalyService {
 
     public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation) {}
 
+    /** 搜索上一稿同部门的反馈分栏，关键词匹配从原件读取的标题。 */
     public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
-        var rows = persistence.feedbackReuseCandidates(findingId, keyword == null ? null : keyword.strip(), null);
+        String query = keyword == null ? "" : keyword.strip().toLowerCase(Locale.ROOT);
+        var rows = persistence.feedbackReuseCandidates(findingId, "", null);
         if (rows.isEmpty()) return List.of();
         var originalTitles = originalSlideTitlesByPage(rows.get(0).versionId(),
                 rows.stream().map(PptAnomalyMapper.FeedbackReuseRow::pageNo).distinct().toList());
         var options = new ArrayList<FeedbackReuseOption>();
         for (var row : rows) {
+            String originalTitle = originalTitles.get(row.pageNo());
+            if (!query.isEmpty() && (originalTitle == null || !originalTitle.toLowerCase(Locale.ROOT).contains(query))) {
+                continue;
+            }
             var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
-                    row.title(), originalTitles.get(row.pageNo()), row.chapter(), row.department());
+                    row.title(), originalTitle, row.chapter(), row.department());
             addFeedbackReuseOptions(options, source, feedbackReuseExplanations(row));
         }
         return options;
