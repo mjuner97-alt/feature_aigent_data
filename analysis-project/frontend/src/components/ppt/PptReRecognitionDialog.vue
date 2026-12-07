@@ -71,7 +71,7 @@ onBeforeUnmount(() => request?.abort());
     </div>
     <div v-else class="confirmation">
       <h3>确认重新识别这份材料？</h3>
-      <p>将按当前规则重新识别，并更新本版本的事项清单。已有反馈会保留。</p>
+      <p>将按当前规则重新识别并更新本版本的自动识别事项。各部门手动新增的事项及已有反馈会保留。</p>
     </div>
     <template #footer>
       <div class="buttons">

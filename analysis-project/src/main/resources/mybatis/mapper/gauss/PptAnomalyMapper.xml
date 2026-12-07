@@ -312,6 +312,11 @@
                  THEN trim(CAST(${finding}.auto_departments AS JSON) -&gt;&gt; 0)
         END
     </sql>
+    <!-- 历史人工补建有时只保留了初始分派记录。 -->
+    <sql id="manualFindingCreation">
+        EXISTS (SELECT 1 FROM digital_qa_ppt_assignment_change c
+                WHERE c.finding_id=f.id AND c.assignment_revision=0 AND c.previous_department IS NULL)
+    </sql>
     <!-- 查询通知标题所需的版本信息和同批次同稿件类型上传历史。 -->
     <select id="noticeMaterial" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$NoticeMaterial">
         SELECT v.file_name, v.version_no, v.version_name,
@@ -860,7 +865,55 @@
         </choose>
         ORDER BY s.page_no, p.id
     </select>
-    <!-- 发布时已锁定两版。先按标题和部门配对，再双向消歧，不能用页码或关键词掩盖重名。 -->
+    <!-- 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 -->
+    <select id="manualFindingCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ManualFindingCarrySource">
+        WITH slide_titles AS (
+            SELECT s.id,s.version_id,s.page_no,
+                   <include refid="feedbackTitleKey"><property name="title" value="s.title"/></include> AS title_key
+            FROM digital_qa_ppt_slide s WHERE s.version_id IN (#{id},#{previous})
+        ), unique_slides AS (
+            SELECT id,version_id,page_no,title_key,
+                   COUNT(*) OVER (PARTITION BY version_id,title_key) AS title_count
+            FROM slide_titles WHERE length(title_key) &gt; 0
+        ), source_findings AS (
+            SELECT f.id,f.slide_id,f.assignment_revision,
+                   <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department
+            FROM digital_qa_ppt_finding f
+            WHERE f.version_id=#{previous} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+              AND (f.content_fingerprint LIKE 'manual:%' OR <include refid="manualFindingCreation"/>)
+        ), candidates AS (
+            SELECT f.id AS source_finding_id,new_page.page_no,f.department,f.assignment_revision,
+                   target.id AS target_finding_id,
+                   COUNT(*) OVER (PARTITION BY new_page.id,f.department) AS candidate_count
+            FROM source_findings f
+            JOIN unique_slides old_page ON old_page.id=f.slide_id AND old_page.version_id=#{previous} AND old_page.title_count=1
+            JOIN unique_slides new_page ON new_page.version_id=#{id} AND new_page.title_count=1
+                AND new_page.title_key=old_page.title_key
+            LEFT JOIN digital_qa_ppt_finding target ON target.version_id=#{id} AND target.slide_id=new_page.id
+                AND target.status NOT IN ('DELETED','NOT_MATCHED')
+                AND <include refid="feedbackDepartmentKey"><property name="finding" value="target"/></include> = f.department
+            WHERE length(f.department) &gt; 0
+        )
+        SELECT c.source_finding_id,c.page_no,c.department,c.target_finding_id,
+               note.id AS feedback_id,note.handler_feedback,note.explanation
+        FROM candidates c
+        LEFT JOIN digital_qa_ppt_finding_feedback note ON note.id=(
+            SELECT MAX(latest.id) FROM digital_qa_ppt_finding_feedback latest
+            WHERE latest.finding_id=c.source_finding_id AND latest.assignment_revision=c.assignment_revision
+        )
+        WHERE c.candidate_count=1
+        ORDER BY c.page_no,c.department
+    </select>
+
+    <!-- 新版沿用手工事项及名单。匹配到的自动事项合并在同一行。 -->
+    <update id="keepCarriedManualFinding">
+        UPDATE digital_qa_ppt_finding
+        SET status=#{status},version_relation='CONTINUED',content_fingerprint='manual:' || CAST(slide_id AS VARCHAR),
+            source_text=' ',anomaly_keyword=NULL,recognized_keywords=NULL,handler_override=NULL,owner_user_id=NULL
+        WHERE id=#{id}
+    </update>
+
+    <!-- 发布时已锁定两版。按标题和部门双向消歧。 -->
     <sql id="inheritFindingPairs">
         WITH inherit_findings AS (
             SELECT f.id, f.version_id, f.status, f.assignment_revision,
@@ -1211,6 +1264,9 @@
     <select id="lockVersion" resultType="string">
         SELECT status FROM digital_qa_ppt_material_version WHERE id=#{id} FOR UPDATE
     </select>
+    <select id="versionStatus" resultType="string">
+        SELECT status FROM digital_qa_ppt_material_version WHERE id=#{id}
+    </select>
 
     <!-- 判断同一批次是否存在更晚的已识别版本，上传中间态不参与比较。 -->
     <select id="isLatestAnalyzedVersion" resultType="boolean">
@@ -1248,7 +1304,10 @@
                (SELECT string_agg(c.previous_department,chr(31) ORDER BY c.id) FROM digital_qa_ppt_assignment_change c
                   WHERE c.finding_id=f.id AND c.assignment_revision &gt; 0 AND length(trim(c.previous_department)) &gt; 0
                     AND c.previous_department &lt;&gt; c.department) AS transferred_from,
-               f.recognition_revision
+               f.recognition_revision,
+               <!-- 初始分派无来源部门且修订号为零，兼容缺少人工指纹的历史新增事项。 -->
+               <include refid="manualFindingCreation"/> AS manual_creation,
+               f.recognized_keywords,f.handler_override
         FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
         WHERE f.version_id=#{id}
         ORDER BY s.page_no,f.id
@@ -1263,6 +1322,12 @@
     <update id="archiveReRecognitionFinding">
         UPDATE digital_qa_ppt_finding SET status='NOT_MATCHED',recognition_revision=recognition_revision+1
         WHERE id=#{id}
+    </update>
+
+    <!-- 恢复误移出的手工事项，只更新可见状态和识别修订。 -->
+    <update id="restoreManualFinding">
+        UPDATE digital_qa_ppt_finding SET status=#{status},recognition_revision=recognition_revision+1
+        WHERE id=#{id} AND status='NOT_MATCHED'
     </update>
 
     <!-- 原地更新命中内容。仅完整关键词相同时保留可跨版本使用的人工分派快照。 -->

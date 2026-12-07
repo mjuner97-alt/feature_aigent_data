@@ -759,25 +759,51 @@ public class PptAnomalyService {
         for (var row : persistence.findings(versionId)) departments.addAll(readList(row.departments()));
         people.selectAllDepartments().stream().map(String::strip).filter(department -> !department.isEmpty())
                 .forEach(departments::add);
+        return assignmentPages(versionId, includeOriginalTitles, List.copyOf(departments));
+    }
+
+    /** 部门成员新增事项时仅需查看页面，并锁定到其有权新增的反馈部门。 */
+    AssignmentOptions manualFindingOptions(long versionId, boolean includeOriginalTitles, String department, String editor) {
+        String target = assignmentDepartment(department);
+        requireManualFindingDepartment(target, editor);
+        requireAnalyzedForAssignment(persistence.versionStatus(versionId));
+        return assignmentPages(versionId, includeOriginalTitles, List.of(target));
+    }
+
+    private AssignmentOptions assignmentPages(long versionId, boolean includeOriginalTitles, List<String> departments) {
         var pages = persistence.pageAssignments(versionId);
         var originalTitles = includeOriginalTitles
                 ? originalSlideTitlesByPage(versionId, pages.stream().map(PptAnomalyMapper.PageAssignment::page).toList())
                 : Map.<Integer, String>of();
-        return new AssignmentOptions(pages, List.copyOf(departments), originalTitles);
+        return new AssignmentOptions(pages, departments, originalTitles);
+    }
+
+    private String assignmentDepartment(String department) {
+        if (department == null || department.isBlank() || department.length() > 255) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择反馈部门");
+        }
+        return department.strip();
+    }
+
+    private void requireManualFindingDepartment(String department, String editor) {
+        if (!isFeedbackManager(editor) && !inDepartment(List.of(department), editor)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只能为自己所属的部门新增事项");
+        }
+    }
+
+    private void requireAnalyzedForAssignment(String status) {
+        if (status == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
+        if (!"ANALYZED".equals(status)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成材料识别");
+        }
     }
 
     @Transactional(GaussConfig.TX_NAME)
     public void adjustAssignment(long versionId, Long findingId, int page, String department,
                                  List<String> handlers, List<String> expectedHandlers, String editor) {
-        var status = persistence.lockVersion(versionId);
-        if (status == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
-        if (!"ANALYZED".equals(status)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成材料识别");
-        }
-        if (department == null || department.isBlank() || department.length() > 255) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择反馈部门");
-        }
-        String target = department.strip();
+        String target = assignmentDepartment(department);
+        if (findingId == null) requireManualFindingDepartment(target, editor);
+        requireAnalyzedForAssignment(persistence.lockVersion(versionId));
         var selected = findingId == null && (handlers == null || handlers.isEmpty())
                 ? List.<String>of() : requireHandlers(handlers);
         var existing = findingId == null ? null : persistence.findingAssignment(versionId, findingId);
@@ -961,10 +987,40 @@ public class PptAnomalyService {
         return result;
     }
 
-    /** 先应用满足条件的人工分派，再按最终经办名单组装继承的反馈栏。 */
+    /** 先继承人工事项，再应用自动事项的人工分派和反馈。 */
     void inheritPreviousVersion(long versionId, long previous) {
+        carryManualFindings(versionId, previous);
         handlerInheritance.carry(versionId, previous);
         carryFeedback(versionId, previous);
+    }
+
+    /** 新旧页面唯一对应时沿用手工事项、经办人和已保存反馈。 */
+    private void carryManualFindings(long versionId, long previous) {
+        var sources = persistence.manualFindingCarrySources(versionId, previous);
+        if (sources.isEmpty()) return;
+        var sourceIds = sources.stream().map(PptAnomalyMapper.ManualFindingCarrySource::sourceFindingId)
+                .collect(java.util.stream.Collectors.toSet());
+        var handlers = new HashMap<Long, List<String>>();
+        for (var row : persistence.visibleFindingHandlers(previous, sourceIds)) {
+            handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
+        }
+        for (var source : sources) {
+            var selected = handlers.getOrDefault(source.sourceFindingId(), List.of());
+            long id;
+            if (source.targetFindingId() == null) {
+                id = persistence.createManualFinding(versionId, source.pageNo(), source.department(),
+                        write(List.of(source.department())));
+            } else {
+                id = source.targetFindingId();
+                persistence.deleteAssignmentHandlers(id);
+            }
+            persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
+            for (String handler : selected) persistence.addAssignmentHandler(id, handler);
+            if (source.feedbackId() != null && source.explanation() != null && !source.explanation().isEmpty()) {
+                var slots = feedbackLayout.slots(source.handlerFeedback(), source.explanation(), selected);
+                persistence.carryFeedback(id, source.feedbackId(), feedbackLayout.encode(slots));
+            }
+        }
     }
 
     /** 继承一对一匹配的上一已识别版本反馈，先还原来源顺序，再追加新增经办人。 */
@@ -1837,7 +1893,7 @@ public class PptAnomalyService {
         var matches = writer.recognize(persistence.reRecognitionSlides(versionId), configuredTitleHandlers(versionMaterialScope(versionId)),
                 keywordHandlers, departmentIgnoredPages(versionId, departments));
         var existing = persistence.reRecognitionFindings(versionId);
-        var plan = PptReRecognition.compare(existing, matches);
+        var plan = PptReRecognition.compare(existing, matches, handlerInheritance);
         // 原事项包含最新反馈和分派修订，预览后发生的改动会使旧标识失效。
         String currentRevision = PptImportSnapshotWriter.fingerprint(write(List.of(versionId, existing, matches)));
         var preview = new PptReRecognition.Preview(currentRevision, plan.changes(), plan.unchanged());
@@ -1870,6 +1926,8 @@ public class PptAnomalyService {
                     notify |= !match.handlers().isEmpty();
                 }
                 case REMOVE -> persistence.archiveReRecognitionFinding(finding.id());
+                case RESTORE_MANUAL -> persistence.restoreManualFinding(finding.id(),
+                        finding.handlers().isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
                 case UPDATE, RESTORE, ASSIGN -> {
                     var selected = new LinkedHashSet<>(finding.handlers());
                     selected.addAll(change.addedHandlers());

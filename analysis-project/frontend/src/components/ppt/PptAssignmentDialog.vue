@@ -13,15 +13,17 @@ const props = defineProps<{
   title?: string;
   fixedPage?: { page: number; title: string | null };
   fixedDepartment?: string;
+  newFinding?: boolean;
   newFindingDepartment?: string;
   availableDepartments?: string[];
 }>();
-const emit = defineEmits<{ close: []; saved: []; reload: [] }>();
+const emit = defineEmits<{ close: []; saved: [department: string]; reload: [] }>();
 
 const page = ref(props.fixedPage?.page ?? props.finding?.pageNo);
 const originalDepartment = props.finding?.departments.length === 1 ? props.finding.departments[0] : '';
 const department = ref(props.newFindingDepartment ?? props.fixedDepartment ?? originalDepartment);
-const requiresHandlers = computed(() => !props.newFindingDepartment);
+const requiresHandlers = computed(() => !props.newFinding);
+const fixedNewDepartment = computed(() => props.newFinding && props.availableDepartments?.length === 1);
 const allowsCrossDepartment = computed(() => !props.finding || !!props.fixedDepartment);
 const handlers = ref(originalDepartment ? props.handlers.map(person => person.userId) : []);
 const options = ref<Awaited<ReturnType<typeof assignmentOptions>>>();
@@ -29,7 +31,7 @@ const matchedPeople = ref<PptPerson[]>([]);
 const remembered = ref(new Map(props.handlers.map(person =>
   [person.userId, person.name ? `${person.name}（${person.userId}）` : person.userId])));
 const busy = ref(false);
-const loadingOptions = ref(!props.fixedDepartment && props.availableDepartments === undefined);
+const loadingOptions = ref(!props.fixedDepartment && (props.newFinding || props.availableDepartments === undefined));
 const searching = ref(false);
 const error = ref('');
 const conflict = ref(false);
@@ -55,13 +57,15 @@ function personLabel(person: PptPerson) {
 
 onMounted(async () => {
   try {
-    if (!props.fixedDepartment && props.availableDepartments === undefined) {
-      options.value = await assignmentOptions(props.versionId, !props.fixedPage && !props.finding);
+    if (loadingOptions.value) {
+      // 产品部读取全部部门；普通成员用初始所属部门获取页面，选择范围由人员权限给出。
+      const scopeDepartment = props.newFinding && props.availableDepartments !== undefined ? props.newFindingDepartment : undefined;
+      options.value = await assignmentOptions(props.versionId, !props.fixedPage && !props.finding, scopeDepartment);
       loadingOptions.value = false;
     }
     if (department.value) await searchPeople('');
-  } catch {
-    error.value = '页面或部门加载失败，请重新打开后重试';
+  } catch (cause) {
+    error.value = cause instanceof PptApiError ? cause.message : '页面或部门加载失败，请重新打开后重试';
   } finally {
     loadingOptions.value = false;
   }
@@ -96,6 +100,7 @@ async function searchPeople(keyword: string) {
 
 async function save() {
   if (!page.value || !department.value || (requiresHandlers.value && !handlers.value.length) || busy.value) return;
+  const target = department.value;
   busy.value = true;
   error.value = '';
   try {
@@ -107,10 +112,10 @@ async function save() {
       });
     } else {
       await saveFindingAssignment(props.versionId, {
-        findingId: props.finding?.id, page: page.value, department: department.value, handlers: handlers.value,
+        findingId: props.finding?.id, page: page.value, department: target, handlers: handlers.value,
       });
     }
-    emit('saved');
+    emit('saved', target);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '保存分派失败，请重试';
     conflict.value = !!(props.fixedPage || props.fixedDepartment) && cause instanceof PptApiError && cause.status === 409;
@@ -122,36 +127,36 @@ async function save() {
 
 <template>
   <el-dialog :model-value="true" :title="title ?? (fixedDepartment ? '调整经办人' : finding ? '调整归属' : '补建事项')" append-to-body
-    :class="{ 'ppt-add-finding-dialog': newFindingDepartment }"
+    :class="{ 'ppt-add-finding-dialog': newFinding }"
     width="min(540px, 94vw)" align-center :close-on-click-modal="false" :before-close="() => { if (!busy) emit('close') }">
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-form :class="{ 'add-finding-form': newFindingDepartment }" label-position="top" :disabled="busy" @submit.prevent="save">
-      <el-form-item label="PPT 页面" :required="!!newFindingDepartment">
+    <el-form :class="{ 'add-finding-form': newFinding }" label-position="top" :disabled="busy" @submit.prevent="save">
+      <el-form-item label="PPT 页面" :required="!!newFinding">
         <span v-if="fixedPage || finding">P{{ page }} {{ (fixedPage ? fixedPage.title : finding?.title) || '未命名页面' }}</span>
         <el-select v-else v-model="page" filterable :loading="loadingOptions"
           :placeholder="loadingOptions ? '正在加载页面…' : '请选择 PPT 页面'"
           no-data-text="暂无可选页面" no-match-text="没有匹配的页面" style="width: 100%">
           <el-option v-for="entry in options?.pages" :key="entry.page" :value="entry.page"
-            :label="`P${entry.page} ${options?.originalTitles?.[entry.page]?.trim() || '未命名页面'}`" />
+            :label="`P${entry.page} ${options?.originalTitles?.[entry.page]?.trim() || entry.title?.trim() || '未命名页面'}`" />
         </el-select>
       </el-form-item>
-      <el-form-item v-if="newFindingDepartment" label="反馈部门">
-        <span class="finding-department"><OfficeBuilding aria-hidden="true" />{{ newFindingDepartment }}</span>
+      <el-form-item v-if="fixedNewDepartment" label="反馈部门">
+        <span class="finding-department"><OfficeBuilding aria-hidden="true" />{{ department }}</span>
       </el-form-item>
-      <el-form-item v-else-if="!fixedDepartment" label="反馈部门">
+      <el-form-item v-else-if="!fixedDepartment" label="反馈部门" :required="!!newFinding">
         <el-select v-model="department" filterable :allow-create="availableDepartments === undefined"
           default-first-option :placeholder="availableDepartments ? '选择反馈部门' : '选择或输入部门全称'"
           style="width: 100%" @change="changeDepartment">
           <el-option v-for="name in departments" :key="name" :value="name" :label="name" />
         </el-select>
       </el-form-item>
-      <el-form-item :label="newFindingDepartment ? '经办人（选填）' : '经办人'" :required="requiresHandlers">
+      <el-form-item :label="newFinding ? '经办人（选填）' : '经办人'" :required="requiresHandlers">
         <el-select v-model="handlers" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople" :loading="searching"
           :disabled="!department" :placeholder="allowsCrossDepartment ? '搜索姓名或认证号，可跨部门选择' : '请搜索并选择至少一位经办人'" style="width: 100%">
           <el-option v-for="person in people" :key="person.id" :value="person.id" :label="person.label" />
         </el-select>
         <span v-if="searchError">{{ searchError }}</span>
-        <span v-else-if="newFindingDepartment" class="finding-field-hint">留空可稍后分派。</span>
+        <span v-else-if="newFinding" class="finding-field-hint">留空可稍后分派。</span>
       </el-form-item>
       <p v-if="!fixedDepartment && finding && department && department !== originalDepartment">
         转给新部门后，原反馈保留在原部门的历史记录里，新部门需重新填写。
@@ -161,7 +166,7 @@ async function save() {
       <el-button :disabled="busy" @click="emit('close')">取消</el-button>
       <el-button v-if="conflict" type="primary" @click="emit('reload')">重新加载分派</el-button>
       <el-button v-else type="primary" :loading="busy" :disabled="!page || !department || (requiresHandlers && !handlers.length)"
-        @click="save">{{ newFindingDepartment ? '新增事项' : '保存' }}</el-button>
+        @click="save">{{ newFinding ? '新增事项' : '保存' }}</el-button>
     </template>
   </el-dialog>
 </template>

@@ -349,8 +349,11 @@ export function feedbackReuseAttachmentUrl(findingId: number, sourceId: number, 
   return `${base}/findings/${findingId}/feedback-reuse/${sourceId}/attachments/${encodeURIComponent(name)}`;
 }
 
-export async function assignmentOptions(versionId: number, includeOriginalTitles = false) {
-  const query = includeOriginalTitles ? '?includeOriginalTitles=true' : '';
+export async function assignmentOptions(versionId: number, includeOriginalTitles = false, newFindingDepartment?: string) {
+  const params = new URLSearchParams();
+  if (includeOriginalTitles) params.set('includeOriginalTitles', 'true');
+  if (newFindingDepartment) params.set('newFindingDepartment', newFindingDepartment);
+  const query = params.size ? `?${params}` : '';
   return parse<{ pages: { page: number; title: string | null; section: string | null; skipped: boolean }[];
     departments: string[]; originalTitles?: Record<number, string> }>(
     await fetch(`${base}/versions/${versionId}/assignment-options${query}`, { headers: headers() }),
@@ -848,7 +851,7 @@ export async function deletePptFinding(versionId: number, findingId: number) {
 /** 一条待核对的重识别差异，含原命中、本次命中及经办人变化。 */
 export interface PptReRecognitionChange {
   key: string;
-  action: 'ADD' | 'UPDATE' | 'REMOVE' | 'RESTORE' | 'ASSIGN' | 'REVIEW';
+  action: 'ADD' | 'UPDATE' | 'REMOVE' | 'RESTORE' | 'RESTORE_MANUAL' | 'ASSIGN' | 'REVIEW';
   pageNo: number;
   title: string | null;
   department: string;

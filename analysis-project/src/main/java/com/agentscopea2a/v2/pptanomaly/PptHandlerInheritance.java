@@ -13,7 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/** 保留事项的人工分派依据，并在同批次新版发布时校验、应用。调用方持有版本锁。 */
+/** 保存人工分派依据，供新版发布和同版本重新识别使用。调用方持有版本锁。 */
 final class PptHandlerInheritance {
     private final PptAnomalyMapper persistence;
     private final ObjectMapper mapper;
@@ -29,6 +29,14 @@ final class PptHandlerInheritance {
         String legacy = existing == null ? persistence.legacyAutomaticHandlers(findingId) : null;
         var automatic = existing != null ? existing.automatic() : legacy == null ? previous : readList(legacy);
         persistence.saveHandlerOverride(findingId, encode(new HandlerOverride(automatic, selected)));
+    }
+
+    /** 新版继承手调时没有本版调整记录，重新识别按完整命中词和分派快照判断。 */
+    boolean appliesToReRecognition(PptReRecognition.Existing existing, PptImportSnapshotWriter.RecognizedFinding match) {
+        var override = readOverride(existing.handlerOverride());
+        if (override == null || match.keywords().isEmpty()) return false;
+        return Set.copyOf(readList(existing.recognizedKeywords())).equals(Set.copyOf(match.keywords()))
+                && override.matches(match.handlers(), existing.handlers());
     }
 
     /** 新版已完成自动分派。批量取两版经办人，避免逐条查询候选事项。 */

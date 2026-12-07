@@ -22,7 +22,7 @@ public class PptRuleEngine {
         this.service = service;
     }
 
-    /** 发布导入快照，先继承符合条件的经办人，再按最终名单继承反馈和发送通知。 */
+    /** 发布导入快照，继承人工事项、分派及反馈，再按最终名单发送通知。 */
     @Transactional(GaussConfig.TX_NAME)
     public int analyze(long versionId) {
         // 与重识别采用相同的加锁顺序，串行处理同一批次的发布与重识别。

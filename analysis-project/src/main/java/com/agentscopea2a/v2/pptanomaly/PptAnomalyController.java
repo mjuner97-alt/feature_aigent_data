@@ -285,7 +285,12 @@ public class PptAnomalyController {
     @GetMapping("/versions/{versionId}/assignment-options")
     public PptAnomalyService.AssignmentOptions assignmentOptions(@PathVariable long versionId,
             @RequestParam(defaultValue = "false") boolean includeOriginalTitles,
+            @RequestParam(required = false) String newFindingDepartment,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        if (newFindingDepartment != null) {
+            return service.manualFindingOptions(versionId, includeOriginalTitles, newFindingDepartment, userId);
+        }
         requireProductDepartment(userId, people);
         return service.assignmentOptions(versionId, includeOriginalTitles);
     }
@@ -293,7 +298,8 @@ public class PptAnomalyController {
     @PutMapping("/versions/{versionId}/finding-assignment")
     public Map<String, String> adjustFinding(@PathVariable long versionId, @RequestBody FindingAssignmentRequest request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
-        requireProductDepartment(userId, people);
+        requireUser(userId);
+        if (request.findingId() != null) requireProductDepartment(userId, people);
         service.adjustAssignment(versionId, request.findingId(), request.page(), request.department(),
                 request.handlers(), request.expectedHandlers(), userId);
         notifier.queueAssignmentNotices();

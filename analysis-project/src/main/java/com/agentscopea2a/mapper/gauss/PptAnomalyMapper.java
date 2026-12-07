@@ -26,6 +26,7 @@ public interface PptAnomalyMapper {
 
     /** 将不再命中的事项移出当前清单，保留其反馈及其他关联记录。 */
     void archiveReRecognitionFinding(@Param("id") long findingId);
+    void restoreManualFinding(@Param("id") long findingId, @Param("status") String status);
 
     /** 更新原事项的命中内容和待办状态，并递增重识别修订号。 */
     void updateReRecognitionFinding(@Param("id") long findingId, @Param("keyword") String keyword,
@@ -432,6 +433,7 @@ public interface PptAnomalyMapper {
     int createSlide(@Param("id") long id, @Param("page") int page, @Param("title") String title, @Param("texts") String texts, @Param("render") String render, @Param("mode") String mode);
     /** 锁定材料版本并读取状态，协调识别、分派和通知操作。 */
     String lockVersion(@Param("id") long id);
+    String versionStatus(@Param("id") long id);
     /** 统计指定版本的识别事项数量。 */
     int findingCount(@Param("id") long id);
     /** 清除版本已有事项，供识别重建使用。 */
@@ -491,6 +493,11 @@ public interface PptAnomalyMapper {
     Long previous(@Param("id") long id);
     /** 读取当前版本之前最近一次已完成识别的版本。 */
     Long previousAnalyzed(@Param("id") long id);
+    /** 同一批次新版中能唯一定位页面的人工事项及其最后一次反馈。 */
+    record ManualFindingCarrySource(long sourceFindingId, int pageNo, String department, Long targetFindingId,
+                                    Long feedbackId, String handlerFeedback, String explanation) {}
+    List<ManualFindingCarrySource> manualFindingCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+    void keepCarriedManualFinding(@Param("id") long findingId, @Param("status") String status);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
     /** 记录可以继承的来源事项、版本和反馈分栏。 */

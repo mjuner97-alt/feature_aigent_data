@@ -91,6 +91,12 @@ function hasFindingDraft(id: number) {
 }
 const canManage = ref(false);
 const ownDepartments = ref<string[]>([]);
+const canAddFinding = computed(() => !!directory.value && !readOnly.value && (canManage.value || ownDepartments.value.length > 0));
+const newFindingDepartment = computed(() => {
+  const department = linkedDepartment.value;
+  if (canManage.value || (department && ownDepartments.value.includes(department))) return department;
+  return ownDepartments.value[0];
+});
 const assignmentDialog = ref<{ finding: PptFinding; handlersOnly?: boolean }>();
 const saving = ref(false);
 const downloading = ref(false);
@@ -342,10 +348,11 @@ async function submitFeedback(complete: boolean, item = saveTarget.value) {
   } finally { saving.value = false; }
 }
 
-function findingAdded() {
+function findingAdded(department: string) {
   addingFinding.value = false;
   scope.value = 'all';
-  ElMessage.success('事项已新增');
+  ElMessage.success(linkedDepartment.value && department !== linkedDepartment.value
+    ? `已为${department}新增事项` : '事项已新增');
   void reload(new Set());
 }
 
@@ -534,7 +541,8 @@ async function reload(refreshIds?: ReadonlySet<number>) {
 }
 // 切换版本或反馈记录时清空旧目录与草稿，使用请求序号屏蔽过期响应。
 watch([requestedVersionId, linkedFindingId, linkedDepartment, historical, exactVersion, recordOwner, recordMode], () => {
-  scope.value = 'myAssigned';
+  // 部门目录默认展示全部事项，包含尚未分派给本人的人工新增项。
+  scope.value = linkedDepartment.value && !linkedFindingId.value ? 'all' : 'myAssigned';
   directory.value = undefined;
   visibleFeedback.value.clear();
   drafts.value.clear();
@@ -592,7 +600,7 @@ onMounted(async () => {
           <span>分析结果通知时间</span>
           <time :datetime="notificationSentAt">{{ notificationTimeLabel }}</time>
         </span>
-        <el-button v-if="canManage && linkedDepartment && directory && !readOnly && !error" type="primary"
+        <el-button v-if="canAddFinding && !error" type="primary"
           :disabled="loading || saving" @click="addingFinding = true">新增事项</el-button>
         <el-button v-if="findings.length && notifyDepartments.length && !readOnly && !error" :disabled="loading || notifying"
           :loading="notifyLoading" @click="openNotification">通知</el-button>
@@ -720,8 +728,9 @@ onMounted(async () => {
     </el-dialog>
     <PptFeedbackHistoryDialog v-if="historyDialog" :department="notificationDepartment" :finding-id="historyDialog.findingId"
       :conflict="historyDialog.conflict" @close="historyDialog = undefined" @overwrite="overwriteFeedback" />
-    <PptAssignmentDialog v-if="addingFinding && linkedDepartment" :version-id="versionId" :handlers="[]"
-      :new-finding-department="linkedDepartment" title="新增事项" @close="addingFinding = false" @saved="findingAdded" />
+    <PptAssignmentDialog v-if="addingFinding && canAddFinding" :version-id="versionId" :handlers="[]" new-finding
+      :new-finding-department="newFindingDepartment" :available-departments="canManage ? undefined : ownDepartments"
+      title="新增事项" @close="addingFinding = false" @saved="findingAdded" />
     <PptAssignmentDialog v-if="assignmentDialog" :version-id="versionId" :finding="assignmentDialog.finding"
       :handlers="handlersFor(assignmentDialog.finding.id)"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
