@@ -291,7 +291,7 @@ function isFeedbackComplete(item: PptFinding) {
 
 function findingFeedbackStatus(item: PptFinding) {
   const handlers = handlersFor(item.id);
-  if (item.status === 'PENDING_FEEDBACK' && handlers.length > 1) {
+  if (item.status === 'PENDING_FEEDBACK' && handlers.length > 0) {
     const completed = directory.value?.completedHandlers[item.id] ?? [];
     return `待反馈（${handlers.filter(handler => completed.includes(handler.userId)).length}/${handlers.length}）`;
   }
@@ -299,7 +299,7 @@ function findingFeedbackStatus(item: PptFinding) {
 }
 
 function feedbackSlotReadOnly(item: PptFinding, handler: string) {
-  return readOnly.value || (handlersFor(item.id).length > 1 && handler !== directory.value?.viewerId
+  return readOnly.value || (handler.length > 0 && handler !== directory.value?.viewerId
     && !canManage.value && !item.departments.some(department => ownDepartments.value.includes(department)));
 }
 
@@ -700,7 +700,7 @@ onMounted(async () => {
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :draft="drafts.get(editor.key)" :saving="saving"
               :read-only="feedbackSlotReadOnly(item, editor.handler)"
-              :save-per-handler="handlersFor(item.id).length > 1"
+              :save-per-handler="editor.handler.length > 0"
               :requires-draft-to-save="editor.handler !== directory?.viewerId"
               :department="notificationDepartment" :shared="editor.shared"
               @draft="setDraft(editor.key, $event)" @save="submitFeedback(false, item, editor.key, $event)">

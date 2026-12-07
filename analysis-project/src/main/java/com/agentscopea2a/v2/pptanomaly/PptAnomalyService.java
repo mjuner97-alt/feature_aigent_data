@@ -2611,8 +2611,9 @@ public class PptAnomalyService {
         requireFeedbackEditor(findingId, departments, userId);
         var state = persistence.feedbackState(findingId);
         var handlers = feedbackHandlerIds(findingId);
-        boolean multiple = handlers.size() > 1;
-        if (multiple && request.drafts().size() != 1) {
+        // 尚未分派时使用空账号表示事项级反馈栏。
+        boolean assigned = !handlers.get(0).isEmpty();
+        if (assigned && request.drafts().size() != 1) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请逐个经办人保存反馈");
         }
         var slots = feedbackSlots(state, handlers);
@@ -2624,7 +2625,7 @@ public class PptAnomalyService {
             }
             requireFeedbackSlot(handlers, draft.handler());
             boolean ownFeedback = userId.equals(draft.handler());
-            if (multiple && !ownFeedback && !canEditDepartmentFeedback(departments, userId)) {
+            if (assigned && !ownFeedback && !canEditDepartmentFeedback(departments, userId)) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请保存本人的反馈");
             }
             // 编辑器从反馈历史接口读取分栏修订，其他栏位的更新不构成本栏冲突。
@@ -2634,7 +2635,7 @@ public class PptAnomalyService {
             }
             int count = draft.attachmentCount();
             if (!changedHandlers.add(draft.handler()) || count < 0 || count > attachments.size() - offset
-                    || (draft.explanation() == null && (!multiple || !ownFeedback || count != 0))) {
+                    || (draft.explanation() == null && (!assigned || !ownFeedback || count != 0))) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "反馈栏位或截图数量不正确");
             }
             offset += count;
@@ -2657,12 +2658,12 @@ public class PptAnomalyService {
             persistence.feedback(findingId, judgement, "[]", combinedFeedback(slots), userId, feedbackLayout.encode(slots));
         }
         boolean alreadyComplete = PptFeedbackMailTable.isAnalyzed(finding.status());
-        if (multiple && !alreadyComplete) {
+        if (assigned && !alreadyComplete) {
             recordHandlerFeedbackCompletion(findingId, request.drafts().get(0).handler());
         }
-        var completed = multiple ? (alreadyComplete ? handlers : completedFeedbackHandlers(findingId)) : List.<String>of();
+        var completed = assigned ? (alreadyComplete ? handlers : completedFeedbackHandlers(findingId)) : List.<String>of();
         String status = finding.status();
-        if (!alreadyComplete && (multiple ? completed.containsAll(handlers) : request.complete())) {
+        if (!alreadyComplete && (assigned ? completed.containsAll(handlers) : request.complete())) {
             status = markFeedbackComplete(findingId, versionId, departments, judgement);
         }
         return new FeedbackSaveResult(status, completed);
