@@ -64,7 +64,9 @@ public class V2DimensionConfig {
             AliasResolver aliasResolver,
             ObjectProvider<ToolRoutingCatalogService> catalogProvider,
             org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository> dimensionKeyRepoProvider,
-            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.PersonLedgerRepository> personLedgerProvider) {
+            org.springframework.beans.factory.ObjectProvider<com.agentscopea2a.v2.dimension.PersonLedgerRepository> personLedgerProvider,
+            @Qualifier("gaussCommonDataSource") javax.sql.DataSource gaussCommonDataSource,
+            @Value("${harness.a2a.dimension.year-clarify.enabled:false}") boolean yearClarifyEnabled) {
         // §13.4 组名修剪指标词表：目录 bean 缺失或快照失败时降级为空表（只修剪虚词）
         // 口语值方案 §3.2：内置白名单键词表合并供给器（字典缺失/读失败 → 纯正则降级）
         java.util.function.Supplier<java.util.List<com.agentscopea2a.v2.dimension.DimensionKeyConfig>>
@@ -93,7 +95,12 @@ public class V2DimensionConfig {
             } catch (RuntimeException e) {
                 return Set.of();
             }
-        }, keySupplier, teamTruthSupplier);
+        }, keySupplier, teamTruthSupplier,
+                // 年末年份歧义反问（docs/202612/年末Q1与1月份版本年份歧义反问方案.md，P2 改拍板）：
+                // 专用 SQL 直查 rdc_train_calendar（口径同业务查询），TTL 缓存在 manager 内；
+                // 开关默认 false
+                () -> new org.springframework.jdbc.core.JdbcTemplate(gaussCommonDataSource),
+                yearClarifyEnabled);
     }
 
     /**
