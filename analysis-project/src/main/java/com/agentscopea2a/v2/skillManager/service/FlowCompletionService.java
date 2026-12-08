@@ -418,19 +418,18 @@ public class FlowCompletionService {
         String notifyBodyTemplate
     ) {
         boolean explicit = confirmedReceivers != null || confirmedCcReceivers != null;
+        boolean automaticInitialFailure =
+            isFailure(execution) &&
+            execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
+            key.endsWith(":INITIAL");
         List<String> receivers;
         List<String> ccReceivers;
         if (execution.effectiveTriggerType() == FlowTriggerType.MANUAL && key.endsWith(":INITIAL")) {
             // 手动执行只把首次结果交给实际触发人确认，不直接触达配置的业务收件人。
             receivers = filterRecipients(execution, List.of(execution.getTriggerUserId()));
             ccReceivers = List.of();
-        } else if (
-            isFailure(execution) &&
-            execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
-            key.endsWith(":INITIAL")
-        ) {
-            // 批次执行仍使用对象的 TO 名单；所有自动首次失败通知均按任务类型读取默认 CC。
-            receivers = receiversFor(execution, execution.getBatchId() == null);
+        } else if (automaticInitialFailure) {
+            receivers = receiversFor(execution, true);
             ccReceivers = defaultFailureCcRecipients(execution);
         } else if (explicit) {
             receivers = filterRecipients(
@@ -461,9 +460,13 @@ public class FlowCompletionService {
             .recipient(String.join(",", receivers))
             .channel("DEFAULT")
             .build();
-        if (execution.getBatchId() != null && receivers.isEmpty()) {
+        if ((automaticInitialFailure || execution.getBatchId() != null) && receivers.isEmpty()) {
             record.setStatus(FlowNotificationStatus.FAILED);
-            record.setErrorMessage("通知暂停：该执行对象没有有效 TO 收件人，请维护名单后补发");
+            record.setErrorMessage(
+                automaticInitialFailure
+                    ? "通知暂停：没有有效主送人，触发人或失败脚本创建人无法解析或账号无效"
+                    : "通知暂停：该执行对象没有有效 TO 收件人，请维护名单后补发"
+            );
             mapper.insertNotification(record);
             return;
         }
@@ -620,10 +623,7 @@ public class FlowCompletionService {
                     execution.getId()
                 );
             }
-            List<String> ids = orgService.filterExistingUserIds(new ArrayList<>(recipients.keySet()));
-            // Never reintroduce business recipients for a failed execution. If the trigger
-            // user is stale, the dispatcher records the failed delivery for diagnosis.
-            return ids;
+            return orgService.filterExistingUserIds(new ArrayList<>(recipients.keySet()));
         }
         List<String> configured = inRecipientScope(execution)
             ? filterRecipients(execution, NotificationReceivers.parse(execution.getNotifyReceiversSnapshot()))
