@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import reactor.core.publisher.Mono;
 
 import java.time.LocalDate;
@@ -29,6 +30,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
@@ -81,6 +83,18 @@ public class DimensionStateManager {
      * 头部时间词剥离的判定域。null/空集 = 真值不可用 → fail-open 不闸（维持原行为）。
      */
     private final Supplier<Set<String>> teamTruthSupplier;
+    /**
+     * 火车日历查询供给器（年末年份歧义反问方案 §3.1，P2 改拍板：专用 SQL 直查
+     * rdc_train_calendar，口径与业务提供的查询完全一致）。null/执行失败 = 窗口视为
+     * 关闭 → 不反问（fail-open）。
+     */
+    private final Supplier<JdbcTemplate> yearJdbcSupplier;
+    /** 年末年份歧义反问开关（docs/202612/年末Q1与1月份版本年份歧义反问方案.md）：默认 false。 */
+    private final boolean yearClarifyEnabled;
+    /** 窗口判定 TTL 缓存：SQL 落 chat 热路径，火车启动是天级事件，5 分钟足够。 */
+    private static final long YEAR_CLARIFY_WINDOW_TTL_MS = 300_000L;
+    private volatile long yearWindowExpireAt;
+    private volatile boolean yearWindowOpenCached;
     private DimensionState currentState;
 
     /**
@@ -98,6 +112,16 @@ public class DimensionStateManager {
      */
     private volatile String pendingTimeRangeAnchor;
     private volatile String pendingTimeRangeQuestion;
+
+    /**
+     * 年末年份歧义反问 pending（年末年份歧义反问方案 §3.3）：裸"1季度"/裸"1月份版本"
+     * 在 12月版火车启动后的跨年窗口内 → 反问当年 vs 次年，下一轮回复按方向统一消解。
+     * 流程控制状态，不进 DimensionState。
+     */
+    private volatile YearClarifyPending pendingYearClarify;
+
+    /** 年份歧义反问 pending 快照（原问题 + 口语 span + 判定时的当前年）。 */
+    private record YearClarifyPending(String question, List<YearClarifyGate.OralHit> hits, int currentYear) {}
 
     /**
      * 时间歧义确认轮的一次性回填：consumeClarification 命中后记录（原问题 → 确定性锚点）。
@@ -154,11 +178,29 @@ public class DimensionStateManager {
             Supplier<Set<String>> metricWordsSupplier,
             Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
             Supplier<Set<String>> teamTruthSupplier) {
+        this(llmService, aliasResolver, metricWordsSupplier, dimensionKeySupplier, teamTruthSupplier, null, false);
+    }
+
+    /**
+     * @param yearJdbcSupplier    火车日历查询供给器（年末年份歧义反问方案 §3.1，专用 SQL）：
+     *                            null = 反问整体关闭；可为 null
+     * @param yearClarifyEnabled  年末年份歧义反问开关，默认 false（内网验证后翻）
+     */
+    public DimensionStateManager(
+            LlmDimensionService llmService,
+            AliasResolver aliasResolver,
+            Supplier<Set<String>> metricWordsSupplier,
+            Supplier<List<DimensionKeyConfig>> dimensionKeySupplier,
+            Supplier<Set<String>> teamTruthSupplier,
+            Supplier<JdbcTemplate> yearJdbcSupplier,
+            boolean yearClarifyEnabled) {
         this.llmService = llmService;
         this.aliasResolver = aliasResolver;
         this.metricWordsSupplier = metricWordsSupplier;
         this.dimensionKeySupplier = dimensionKeySupplier;
         this.teamTruthSupplier = teamTruthSupplier;
+        this.yearJdbcSupplier = yearJdbcSupplier;
+        this.yearClarifyEnabled = yearClarifyEnabled;
     }
 
     /**
@@ -2588,7 +2630,95 @@ public class DimensionStateManager {
             log.info("Unknown team token {} clarify skipped (candidates unavailable or too many)",
                     unknownTeam);
         }
-        return startTimeRangeClarificationIfAmbiguous(analysis, question);
+        String timeRangeAsk = startTimeRangeClarificationIfAmbiguous(analysis, question);
+        if (timeRangeAsk != null) {
+            return timeRangeAsk;
+        }
+        return startYearClarificationIfAmbiguous(analysis, question);
+    }
+
+    /**
+     * 年末年份歧义反问短路（docs/202612/年末Q1与1月份版本年份歧义反问方案.md §3.2，
+     * 2026-12-07 拍板齐）：窗口开启（当前年 12月份版本 min(火车开始时间) ≤ 今天）且
+     * 句内裸值（无显式年份 token / 相对年词，拍板 P3）且提取产物恰为歧义值（裸
+     * 1季度 / 裸 1月份版本，单值，拍板 P4/P6）→ 登记 pending 零 token 反问。
+     * 开关关/日历不可用/12月版缺行 → 全部 fail-open 不反问（退现状）。
+     */
+    private String startYearClarificationIfAmbiguous(QuestionAnalysis analysis, String question) {
+        if (!yearClarifyEnabled || yearJdbcSupplier == null) {
+            return null;
+        }
+        LocalDate today = LocalDate.now(TimeRangeResolver.ZONE);
+        if (!yearWindowOpen(today)) {
+            return null;
+        }
+        // 拍板 P3：句内有可继承的显式年份 token（剔日期 span，与提取层同口径）或相对年词 → 豁免
+        List<int[]> dateSpans = dateShieldSpans(question);
+        if (hasInheritableYearToken(question, dateSpans) || YearClarifyGate.RELATIVE_YEAR_WORD.matcher(question).find()) {
+            return null;
+        }
+        // 拍板 P4/P6：提取产物恰为单值且等于歧义标准值（裸 1季度 / 裸 1月份版本）
+        DimensionState.TimeDimension td = analysis.getExplicitDimensions() != null
+                ? analysis.getExplicitDimensions().getTimeDimension() : null;
+        if (td == null || td.getValues() == null || td.getValues().size() != 1) {
+            return null;
+        }
+        String currentYear = String.valueOf(today.getYear());
+        String value = td.getValues().get(0);
+        if (!value.equals(currentYear + "年1季度") && !value.equals(currentYear + "年1月份版本")) {
+            return null;
+        }
+        // 口语 span 定位（供确认轮改写）；值命中但扫不到 span（词表 alias 形态超出正则覆盖）→ 放行
+        List<YearClarifyGate.OralHit> hits = YearClarifyGate.scanOralSpans(question, dateSpans);
+        if (hits.isEmpty()) {
+            return null;
+        }
+        pendingYearClarify = new YearClarifyPending(question, List.copyOf(hits), today.getYear());
+        log.info("Year ambiguity clarify pending registered: value={} hits={} question={}",
+                value, hits, question);
+        return YearClarifyGate.askPrompt(hits, today.getYear());
+    }
+
+    /**
+     * 窗口判定（TTL 缓存 5min）：开窗需存在 "{当年}年12月份版本" 且其第一个火车已启动
+     * （专用 SQL 口径同业务查询）。供给器缺失/执行失败 → 关窗（fail-open）。
+     */
+    private boolean yearWindowOpen(LocalDate today) {
+        long now = System.currentTimeMillis();
+        if (now < yearWindowExpireAt) {
+            return yearWindowOpenCached;
+        }
+        boolean open = false;
+        if (yearJdbcSupplier != null) {
+            try {
+                JdbcTemplate jdbc = yearJdbcSupplier.get();
+                if (jdbc != null) {
+                    open = YearClarifyGate.decemberTrainStarted(jdbc, String.valueOf(today.getYear()), today);
+                }
+            } catch (RuntimeException e) {
+                log.warn("YearClarify calendar query failed, window closed: {}", e.getMessage());
+            }
+        }
+        yearWindowOpenCached = open;
+        yearWindowExpireAt = now + YEAR_CLARIFY_WINDOW_TTL_MS;
+        return open;
+    }
+
+    /**
+     * 句内是否存在可继承的显式年份 token（剔日期 span 内的，与提取层
+     * extractExplicitDimensions 的 nearestYearAt 构建同口径）。
+     */
+    private static boolean hasInheritableYearToken(String q, List<int[]> dateSpans) {
+        Matcher m = YEAR_TOKEN.matcher(q);
+        while (m.find()) {
+            int s = m.start();
+            int e = m.end();
+            boolean inDate = dateSpans.stream().anyMatch(p -> s < p[1] && e > p[0]);
+            if (!inDate) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 读取抽取层置的 unknownTeamToken 旗标（CR-04 方案1）；无旗标返回 null。 */
@@ -2666,6 +2796,22 @@ public class DimensionStateManager {
             clarifiedTimeRangeAnchors = List.of(resolved);
             log.info("TimeRange ambiguity resolved: {} -> {}", ambiguous, resolved);
             return original;
+        }
+        YearClarifyPending yearPending = pendingYearClarify;
+        if (yearPending != null) {
+            pendingYearClarify = null;
+            Boolean nextYear = YearClarifyGate.resolveReply(reply, yearPending.currentYear());
+            if (nextYear == null) {
+                log.info("Year ambiguity reply not matched, pending dropped: reply={}", reply);
+                return null;
+            }
+            int targetYear = nextYear ? yearPending.currentYear() + 1 : yearPending.currentYear();
+            String rewritten = YearClarifyGate.rewrite(
+                    yearPending.question(), yearPending.hits(), targetYear);
+            log.info("Year ambiguity resolved: {} -> {}年 (question rewritten: {})",
+                    yearPending.hits(), targetYear, rewritten);
+            // 改写文本自带显式年份前缀，重提取走显式年轨，不回环
+            return rewritten;
         }
         DimensionState.PendingClarification pending =
                 currentState != null ? currentState.getPendingClarification() : null;
