@@ -38,6 +38,7 @@ import com.agentscopea2a.v2.tools.SkillSaveTool;
 import com.agentscopea2a.v2.tools.SqlRegistryExecTool;
 import com.agentscopea2a.v2.tools.ToolRoutersIndex;
 import com.agentscopea2a.v2.tools.ToolIndexTool;
+import com.agentscopea2a.v2.tools.ToolSearchTool;
 import com.agentscopea2a.v2.tools.V2ToolGroupAdapter;
 import com.agentscopea2a.v2.tools.WideTableMetricsTool;
 import com.agentscopea2a.v2.toolrouting.ToolIndexService;
@@ -331,6 +332,47 @@ public class V2ToolConfig {
                 toolRoutingMetadataRepository, sqlRegistryMapper, scriptRegistryMapper);
     }
 
+    // ── tool_search (L1 语义检索, 方案 v3 docs/202612/tool_shortlist语义预路由80-20分层方案.md) ──
+    /**
+     * tool_search 专用向量缓存：embed 源 = description+tags 拼接（v3.1 增厚），与
+     * governance 治理缓存物理隔离。无 provider 时 semanticAvailable()=false，tool_search
+     * 整体降级走 tool_index。预热在 tool-routing.enabled 下启动即跑（与开关解耦——
+     * 灰度开启时无需重启预热）。
+     */
+    @Bean
+    @ConditionalOnProperty(prefix = "harness.a2a.tool-routing", name = "enabled", havingValue = "true")
+    public com.agentscopea2a.v2.toolrouting.ToolSearchEmbeddingCache toolSearchEmbeddingCache(
+            ObjectProvider<EmbeddingClient> embeddingClientProvider,
+            ToolRoutingMetadataRepository toolRoutingMetadataRepository) {
+        log.info("ToolSearchEmbeddingCache: wired (semanticAvailable={})",
+                embeddingClientProvider.getIfAvailable() != null);
+        return new com.agentscopea2a.v2.toolrouting.ToolSearchEmbeddingCache(
+                embeddingClientProvider.getIfAvailable(), toolRoutingMetadataRepository);
+    }
+
+    @Bean
+    @ConditionalOnProperty(prefix = "harness.a2a.tool-routing", name = "enabled", havingValue = "true")
+    public com.agentscopea2a.v2.toolrouting.ToolSearchService toolSearchService(
+            ToolRoutingMetadataRepository toolRoutingMetadataRepository,
+            com.agentscopea2a.v2.toolrouting.ToolSearchEmbeddingCache toolSearchEmbeddingCache,
+            ObjectProvider<UnifiedToolMetadataService> unifiedToolMetadataServiceProvider,
+            com.agentscopea2a.v2.toolrouting.ToolRoutingMetrics toolRoutingMetrics,
+            @Value("${harness.a2a.tool-search.top-k:5}") int topK) {
+        log.info("ToolSearchService: wired (topK={})", topK);
+        return new com.agentscopea2a.v2.toolrouting.ToolSearchService(
+                toolRoutingMetadataRepository::findEnabled, toolSearchEmbeddingCache,
+                unifiedToolMetadataServiceProvider.getIfAvailable(), toolRoutingMetrics, topK);
+    }
+
+    /** 开关默认 false：OFF 时 bean 不装配 → tool_search 不注册到任何 agent，行为字节一致。 */
+    @Bean
+    @ConditionalOnProperty(prefix = "harness.a2a.tool-search", name = "enabled", havingValue = "true")
+    public ToolSearchTool toolSearchTool(
+            com.agentscopea2a.v2.toolrouting.ToolSearchService toolSearchService) {
+        log.info("ToolSearchTool: wired (tool-search enabled, registered to main agent + subagents)");
+        return new ToolSearchTool(toolSearchService, true);
+    }
+
     // ── Quality tools ─────────────────────────────────────────────────────
     @Bean
     public QualityTools qualityTools() {
@@ -457,7 +499,8 @@ public class V2ToolConfig {
             ObjectProvider<SqlRegistryExecTool> sqlRegistryExecToolProvider,
             ObjectProvider<ScriptExecTool> scriptExecToolProvider,
             ObjectProvider<ToolRoutersIndex> toolRoutersIndexProvider,
-            ObjectProvider<ToolIndexTool> toolIndexToolProvider) {
+            ObjectProvider<ToolIndexTool> toolIndexToolProvider,
+            ObjectProvider<ToolSearchTool> toolSearchToolProvider) {
         // 主智能体注册 ungrouped 工具: tool_router + python_exec + arith
         // + sql_registry_exec + script_exec.
         // 全部 ungrouped (始终可见给 LLM), 不分组不挂 meta-tool.
@@ -495,6 +538,13 @@ public class V2ToolConfig {
             b.tool(unwrapCglib(toolIndex));
             log.info("V2ToolGroupAdapter: registered unified tool_index");
         }
+        // tool_search 仅在 harness.a2a.tool-search.enabled=true 时装配（开关 OFF 字节一致）；
+        // 开启时 spec (AGENTS.md/analyze_data.md) 需同批改写发现层话术（方案 §8 拍板#1）。
+        ToolSearchTool toolSearch = toolSearchToolProvider.getIfAvailable();
+        if (toolSearch != null) {
+            b.tool(unwrapCglib(toolSearch));
+            log.info("V2ToolGroupAdapter: registered tool_search (L1 semantic retrieval)");
+        }
         ToolRoutersIndex tri = toolRoutersIndexProvider.getIfAvailable();
         if (tri != null) {
             // ToolRoutersIndex.router_tool 上有 @Timed, 被 TimedAspect CGLIB 代理;
@@ -510,6 +560,7 @@ public class V2ToolConfig {
                 + (sre != null ? " + sql_registry_exec" : "")
                 + (scE != null ? " + script_exec" : "")
                 + (toolIndex != null ? " + tool_index" : "")
+                + (toolSearch != null ? " + tool_search" : "")
                 + (tri != null ? " + tool_router" : "")
                 + " (all ungrouped, no meta-tool)");
         return adapter;

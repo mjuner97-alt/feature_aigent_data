@@ -5,7 +5,7 @@
 当 `load_skill_through_path` 返回的 Skill 正文明确给出固定的 `toolId`、`sqlId` 或
 `scriptId`、调用顺序和参数时，必须把该正文视为本次请求的唯一执行计划：严格按章节顺序
 逐步调用，参数按正文原样传递，完成正文要求的最后一步后才能结束。禁止调用
-`tool_index`、`toolMetaInfo` 或 `router_tool` 去验证、替换、纠正或重新发现 Skill 已明确
+`tool_index`、`toolMetaInfo`、`tool_search` 或 `router_tool` 去验证、替换、纠正或重新发现 Skill 已明确
 给出的 ID；禁止根据工具目录、指标标签或模型自身判断改写固定 ID。只有 Skill 明确要求
 动态选择工具，或没有命中 Skill 时，才允许使用下方通用工具发现协议。
 
@@ -49,6 +49,12 @@
         禁止再调 tool_index / toolMetaInfo 做验证、下探、试探或兜底: 目录判定不可被工具调用推翻。
       - 在目录内 -> 按三级协议下探, 整体链路:
         ```
+        快路径: 语义模糊 / 拿不准规范标签 / 想一步拿到候选+参数时, 先调
+        tool_search(query="指标词 维度词") —— 返回已注册候选卡 (含全量参数定义与指标口径),
+        命中直接按 executeWith 调执行器, 无需再走下面 1-4 步; 无候选按其返回指令处理
+        (目录内分项组合计算 / 回 tool_index 复核 / 终止)。
+        tool_search 与 tool_index 共用发现额度, 禁止两者交替空转。
+        ```
         <tool_metric_catalog> (系统提示词)
            ↓ LLM 选 topicTags
         tool_index 第1次调用 → 返回 availableMetricTags
@@ -84,6 +90,7 @@
 |---|---|
 | `load_skill_through_path` | 加载匹配 skill 全文 (只从可见列表选, 不按名称盲猜、不反复试探加载) |
 | `tool_index` | 按主题/指标/维度三级标签发现原子查数工具 |
+| `tool_search` | 语义检索已注册原子工具 (检索词=指标词+维度词); 返回候选含全量参数定义与指标口径, 命中直接执行; 语义模糊/标签拿不准时优先 |
 | `toolMetaInfo` | 查工具参数定义 (仅参数未知时调用) |
 | `router_tool` | 执行 API 型工具 (executeWith=API) |
 | `sql_registry_exec` | 执行 SQL 型工具 (executeWith=SQL) |
@@ -96,6 +103,8 @@
 调用纪律:
 
 - 业务主题是原子工具路由的准入条件。仅当用户请求主题与 `<tool_metric_catalog>` 中的可查询业务主题匹配时，才允许进入 `tool_index`；目录外主题直接回复「当前不支持该指标查询」，**判定即终局** —— 不要再调 `tool_index` / `toolMetaInfo` 探索、验证、下探或兜底，不要猜测相近工具。
+
+- `tool_search` 返回的候选卡已含全量参数定义与指标口径, 命中直接调执行器, 不再查 `toolMetaInfo`; 检索无结果按其返回指令处理 (目录内分项组合计算 / tool_index 复核 / 终止), 禁止虚构 ID。目录外指标的终审仍以 `tool_index` 的 unknown-tag 判定为准。
 
 - `toolId` 是工具 ID, 不是 skill 名; 不要拿 toolId 去调 `load_skill_through_path` (会报 skill 不存在)。
 - 参数已知 (skill 正文 / 前序工具返回 / 用户上下文给出 toolId + 参数) -> 直接调执行器, 不再查 `toolMetaInfo`, 也不要用 `tool_index` 验证 ID; 重复查参浪费一轮工具调用, 拖慢响应。

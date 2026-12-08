@@ -65,12 +65,17 @@ public class HttpClient {
         }
     }
 
-    /** POST JSON,返回 body 字符串。 */
+    /** POST JSON,返回 body 字符串（默认 30s 超时）。 */
     public static String postJson(String url, String jsonBody, Map<String, String> headers) {
+        return postJson(url, jsonBody, headers, Duration.ofSeconds(30));
+    }
+
+    /** POST JSON,可指定超时（tool_search 检索路径用短超时, 防端点挂起卡住用户请求）。 */
+    public static String postJson(String url, String jsonBody, Map<String, String> headers, Duration timeout) {
         try {
             HttpRequest.Builder b = HttpRequest.newBuilder()
                     .uri(URI.create(url))
-                    .timeout(Duration.ofSeconds(30))
+                    .timeout(timeout == null ? Duration.ofSeconds(30) : timeout)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody == null ? "" : jsonBody));
             if (headers != null) {

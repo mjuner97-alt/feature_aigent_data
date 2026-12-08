@@ -174,6 +174,7 @@ public class SubagentRegistrar {
             ObjectProvider<SqlRegistryExecTool> sqlRegistryExecToolProvider,
             ObjectProvider<ScriptExecTool> scriptExecToolProvider,
             ObjectProvider<ToolIndexTool> toolIndexToolProvider,
+            ObjectProvider<com.agentscopea2a.v2.tools.ToolSearchTool> toolSearchToolProvider,
             ObjectProvider<ArtifactHandoffHook> artifactHandoffHookProvider,
             ObjectProvider<ArtifactAccessMiddleware> artifactAccessMiddlewareProvider,
             ObjectProvider<PythonExecAccessMiddleware> pythonExecAccessMiddlewareProvider,
@@ -218,6 +219,12 @@ public class SubagentRegistrar {
         ToolIndexTool toolIndex = toolIndexToolProvider.getIfAvailable();
         if (toolIndex != null) {
             toolRegistry.put("tool_index", toolIndex);
+        }
+        // tool_search 仅在 harness.a2a.tool-search.enabled=true 时装配（L1 语义检索,
+        // 分析执行子代理是 trace 实证的主战场——演进意图补缺口）; spec 同批改写见方案 §8 拍板#1。
+        com.agentscopea2a.v2.tools.ToolSearchTool toolSearch = toolSearchToolProvider.getIfAvailable();
+        if (toolSearch != null) {
+            toolRegistry.put("tool_search", toolSearch);
         }
         this.artifactHandoffHook = artifactHandoffHookProvider.getIfAvailable();
         this.artifactAccessMiddleware = artifactAccessMiddlewareProvider.getIfAvailable();

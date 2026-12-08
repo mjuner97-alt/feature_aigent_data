@@ -23,6 +23,17 @@ public interface EmbeddingClient {
     /** @return float[] of {@link #dimension()} length, or {@code null} when embedding failed. */
     float[] embed(String text);
 
+    /**
+     * 带超时的 embed（tool_search 检索路径专用短超时, §8 拍板#2：请求同步路径防端点
+     * 挂起卡 30s）。默认委托 {@link #embed(String)}——治理后台路径维持原超时纪律不变,
+     * 只有检索路径的调用方显式传短超时。
+     *
+     * @return float[] of {@link #dimension()} length, or {@code null} when embedding failed.
+     */
+    default float[] embed(String text, int timeoutMillis) {
+        return embed(text);
+    }
+
     /** Output vector length. Used for upsert validation. */
     int dimension();
 }

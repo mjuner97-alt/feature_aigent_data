@@ -80,6 +80,22 @@ public class ToolRoutingMetrics {
         increment("tool_routing_script_unavailable_total", "reason", reason);
     }
 
+    /** tool_search 检索结果分桶（P0' 验收：替代率 / 空结果率 / 降级率）。 */
+    public static final String SEARCH_RESULT_HIT = "hit";
+    public static final String SEARCH_RESULT_EMPTY = "empty";
+    public static final String SEARCH_RESULT_DEGRADED = "degraded";
+    public static final String SEARCH_RESULT_STOP = "stop";
+
+    public void searchRequest(String result) {
+        increment("tool_routing_search_requests_total", "result", result);
+    }
+
+    public void searchReturned(int count) {
+        if (registry != null && count > 0) {
+            registry.counter("tool_routing_search_cards_returned").increment(count);
+        }
+    }
+
     private void increment(String name, String key, String value) {
         if (registry != null) {
             try {
