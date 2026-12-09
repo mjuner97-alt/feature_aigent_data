@@ -7,7 +7,7 @@ import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
-import type { PptBoardHandlerPeople, PptImportBoardHandlerOptions, PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
+import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
 import { isPptRecognitionMode, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes } from '../../api/pptAnomaly';
 import type { PptBatchSummary, PptVersion } from '../../types/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -16,8 +16,6 @@ import PptBoardContactList from '../../components/ppt/PptBoardContactList.vue';
 import PptPreviewPdfDialog from '../../components/ppt/PptPreviewPdfDialog.vue';
 import PptReRecognitionDialog from '../../components/ppt/PptReRecognitionDialog.vue';
 import PptRecognitionSettings from '../../components/ppt/PptRecognitionSettings.vue';
-import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
-import PptBoardHandlerReuseDialog from '../../components/ppt/PptBoardHandlerReuseDialog.vue';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 import { getLoggedInUser } from '../../utils/auth';
 
@@ -192,16 +190,14 @@ const handlerListTitle = ref('');
 const handlerListKey = computed(() => titleKey(handlerListTitle.value));
 const handlerListIds = computed(() => titleHandlerIds(handlerListTitle.value));
 const handlerListDepartments = computed(() => new Map(reviewPeople.value.map(person => [person.userId, person.department])));
-const reuseHandlersOpen = ref(false);
-const reuseHandlerTitle = ref('');
-const reuseExistingIds = computed(() => new Set(titleHandlerIds(reuseHandlerTitle.value)));
 const boardEditorOpen = ref(false);
 const editingRow = ref<ReviewRow>();
-const unassignedRows = computed(() => reviewRows.value.filter(row => !row.skip && !row.departmentRouted && !row.section));
+const chapterMode = ref(false);
+const noBoardMode = ref(false);
+const unassignedRows = computed(() => reviewRows.value.filter(row =>
+  !row.skip && !usesDepartmentAssignment(row) && !row.section));
 const assigningUnassigned = ref(false);
-const boardMode = ref<'existing' | 'board'>('existing');
 const existingBoard = ref('');
-const boardName = ref('');
 const boardContactIds = ref<string[]>([]);
 /** 每个选人控件独立管理请求，避免关闭另一个下拉框时清空正在搜索的结果。 */
 function createPersonSearch() {
@@ -238,16 +234,12 @@ const { options: matchingHandlers, loading: handlerLoading,
   failed: handlerSearchFailed, search: searchHandlers } = createPersonSearch();
 const { options: matchingEditorContacts, loading: editorContactLoading,
   failed: editorContactSearchFailed, search: searchEditorContacts } = createPersonSearch();
-const boardOptions = computed(() => [...new Set([
-  ...reviewSections.value, ...reviewRows.value.map(row => row.section).filter(Boolean),
-])]);
-const draftSection = computed(() => boardMode.value === 'existing' ? existingBoard.value : boardName.value.trim());
-const duplicateBoard = computed(() => boardMode.value === 'board' && boardOptions.value.includes(draftSection.value));
+const boardOptions = computed(() => reviewSections.value);
+const draftSection = existingBoard;
 const draftContact = computed(() => configuredContacts.value.get(draftSection.value)
   || (reviewRows.value.some(row => row !== editingRow.value && row.section === draftSection.value)
     ? ownerChoices.value.get(draftSection.value) : undefined));
-const canApplyBoard = computed(() => !!draftSection.value && !duplicateBoard.value
-  && (boardMode.value === 'board' || boardOptions.value.includes(draftSection.value))
+const canApplyBoard = computed(() => boardOptions.value.includes(draftSection.value)
   && (!!draftContact.value || boardContactIds.value.length > 0));
 /** 从板块配置获取联系人认证号。 */
 function boardContactId(section: string) {
@@ -313,30 +305,6 @@ const handlerDropdownOptions: Partial<Options> = {
   ],
 };
 
-/** 打开经办人复用选择器。 */
-function openHandlerReuse(title: string) {
-  if (busy.value) return;
-  reuseHandlerTitle.value = titleKey(title);
-  reuseHandlersOpen.value = true;
-}
-
-/** 合并复用的经办人并去重。 */
-function addReusedHandlers(_sourceTitle: string, people: PptPerson[]) {
-  const title = reuseHandlerTitle.value;
-  if (!title || busy.value) return;
-  const existing = reuseExistingIds.value;
-  const known = new Map(reviewPeople.value.map(person => [person.userId, person]));
-  const additions = new Set<string>();
-  for (const person of people) {
-    if (existing.has(person.userId)) continue;
-    additions.add(person.userId);
-    known.set(person.userId, person);
-  }
-  reviewPeople.value = [...known.values()];
-  handlerChoices.value.set(title, [...(handlerChoices.value.get(title) ?? []), ...additions]);
-  reuseHandlersOpen.value = false;
-}
-
 /** 组装经办人选择控件可用的候选项。 */
 function handlerOptions(ids: string[]) {
   const options = new Map(matchingHandlers.value.map(person => [person.userId, person]));
@@ -352,10 +320,16 @@ function pageStatus(row: ReviewRow) {
   if (row.pendingRecognition?.has(row.title.trim())) return { key: 'pending', label: '待重新匹配规则' };
   if (row.skip) return { key: 'skipped', label: '已跳过' };
   if (!reviewRecognitionMode(row)) return { key: 'pending', label: '待确认扫描规则' };
-  if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
+  if (usesDepartmentAssignment(row)) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
+  if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
   if (!boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
   return { key: 'ready', label: '可识别' };
+}
+
+/** 无板块材料和已按部门分派的非章节页无需选择板块。 */
+function usesDepartmentAssignment(row: ReviewRow) {
+  return noBoardMode.value || (!chapterMode.value && row.departmentRouted === true);
 }
 
 /** 将识别方式转换为选择控件支持的值。 */
@@ -389,7 +363,9 @@ function changeReviewTitle(row: ReviewRow, title: string) {
     const refreshed = row.refreshedRecognition?.get(title.trim());
     if (refreshed) {
       applyRefreshedRecognition(row, refreshed);
-    } else if (row.recognition) {
+    } else if (title.trim()) {
+      (row.pendingRecognition ??= new Set()).add(title.trim());
+    } else {
       row.recognition = undefined;
       row.recognitionMethod = 'default';
       row.defaultRecognitionMode = 'FULL';
@@ -406,7 +382,10 @@ function selectTitleCandidate(row: ReviewRow, index: number) {
   const candidate = match.candidates[index];
   row.titleCandidateIndex = index;
   row.title = candidate?.title ?? match.originalTitle;
-  if (!boardHandlerOptions.value || !row.section) row.section = candidate?.section ?? '';
+  if (!chapterMode.value && !usesDepartmentAssignment(row)) {
+    const section = candidate?.section ?? '';
+    row.section = boardOptions.value.includes(section) ? section : '';
+  }
   const refreshed = row.refreshedRecognition?.get(row.title.trim());
   if (refreshed) {
     applyRefreshedRecognition(row, refreshed);
@@ -482,7 +461,21 @@ async function refreshPageRecognition(row: ReviewRow, title: string) {
   });
   row.pendingRecognition?.delete(title);
   (row.refreshedRecognition ??= new Map()).set(title, result);
-  applyRefreshedRecognition(row, result);
+  // 用户可能已编辑为另一个标题，只把返回结果应用到仍匹配的草稿。
+  if (row.title.trim() === title) applyRefreshedRecognition(row, result);
+}
+
+/** 标题编辑结束后重新匹配识别方式。 */
+async function refreshEditedTitle(row: ReviewRow) {
+  const title = row.title.trim();
+  if (!row.pendingRecognition?.has(title)) return;
+  try {
+    await refreshPageRecognition(row, title);
+  } catch (cause) {
+    if (row.title.trim() === title) {
+      ElMessage.warning(pptSourceErrorMessage(cause, '标题识别方式匹配失败，请重新进入标题框后重试'));
+    }
+  }
 }
 
 /** 刷新引用同一标题的页面识别设置。 */
@@ -537,8 +530,8 @@ async function saveRecognitionSettings() {
 
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
 const missingContactCount = computed(() => pendingRows.value.filter(row => row.section && !boardContactId(row.section)).length);
-const missingHandlerCount = computed(() => boardHandlerOptions.value ? 0 : reviewRows.value.filter(
-  row => !row.skip && titleKey(row.title) && !titleHandlerIds(row.title).length).length);
+const missingHandlerCount = computed(() => chapterMode.value ? 0 : reviewRows.value.filter(
+  row => !row.skip && !usesDepartmentAssignment(row) && titleKey(row.title) && !titleHandlerIds(row.title).length).length);
 const canConfirm = computed(() => reviewLoaded.value && !pendingRows.value.length);
 const reviewFilters = computed(() => {
   const skippedCount = reviewRows.value.filter(row => row.skip).length;
@@ -562,73 +555,6 @@ const visibleReviewRows = computed(() => {
   });
 });
 const selectedReviewRow = computed(() => visibleReviewRows.value.find(row => row.page === selectedPage.value));
-const boardHandlerOptions = ref<PptImportBoardHandlerOptions>();
-const boardHandlerChoices = ref(new Map<string, Map<string, string[]>>());
-const syncedBoardHandlers = ref(new Map<string, Set<string>>());
-const boardHandlerDepartment = ref('');
-const boardReuseTarget = ref('');
-const boardReuseOpen = ref(false);
-const selectedHandlerBoard = computed(() => selectedReviewRow.value?.section.trim() ?? '');
-const boardReuseSources = computed(() => reviewSections.value.filter(board => board !== boardReuseTarget.value
-  && Object.keys(boardHandlerPeople(board)).length));
-const activeBoardHandlerIds = computed(() =>
-  boardHandlerChoices.value.get(selectedHandlerBoard.value)?.get(boardHandlerDepartment.value) ?? []);
-const syncActiveBoardHandlers = computed(() =>
-  syncedBoardHandlers.value.get(selectedHandlerBoard.value)?.has(boardHandlerDepartment.value) ?? false);
-const canSyncActiveBoardHandlers = computed(() => canMaintainDefaults.value
-  && boardHandlerOptions.value?.defaultBoardDepartments.includes(boardHandlerDepartment.value));
-
-watch(selectedHandlerBoard, () => {
-  boardHandlerDepartment.value = boardHandlerOptions.value?.departments[0] ?? '';
-  searchHandlers('');
-});
-
-function boardHandlerPeople(board: string): PptBoardHandlerPeople {
-  const saved = boardHandlerOptions.value?.boards[board] ?? {};
-  const added = boardHandlerChoices.value.get(board);
-  const departments = new Set([...Object.keys(saved), ...(added?.keys() ?? [])]);
-  const groups: PptBoardHandlerPeople = {};
-  for (const department of departments) {
-    const configured = (saved[department] ?? []).map(person => ({
-      userId: person.userId, name: person.name, department: person.depts.join('、'),
-    }));
-    const ids = (added?.get(department) ?? []).filter(id => !configured.some(person => person.userId === id));
-    const people = [...configured, ...ids.map(id => ({ userId: id, name: boardContactName(id), department }))];
-    if (people.length) groups[department] = people;
-  }
-  return groups;
-}
-
-function setBoardHandlers(board: string, department: string, ids: string[]) {
-  const choices = boardHandlerChoices.value.get(board) ?? new Map<string, string[]>();
-  choices.set(department, ids);
-  boardHandlerChoices.value.set(board, choices);
-}
-
-function setBoardHandlerSync(enabled: boolean) {
-  const board = selectedHandlerBoard.value;
-  const departments = syncedBoardHandlers.value.get(board) ?? new Set<string>();
-  if (enabled) departments.add(boardHandlerDepartment.value);
-  else departments.delete(boardHandlerDepartment.value);
-  syncedBoardHandlers.value.set(board, departments);
-}
-
-function applyBoardHandlerReuse(groups: PptBoardHandlerPeople) {
-  const board = boardReuseTarget.value;
-  for (const [department, people] of Object.entries(groups)) {
-    const ids = boardHandlerChoices.value.get(board)?.get(department) ?? [];
-    setBoardHandlers(board, department, [...new Set([...ids, ...people.map(person => person.userId)])]);
-  }
-  boardReuseOpen.value = false;
-}
-
-function openBoardHandlerReuse(board: string) {
-  boardReuseTarget.value = board;
-  boardReuseOpen.value = true;
-}
-
-const hasOtherBoardHandlers = computed(() => reviewSections.value.some(board => board !== selectedHandlerBoard.value
-  && Object.keys(boardHandlerPeople(board)).length));
 const selectedHandlerTitle = computed(() => titleKey(selectedReviewRow.value?.title ?? ''));
 const savedHandlersForReview = computed(() => savedTitleHandlers.value.get(selectedHandlerTitle.value) ?? []);
 const draftHandlersForReview = computed(() => handlerChoices.value.get(selectedHandlerTitle.value) ?? []);
@@ -678,18 +604,12 @@ watch([selectedPage, reviewList, reviewFilter, reviewSearch], () => {
   if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
 }, { flush: 'post' });
 
-/** 打开板块和联系人选择窗口，具备全局维护权限时可新建板块。 */
-function openBoardEditor(row: ReviewRow, assignUnassigned = false, createBoard = false) {
-  if (createBoard && !canMaintainDefaults.value) return;
+/** 打开已有板块及其联系人选择窗口。 */
+function openBoardEditor(row: ReviewRow, assignUnassigned = false) {
   editingRow.value = row;
   assigningUnassigned.value = assignUnassigned;
-  const title = row.title.replace(titlePrefix, '').trim();
-  const section = row.section || title;
-  const exists = boardOptions.value.includes(section);
-  boardMode.value = canMaintainDefaults.value && (createBoard || (row.section && !exists)) ? 'board' : 'existing';
-  existingBoard.value = exists ? section : '';
-  boardName.value = !createBoard && boardMode.value === 'board' ? row.section : '';
-  boardContactIds.value = createBoard ? [] : ownerChoices.value.get(section)?.split(',') ?? [];
+  existingBoard.value = boardOptions.value.includes(row.section) ? row.section : '';
+  boardContactIds.value = ownerChoices.value.get(existingBoard.value)?.split(',') ?? [];
   void searchEditorContacts('');
   boardEditorOpen.value = true;
 }
@@ -831,17 +751,8 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
   try {
     const [review, people] = await Promise.all([load(), listPptPeople()]);
     const known = new Map(people.map(person => [person.userId, person]));
-    boardHandlerOptions.value = review.boardHandlerOptions ?? undefined;
-    boardHandlerChoices.value = new Map();
-    syncedBoardHandlers.value = new Map();
-    boardHandlerDepartment.value = boardHandlerOptions.value?.departments[0] ?? '';
-    for (const groups of Object.values(boardHandlerOptions.value?.boards ?? {})) {
-      for (const members of Object.values(groups)) {
-        for (const person of members) {
-          known.set(person.userId, { userId: person.userId, name: person.name, department: person.depts.join('、') });
-        }
-      }
-    }
+    chapterMode.value = review.chapterMode;
+    noBoardMode.value = review.noBoardMode;
     const handlers = Object.entries(review.titleHandlers ?? {});
     for (const [, members] of handlers) {
       for (const person of members) {
@@ -863,7 +774,8 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         page: page.page,
         originalTitle: titleMatch?.originalTitle ?? page.title ?? '',
         title: page.title ?? '',
-        section: page.departmentRouted && !boardHandlerOptions.value ? '' : page.section ?? '',
+        section: ((!page.departmentRouted || chapterMode.value) && !noBoardMode.value && boardOptions.value.includes(page.section ?? ''))
+          ? page.section ?? '' : '',
         departmentRouted: page.departmentRouted,
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
         recognitionMethod: useRules ? 'rules' : 'default',
@@ -898,27 +810,18 @@ async function confirmReview() {
   busy.value = true;
   reviewError.value = '';
   try {
-    const submittedBoards = new Set<string>();
     const assignments: PptImportAssignment[] = reviewRows.value.map(row => {
-      if (row.departmentRouted && (!boardHandlerOptions.value || !row.section)) {
-        return { page: row.page, title: row.title, recognitionMode: row.skip ? 'NO_SCAN' : reviewRecognitionMode(row) || 'FULL',
-          section: '', owner: null, skip: row.skip, remember: false };
-      }
-      const section = row.section.trim();
-      const owner = row.skip || configuredContacts.value.has(section) ? null : ownerChoices.value.get(section) || null;
-      const boardHandlers = !row.skip && boardHandlerOptions.value && !submittedBoards.has(section)
-        ? [...(boardHandlerChoices.value.get(section) ?? [])].filter(([, userIds]) => userIds.length).map(([department, userIds]) => ({
-          department, userIds, remember: syncedBoardHandlers.value.get(section)?.has(department) ?? false,
-        })) : undefined;
-      if (boardHandlers?.length) submittedBoards.add(section);
-      // 页面归属随版本保存，新建板块和记住默认联系人需要全局维护权限。
-      return { page: row.page, title: row.title, recognitionMode: reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined),
+      const departmentAssignment = usesDepartmentAssignment(row);
+      const section = departmentAssignment ? '' : row.section.trim();
+      const owner = row.skip || departmentAssignment || configuredContacts.value.has(section)
+        ? null : ownerChoices.value.get(section) || null;
+      // 页面归属随版本保存，只有具备全局维护权限时才维护默认联系人。
+      const recognitionMode = row.skip && departmentAssignment ? 'NO_SCAN' : reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined);
+      return { page: row.page, title: row.title, recognitionMode,
         useDefaultRecognition: row.recognition && row.recognitionMethod === 'default' ? true : undefined,
         refreshRecognition: reviewTarget.value && row.refreshedRecognition?.has(row.title.trim()) ? true : undefined,
         section, owner, rememberOwner: canMaintainDefaults.value && !!owner, skip: row.skip, remember: false,
-        handlers: row.skip || boardHandlerOptions.value ? undefined : titleHandlerIds(row.title),
-        boardHandlers,
-        createBoard: canMaintainDefaults.value && !row.skip && !reviewSections.value.includes(section) };
+        handlers: row.skip || chapterMode.value || departmentAssignment ? undefined : titleHandlerIds(row.title) };
     });
     if (target) {
       await confirmPptImport(target, assignments);
@@ -1288,7 +1191,7 @@ onMounted(async () => {
                       imageUrl: reviewPreviewUrl, renderStatus: 'READY' } : undefined" />
                 </div>
                 <div class="review-fields">
-                  <div v-if="selectedReviewRow.titleMatch && !selectedReviewRow.departmentRouted" class="review-field">
+                  <div v-if="selectedReviewRow.titleMatch" class="review-field">
                     <label id="ppt-review-title-match-label">匹配标题</label>
                     <el-select :model-value="selectedReviewRow.titleCandidateIndex" :disabled="busy"
                       class="review-title-match-select"
@@ -1300,15 +1203,16 @@ onMounted(async () => {
                     </el-select>
                     <p class="review-field-hint review-original-title">原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</p>
                   </div>
-                  <label v-if="selectedReviewRow.titleCandidateIndex < 0 && !selectedReviewRow.departmentRouted" class="review-field" for="ppt-review-title">
+                  <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
                     <el-input id="ppt-review-title" :model-value="selectedReviewRow.title" maxlength="512" placeholder="无标题，可留空"
-                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)" />
+                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)"
+                      @blur="refreshEditedTitle(selectedReviewRow)" />
                   </label>
                   <div class="review-field">
                     <div class="review-field-heading">
                       <span>识别方式</span>
-                      <el-button v-if="canMaintainDefaults && !selectedReviewRow.departmentRouted" type="primary" plain size="small"
+                      <el-button v-if="canMaintainDefaults" type="primary" plain size="small"
                         :disabled="busy || !selectedReviewRow.title.trim()"
                         @click="openRecognitionEditor(selectedReviewRow)">
                         {{ selectedReviewRow.pendingRecognition?.has(selectedReviewRow.title.trim()) ? '重新匹配规则' : '配置识别方式' }}
@@ -1323,13 +1227,12 @@ onMounted(async () => {
                       <el-option v-for="[value, label] in pptManualRecognitionOptions" :key="value" :label="label" :value="value" />
                     </el-select>
                   </div>
-                  <div v-if="!selectedReviewRow.departmentRouted || (boardHandlerOptions && selectedHandlerBoard)" class="review-field">
+                  <div v-if="!usesDepartmentAssignment(selectedReviewRow)" class="review-field">
                     <div class="review-field-heading">
                       <label id="ppt-review-board-label">所属板块</label>
-                      <el-button v-if="canMaintainDefaults" link type="primary" :disabled="busy || selectedReviewRow.skip"
-                        @click="openBoardEditor(selectedReviewRow, false, true)">新建板块</el-button>
                     </div>
                     <el-select v-model="selectedReviewRow.section" filterable placeholder="选择已有板块"
+                      no-data-text="请先在参数配置中维护板块"
                       aria-labelledby="ppt-review-board-label" :disabled="busy || selectedReviewRow.skip">
                       <el-option v-for="section in boardOptions" :key="section" :label="section" :value="section" />
                     </el-select>
@@ -1356,58 +1259,10 @@ onMounted(async () => {
                       <small v-else>请至少选择一位板块联系人。</small>
                     </template>
                   </div>
-                  <div v-if="boardHandlerOptions && !selectedReviewRow.skip && (!selectedReviewRow.departmentRouted || selectedHandlerBoard)"
-                    class="review-field review-contact review-title-handlers">
-                    <div class="review-field-heading">
-                      <label>板块经办人</label>
-                      <el-button v-if="selectedHandlerBoard" link type="primary" :disabled="busy || !hasOtherBoardHandlers"
-                        @click="openBoardHandlerReuse(selectedHandlerBoard)">复用其他板块经办人</el-button>
-                    </div>
-                    <small v-if="!selectedHandlerBoard">请先选择所属板块。</small>
-                    <template v-else>
-                      <div v-for="(people, department) in boardHandlerPeople(selectedHandlerBoard)" :key="department"
-                        class="review-field-hint">
-                        <strong>{{ department }}</strong>
-                        <PptBoardContactList :user-ids="people.map(person => person.userId).join(',')"
-                          :names="people.map(person => person.name).join('、')" :label="`${department}板块经办人`" />
-                      </div>
-                      <template v-if="boardHandlerOptions.departments.length">
-                        <el-select v-model="boardHandlerDepartment" aria-label="责任部门" :disabled="busy"
-                          placeholder="选择责任部门" filterable @change="searchHandlers('')">
-                          <el-option v-for="department in boardHandlerOptions.departments" :key="department"
-                            :label="department" :value="department" />
-                        </el-select>
-                        <el-select :key="`${selectedHandlerBoard}-${boardHandlerDepartment}`"
-                          :model-value="activeBoardHandlerIds" aria-label="补充板块经办人" multiple filterable remote
-                          remote-show-suffix :reserve-keyword="false" collapse-tags collapse-tags-tooltip
-                          placeholder="搜索并补充经办人，可多选" :disabled="busy || !boardHandlerDepartment"
-                          :remote-method="searchHandlers" :loading="handlerLoading"
-                          :no-data-text="handlerSearchFailed ? '搜索失败，请重试' : '未找到经办人'"
-                          @update:model-value="setBoardHandlers(selectedHandlerBoard, boardHandlerDepartment, $event)">
-                          <el-option v-for="person in handlerOptions(activeBoardHandlerIds)" :key="person.userId"
-                            :label="boardContactLabel(person.userId)" :value="person.userId"
-                            :disabled="boardHandlerOptions.boards[selectedHandlerBoard]?.[boardHandlerDepartment]?.some(entry => entry.userId === person.userId)" />
-                        </el-select>
-                        <el-checkbox v-if="activeBoardHandlerIds.length && canSyncActiveBoardHandlers"
-                          :model-value="syncActiveBoardHandlers" :disabled="busy"
-                          @change="setBoardHandlerSync($event === true)">同步到板块默认配置</el-checkbox>
-                        <small v-if="boardHandlerDepartment && !boardHandlerPeople(selectedHandlerBoard)[boardHandlerDepartment]">
-                          {{ boardHandlerOptions.contactFallbackDepartments.includes(boardHandlerDepartment)
-                            ? '关键词未匹配到经办人时，由板块默认联系人兜底。没有默认联系人则待分派。'
-                            : '该部门暂无板块经办人，关键词未匹配到经办人时保留为待分派。' }}
-                        </small>
-                        <p class="review-field-hint">关键词经办人优先。补选名单默认用于本版本。</p>
-                      </template>
-                      <small v-else>当前没有使用板块经办人兜底的部门配置。</small>
-                    </template>
-                  </div>
-                  <div v-else-if="!boardHandlerOptions && titleKey(selectedReviewRow.title) && !selectedReviewRow.skip && !selectedReviewRow.departmentRouted" :key="`handlers-${titleKey(selectedReviewRow.title)}`"
+                  <div v-if="!chapterMode && titleKey(selectedReviewRow.title) && !selectedReviewRow.skip && !usesDepartmentAssignment(selectedReviewRow)" :key="`handlers-${titleKey(selectedReviewRow.title)}`"
                     class="review-field review-contact review-title-handlers">
                     <div class="review-field-heading">
                       <label id="ppt-review-handlers-label">标题经办人</label>
-                      <el-button link type="primary" :disabled="busy" @click="openHandlerReuse(selectedReviewRow.title)">
-                        复用其他标题经办人
-                      </el-button>
                     </div>
                     <div v-if="savedHandlersForReview.length" class="review-saved-handlers">
                       <span>已配置</span>
@@ -1499,12 +1354,6 @@ onMounted(async () => {
         <p v-else class="review-handler-list-empty" role="status">暂无经办人</p>
       </div>
     </el-dialog>
-    <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :existing-ids="reuseExistingIds"
-      :saving="busy" note="将来源标题的经办人追加到当前标题，已有人员自动去重。名单随导入一起提交。"
-      @apply="addReusedHandlers" />
-    <PptBoardHandlerReuseDialog v-if="boardReuseOpen" v-model="boardReuseOpen" :boards="boardReuseSources"
-      :load-people="boardHandlerPeople" :existing="boardHandlerPeople(boardReuseTarget)"
-      note="所选经办人按责任部门追加到当前板块，随本版本保存。" @apply="applyBoardHandlerReuse" />
     <el-dialog v-model="recognitionEditorOpen" title="配置识别方式" class="ppt-dialog" width="min(680px, 94vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">
       <el-form label-position="top" :disabled="busy || recognitionSaved" @submit.prevent="saveRecognitionSettings">
@@ -1524,25 +1373,16 @@ onMounted(async () => {
         </el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="boardEditorOpen" :title="boardMode === 'board' ? '新建板块' : '分配板块'" class="ppt-dialog" width="min(480px, 92vw)"
+    <el-dialog v-model="boardEditorOpen" title="分配板块" class="ppt-dialog" width="min(480px, 92vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false">
       <p class="board-editor-title">{{ assigningUnassigned ? '为未归属页面指定同一板块' : editingRow?.title || '无标题' }}</p>
       <el-form label-position="top" @submit.prevent="applyBoard">
-        <el-form-item label="板块归属">
-          <el-radio-group v-model="boardMode" @change="boardContactIds = []">
-            <el-radio-button value="existing">选择已有板块</el-radio-button>
-            <el-radio-button v-if="canMaintainDefaults" value="board">新建板块</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-        <el-form-item v-if="boardMode === 'existing'" label="已有板块">
-          <el-select v-model="existingBoard" placeholder="选择板块" no-data-text="暂无已有板块" filterable @change="boardContactIds = []">
+        <el-form-item label="已有板块">
+          <el-select v-model="existingBoard" placeholder="选择板块" no-data-text="请先在参数配置中维护板块" filterable @change="boardContactIds = []">
             <el-option v-for="section in boardOptions" :key="section" :value="section" :label="section" />
           </el-select>
         </el-form-item>
-        <el-form-item v-else label="新板块名称" :error="duplicateBoard ? '板块已存在，请选择已有板块' : undefined">
-          <el-input v-model="boardName" maxlength="512" placeholder="输入板块名称" />
-        </el-form-item>
-        <el-form-item v-if="draftSection && !duplicateBoard" label="板块联系人" required>
+        <el-form-item v-if="draftSection" label="板块联系人" required>
           <PptBoardContactList v-if="draftContact" :user-ids="draftContact" :names="boardContactNames(draftContact)" />
           <el-select v-else v-model="boardContactIds" class="board-contact-picker" multiple
             :reserve-keyword="false"

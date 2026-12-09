@@ -830,6 +830,7 @@ export interface PptImportAssignment {
   skip: boolean;
   remember: boolean;
   createBoard?: boolean;
+  boardSortNo?: number;
   rememberOwner?: boolean;
   deferOwner?: boolean;
   title?: string;
@@ -846,12 +847,6 @@ export interface PptImportBoardHandlerSelection {
   remember: boolean;
 }
 
-export interface PptImportBoardHandlerOptions {
-  departments: string[];
-  contactFallbackDepartments: string[];
-  defaultBoardDepartments: string[];
-  boards: Record<string, Record<string, PptTitleHandlerPerson[]>>;
-}
 /** 材料导入预览的页面、板块及联系人数据。 */
 type PptImportReview = {
   pages: PptImportPage[];
@@ -859,7 +854,9 @@ type PptImportReview = {
   contacts: Record<string, string>;
   contactNames?: Record<string, string>;
   titleHandlers: Record<string, PptTitleHandlerPerson[]>;
-  boardHandlerOptions?: PptImportBoardHandlerOptions | null;
+  chapterMode: boolean;
+  noBoardMode: boolean;
+  chapterSections?: Record<number, string>;
   thumbnails: Record<number, string>;
   titleMatches?: Record<number, PptImportTitleMatch>;
   recognitionByPage?: Record<number, PptImportRecognition>;

@@ -747,9 +747,8 @@ public class PptAnomalyService {
         return "CHAPTER".equals(persistence.materialTypeSectionMode(typeId));
     }
 
-    /** 章节归属模式的“章节序号 → 板块名”映射，未配置序号的板块不参与归属；标题预设模式返回空映射。 */
-    private Map<Integer, String> chapterSectionMap(long typeId) {
-        if (!chapterSectionMode(typeId)) return Map.of();
+    /** 读取已启用章节归属的材料类型中可参与匹配的板块。 */
+    private Map<Integer, String> configuredChapterSections(long typeId) {
         var sections = new LinkedHashMap<Integer, String>();
         for (var row : persistence.boardSections(typeId)) {
             if (row.sortNo() != null && row.sortNo() > 0) sections.putIfAbsent(row.sortNo(), row.name());
@@ -1615,11 +1614,9 @@ public class PptAnomalyService {
                                Map<String, List<DirectoryPerson>> titleHandlers,
                                Map<Integer, ImportTitleMatch> titleMatches,
                                Map<Integer, ImportRecognition> recognitionByPage,
-                               ImportBoardHandlerOptions boardHandlerOptions) {}
-
-    public record ImportBoardHandlerOptions(List<String> departments, List<String> contactFallbackDepartments,
-                                            List<String> defaultBoardDepartments,
-                                            Map<String, Map<String, List<DirectoryPerson>>> boards) {}
+                               boolean chapterMode,
+                               boolean noBoardMode,
+                               Map<Integer, String> chapterSections) {}
 
     public record ImportBoardHandlerSelection(String department, List<String> userIds, boolean remember) {}
 
@@ -1632,13 +1629,13 @@ public class PptAnomalyService {
                                    boolean createBoard, boolean rememberOwner, boolean deferOwner,
                                    String title, String recognitionMode, List<String> handlers,
                                    boolean useDefaultRecognition, boolean refreshRecognition,
-                                   List<ImportBoardHandlerSelection> boardHandlers) {
+                                   List<ImportBoardHandlerSelection> boardHandlers, Integer boardSortNo) {
         public ImportAssignment(int page, String section, String owner, boolean skip, boolean remember,
                                 boolean createBoard, boolean rememberOwner, boolean deferOwner,
                                 String title, String recognitionMode, List<String> handlers,
                                 boolean useDefaultRecognition, boolean refreshRecognition) {
             this(page, section, owner, skip, remember, createBoard, rememberOwner, deferOwner,
-                    title, recognitionMode, handlers, useDefaultRecognition, refreshRecognition, null);
+                    title, recognitionMode, handlers, useDefaultRecognition, refreshRecognition, null, null);
         }
         public ImportAssignment(int page, String section, String owner, boolean skip, boolean remember,
                                 boolean createBoard, boolean rememberOwner, boolean deferOwner,
@@ -1683,7 +1680,10 @@ public class PptAnomalyService {
                 .filter(version -> "ANALYZED".equals(version.status()))
                 .findFirst().map(Version::id).orElse(null);
         var previousPages = previousTitlePages(previous);
-        var titles = importTitleSections(previousPages, typeId);
+        String sectionMode = persistence.materialTypeSectionMode(typeId);
+        boolean chapterMode = "CHAPTER".equals(sectionMode);
+        boolean noBoardMode = "NONE".equals(sectionMode);
+        var titles = chapterMode || noBoardMode ? Map.<String, String>of() : importTitleSections(previousPages, typeId);
         var pages = new ArrayList<PptAnomalyMapper.PageAssignment>();
         var originalTitles = new LinkedHashMap<Integer, String>();
         var pageTexts = new LinkedHashMap<Integer, String>();
@@ -1696,7 +1696,7 @@ public class PptAnomalyService {
         var scopedScans = new HashSet<Integer>();
         var candidates = new ArrayList<PptAnomalyMapper.AnalysisSlide>();
         // 章节归属模式预加载板块序号映射，解析不到的页面维持待识别。
-        var chapterSections = chapterSectionMap(typeId);
+        var chapterSections = chapterMode ? configuredChapterSections(typeId) : Map.<Integer, String>of();
         try (InputStream input = file.getInputStream()) {
             parseSlides(typeId, input, previousPages, Map.of(), scanDepartmentPages, chapterSections,
                 scanDepartmentPages ? scopedScans : null,
@@ -1706,8 +1706,8 @@ public class PptAnomalyService {
                 if (chapter != null) chapters.put(page, chapter);
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null) recognitionByPage.put(page, recognition);
-                // 章节归属命中的板块优先于标题默认映射。
-                String section = chapterSection != null ? chapterSection
+                // 章节归属只采用当前页的章节号，避免同名页沿用其他章节的板块。
+                String section = chapterMode ? chapterSection
                         : match == null ? titles.getOrDefault(title, titles.get(unnumberedTitle(title)))
                         : titleMatches.get(page).candidates().get(0).section();
                 pages.add(new PptAnomalyMapper.PageAssignment(page, title,
@@ -1737,6 +1737,10 @@ public class PptAnomalyService {
         var auto = new PptImportSnapshotWriter(persistence, mapper)
                 .automaticallyRoutedPages(candidates, routingKeywords, departmentIgnores, routing);
         var routedPages = pages.stream().map(page -> {
+            if (chapterMode && page.section() == null) {
+                return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), null,
+                        page.skipped(), page.mode(), page.excluded());
+            }
             if (auto.contains(page.page())) {
                 return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(), false,
                         page.mode(), false, true);
@@ -1767,6 +1771,8 @@ public class PptAnomalyService {
             var configuredTitles = new HashSet<String>();
             var dictionary = new PageDictionary(PageMode.OUT_OF_SCOPE, configuredPageRules(configuredTitles, typeId));
             String name = title.strip();
+            String matched = matchingTitle(name, configuredTitles);
+            if (matched != null) name = matched;
             var result = resolvePageRule(dictionary, persistence.scanRules(typeId), name, pageNo,
                     pageFeatureText(show.getSlides().get(pageNo - 1)), configuredTitles.contains(name));
             return new ImportRecognitionPreview(result.defaultRule().mode().name(), result.recognition());
@@ -1812,28 +1818,45 @@ public class PptAnomalyService {
     public ImportReview reviewImport(long versionId, String userId) {
         lockImport(versionId, userId);
         long typeId = versionMaterialScope(versionId);
+        String sectionMode = persistence.materialTypeSectionMode(typeId);
+        boolean chapterMode = "CHAPTER".equals(sectionMode);
+        boolean noBoardMode = "NONE".equals(sectionMode);
         prepareSlides(versionId);
-        persistence.snapshotSections(versionId);
+        if (!chapterMode && !noBoardMode) persistence.snapshotSections(versionId);
         Long previous = persistence.previousAnalyzed(versionId);
         Map<String, String> previousSections = new java.util.HashMap<>();
         var previousPages = previousTitlePages(previous);
         previousPages.forEach(page -> previousSections.putIfAbsent(page.title(), page.section()));
         var pages = persistence.pageAssignments(versionId).stream().map(page -> {
-            if (page.departmentRouted() || page.skipped() || page.section() != null) return page;
+            if (noBoardMode) {
+                return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), null, page.skipped(),
+                        page.mode(), page.excluded(), page.departmentRouted());
+            }
+            if (chapterMode || page.departmentRouted() || page.skipped() || page.section() != null) return page;
             return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), previousSections.get(page.title()),
                     false, page.mode(), page.excluded());
         }).toList();
         var titleMatches = new LinkedHashMap<Integer, ImportTitleMatch>();
         var recognitionByPage = new LinkedHashMap<Integer, ImportRecognition>();
         var savedTitles = new HashMap<Integer, String>();
+        var parsedChapterSections = new HashMap<Integer, String>();
         pages.forEach(page -> savedTitles.put(page.page(), page.title()));
-        var titles = importTitleSections(previousPages, typeId);
+        var titles = chapterMode || noBoardMode ? Map.<String, String>of() : importTitleSections(previousPages, typeId);
+        var chapterSections = chapterMode ? configuredChapterSections(typeId) : Map.<Integer, String>of();
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
-            // 已保存的页面归属在解析时固化，此处只补齐标题候选和识别范围展示。
-            parseSlides(typeId, input, previousPages, Map.of(), false, Map.of(), (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
+            // 旧的待确认版本可能已经按标题预填板块，章节模式重新从原件校准。
+            parseSlides(typeId, input, previousPages, Map.of(), false, chapterSections, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
+                if (chapterMode) parsedChapterSections.put(page, chapterSection);
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null && title.equals(savedTitles.get(page))) recognitionByPage.put(page, recognition);
             });
+            if (chapterMode) {
+                pages = pages.stream().map(page -> {
+                    String section = parsedChapterSections.getOrDefault(page.page(), page.section());
+                    return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), section, page.skipped(),
+                            page.mode(), page.excluded(), section != null && page.departmentRouted());
+                }).toList();
+            }
         } catch (ResponseStatusException e) {
             if (e.getStatusCode() != HttpStatus.NOT_FOUND) throw e;
         } catch (IOException e) {
@@ -1855,33 +1878,16 @@ public class PptAnomalyService {
             contacts.put(section, person.userId());
             contactNames.put(person.userId(), person.name());
         });
-        boolean chapterMode = chapterSectionMode(typeId);
-        return new ImportReview(pages, sections, persistence.sections(typeId), boardOwners, versionOwners, priorOwners,
-                contacts, contactNames, Map.of(), chapterMode ? Map.of() : configuredTitleHandlers(typeId),
-                titleMatches, recognitionByPage, chapterMode ? importBoardHandlerOptions(typeId, departmentRouting(typeId)) : null);
-    }
-
-    private ImportBoardHandlerOptions importBoardHandlerOptions(long typeId, PptDepartmentRouting routing) {
-        var departments = new java.util.TreeSet<String>();
-        persistence.routingKeywords(typeId).forEach(row -> departments.add(row.department()));
-        departments.addAll(routing.policies().keySet());
-        departments.removeIf(department -> {
-            var policy = routing.policy(department);
-            return policy != null && !"BOARD".equals(policy.handlerSource());
-        });
-        var contactFallback = departments.stream().filter(department -> routing.policy(department) == null).toList();
-        var defaultBoardDepartments = departments.stream().filter(department -> routing.policy(department) != null).toList();
-        var ids = defaultBoardDepartments.stream().map(routing::policy).flatMap(policy -> policy.boardHandlers().values().stream())
-                .flatMap(List::stream).distinct().toList();
-        var directory = ledgerPeople(ids);
-        var boards = new LinkedHashMap<String, Map<String, List<DirectoryPerson>>>();
-        for (String department : defaultBoardDepartments) {
-            routing.policy(department).boardHandlers().forEach((board, handlers) -> {
-                var people = handlers.stream().map(directory::get).filter(Objects::nonNull).toList();
-                if (!people.isEmpty()) boards.computeIfAbsent(board, key -> new LinkedHashMap<>()).put(department, people);
-            });
-        }
-        return new ImportBoardHandlerOptions(List.copyOf(departments), contactFallback, defaultBoardDepartments, boards);
+        String sectionMode = persistence.materialTypeSectionMode(typeId);
+        boolean chapterMode = "CHAPTER".equals(sectionMode);
+        boolean noBoardMode = "NONE".equals(sectionMode);
+        List<String> boards = noBoardMode ? List.of() : chapterMode
+                ? persistence.boardSections(typeId).stream().map(PptAnomalyMapper.BoardSection::name).toList()
+                : persistence.sections(typeId);
+        return new ImportReview(pages, sections, boards, boardOwners, versionOwners, priorOwners,
+                contacts, contactNames, Map.of(), chapterMode || noBoardMode ? Map.of() : configuredTitleHandlers(typeId),
+                titleMatches, recognitionByPage, chapterMode, noBoardMode,
+                chapterMode ? configuredChapterSections(typeId) : Map.of());
     }
 
     private Map<String, Map<String, List<String>>> versionBoardHandlers(long versionId) {
@@ -1971,24 +1977,30 @@ public class PptAnomalyService {
     private void confirmImport(long versionId, String userId, List<ImportAssignment> assignments, boolean configuredImport) {
         lockImport(versionId, userId);
         long typeId = versionMaterialScope(versionId);
-        boolean chapterMode = configuredImport && chapterSectionMode(typeId);
-        boolean syncBoardHandlers = chapterMode && assignments.stream().filter(Objects::nonNull)
+        if (assignments.stream().filter(Objects::nonNull).anyMatch(ImportAssignment::createBoard)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请先在参数配置中维护板块，再选择已有板块");
+        }
+        boolean syncBoardHandlers = configuredImport && assignments.stream().filter(Objects::nonNull)
                 .filter(assignment -> !assignment.skip() && assignment.boardHandlers() != null)
                 .flatMap(assignment -> assignment.boardHandlers().stream())
                 .anyMatch(selection -> selection != null && selection.remember());
+        // 部门配置流程先锁督办人配置，再锁材料类型，导入沿用相同顺序。
         var boardHandlerAccess = syncBoardHandlers
                 ? configDepartmentAccess(userId, persistence.feedbackSupervisorConfig(true)) : null;
-        // 导入与配置页对全局默认板块和标题使用同一权限。
+        // 默认配置维护与参数配置使用同一把材料类型锁。
         boolean maintainDefaults = canManageBoardsAndTitles(userId);
         if (maintainDefaults && typeId != 0 && !persistence.lockConfigMaterialTypes().contains(typeId)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "材料类型配置已变更，请重试");
         }
+        String sectionMode = persistence.materialTypeSectionMode(typeId);
+        boolean chapterMode = "CHAPTER".equals(sectionMode);
+        boolean noBoardMode = "NONE".equals(sectionMode);
         if (!maintainDefaults && assignments.stream().filter(Objects::nonNull)
-                .anyMatch(a -> a.createBoard() || a.remember() || a.rememberOwner())) {
+                .anyMatch(a -> a.remember() || a.rememberOwner())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有权限保存默认板块和标题配置");
         }
         prepareSlides(versionId);
-        persistence.snapshotSections(versionId);
+        if (!chapterMode && !noBoardMode) persistence.snapshotSections(versionId);
         var pending = new java.util.LinkedHashMap<Integer, PptAnomalyMapper.PageAssignment>();
         var pages = persistence.pageAssignments(versionId);
         if (configuredImport && pages.isEmpty()) {
@@ -2014,8 +2026,9 @@ public class PptAnomalyService {
                 ? importContacts(boardOwners, previousOwners(persistence, persistence.previousAnalyzed(versionId)),
                         persistence.importOwners(versionId))
                 : Map.of();
-        var boards = new java.util.HashSet<>(persistence.sections(typeId));
-        var newBoards = new java.util.HashSet<String>();
+        var boards = new HashSet<>(chapterMode
+                ? persistence.boardSections(typeId).stream().map(PptAnomalyMapper.BoardSection::name).toList()
+                : persistence.sections(typeId));
         var defaultOwners = new java.util.HashSet<String>();
         Map<String, ConfirmedTitleRule> confirmedTitles = new LinkedHashMap<>();
         Set<String> conflictingTitles = new HashSet<>();
@@ -2032,19 +2045,6 @@ public class PptAnomalyService {
         var configuredTitles = configuredImport ? configuredTitleNames(typeId) : Set.<String>of();
         Set<String> usedSections = new HashSet<>();
         for (var assignment : assignments) {
-            if (assignment != null && !assignment.skip() && assignment.createBoard() && assignment.section() != null) {
-                newBoards.add(assignment.section().trim());
-            }
-        }
-        if (maintainDefaults && "NONE".equals(persistence.materialTypeSectionMode(typeId))) {
-            // 导入确认也能创建板块或保存默认标题归属，复用配置页的单板块限制。
-            var added = new HashSet<>(newBoards);
-            assignments.stream().filter(Objects::nonNull).filter(a -> !a.skip() && a.remember())
-                    .map(ImportAssignment::section).filter(Objects::nonNull).map(String::trim)
-                    .filter(section -> !section.isEmpty()).forEach(added::add);
-            if (!added.isEmpty()) PptConfigMaterialTypes.requireSingleBoard(boards, added);
-        }
-        for (var assignment : assignments) {
             boolean corrected = configuredImport && assignment != null && assignment.recognitionMode() != null;
             var page = assignment == null ? null : corrected
                     ? pagesByNumber.get(assignment.page()) : pending.get(assignment.page());
@@ -2058,7 +2058,8 @@ public class PptAnomalyService {
                         || !CONFIGURABLE_PAGE_MODES.contains(assignment.recognitionMode())) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "页面标题或识别范围无效");
                 }
-                if (!assignment.skip() && (page.skipped() || assignment.useDefaultRecognition() || assignment.refreshRecognition()
+                if (!assignment.skip() && (page.skipped() || (noBoardMode && !page.departmentRouted())
+                        || assignment.useDefaultRecognition() || assignment.refreshRecognition()
                         || !Objects.equals(page.title(), assignment.title().strip())
                         || !Objects.equals(page.mode(), assignment.recognitionMode()))) {
                     corrections.put(page.page(), assignment);
@@ -2067,15 +2068,14 @@ public class PptAnomalyService {
             String section = assignment.skip() || assignment.section() == null || assignment.section().isBlank()
                     ? null : assignment.section().trim();
             String owner = assignment.skip() ? null : assignment.deferOwner() ? "" : assignment.owner();
-            if (configuredImport && page.departmentRouted() && !assignment.skip() && section == null) {
-                if (assignment.createBoard() || assignment.remember() || assignment.rememberOwner()) {
-                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "按部门分派的页面无需保存默认板块");
+            if (configuredImport && (noBoardMode || (!chapterMode && page.departmentRouted() && section == null))) {
+                if (section != null || owner != null || assignment.remember() || assignment.rememberOwner()) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "按部门分派的页面无需设置板块和联系人");
                 }
-                if (corrected && !Objects.equals(page.title(), assignment.title().strip())) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "按部门分派的页面标题已变化，请重新核对");
-                }
-                if (corrected && !Objects.equals(page.mode(), assignment.recognitionMode())) {
-                    corrections.put(page.page(), assignment);
+                persistence.setPageAssignment(versionId, page.page(), null, null, assignment.skip());
+                if (corrected && assignment.skip()) {
+                    persistence.updatePageRecognition(versionId, page.page(), assignment.title().strip(),
+                            write(List.of()), assignment.recognitionMode());
                 }
                 continue;
             }
@@ -2083,9 +2083,6 @@ public class PptAnomalyService {
             if (configuredImport) {
                 if (!corrected && page.section() != null) {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "已匹配页面的板块与联系人不能修改，请重新打开配置");
-                }
-                if (assignment.createBoard() && boards.contains(section)) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已存在，请选择已有板块");
                 }
                 var contact = section == null ? null : contacts.get(section);
                 if (contact != null) {
@@ -2118,7 +2115,7 @@ public class PptAnomalyService {
                     }
                 }
                 if (assignment.boardHandlers() != null && !assignment.boardHandlers().isEmpty()) {
-                    if (!chapterMode || !boards.contains(section) && !newBoards.contains(section)) {
+                    if (!chapterMode || !boards.contains(section)) {
                         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择章节归属材料的板块");
                     }
                     for (var selection : assignment.boardHandlers()) {
@@ -2142,15 +2139,14 @@ public class PptAnomalyService {
                     }
                 }
             }
-            if (configuredImport && !assignment.skip() && (corrected || page.section() == null)
-                    && !boards.contains(section) && !newBoards.contains(section) && !Objects.equals(page.section(), section)) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择已有板块或新建板块");
+            if ((configuredImport || chapterMode) && !assignment.skip() && !boards.contains(section)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择参数配置中已有的板块");
             }
             if (!corrected && page.section() != null && (!page.section().equals(section) || assignment.remember())) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "页面归属已变化，请刷新后确认");
             }
-            if (assignment.rememberOwner() || (!assignment.skip() && assignment.createBoard())) {
-                if (owner == null || owner.isBlank() || !(boards.contains(section) || newBoards.contains(section))) {
+            if (assignment.rememberOwner()) {
+                if (owner == null || owner.isBlank() || !boards.contains(section)) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择正式板块和板块联系人");
                 }
                 defaultOwners.add(section);
@@ -2164,7 +2160,7 @@ public class PptAnomalyService {
             }
             persistence.setPageAssignment(versionId, page.page(), section, owner, assignment.skip());
             // 版本内分派已保存，只有具备维护权限时才收集全局默认标题设置。
-            if (maintainDefaults && corrected && !assignment.skip() && (boards.contains(section) || newBoards.contains(section))) {
+            if (!chapterMode && maintainDefaults && corrected && !assignment.skip() && boards.contains(section)) {
                 String title = importTitleKey(assignment.title(), configuredTitles);
                 if (!title.isBlank()) {
                     var rule = new ConfirmedTitleRule(section, assignment.recognitionMode());
@@ -2177,7 +2173,10 @@ public class PptAnomalyService {
                         write(List.of()), assignment.recognitionMode());
             }
             if (!assignment.skip() && assignment.remember()) {
-                if (!boards.contains(section) && !newBoards.contains(section)) {
+                if (chapterMode) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "章节归属材料不支持保存默认标题归属");
+                }
+                if (!boards.contains(section)) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "只有正式板块可以保存默认标题归属");
                 }
                 String selectedTitle = corrected ? assignment.title() : page.title();
@@ -2194,13 +2193,19 @@ public class PptAnomalyService {
         if (!corrections.isEmpty()) {
             try (InputStream input = originalFile(versionId).resource().getInputStream()) {
                 parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), corrections, true, Map.of(),
-                        (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) ->
-                                persistence.updatePageRecognition(versionId, page, title, write(texts), mode.name()));
+                        (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
+                            persistence.updatePageRecognition(versionId, page, title, write(texts), mode.name());
+                            // 规则冲突修正后，纳入无板块材料的部门扫描。
+                            if (noBoardMode && canScanForDepartment(mode)) {
+                                persistence.saveSlideRouting(versionId, page, chapter, true);
+                            }
+                        });
             } catch (IOException e) {
                 throw new IllegalStateException("重新提取 PPT 页面失败", e);
             }
         }
-        if (pending.values().stream().anyMatch(page -> page.section() == null && !page.departmentRouted())) {
+        if (pending.values().stream().anyMatch(page -> chapterMode ? !boards.contains(page.section())
+                : page.section() == null && !page.departmentRouted())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请确认所有待归属页面");
         }
         if (configuredImport) {
@@ -2230,7 +2235,6 @@ public class PptAnomalyService {
                 if (!configuredOwners.contains(section) && owner != null && !owner.isBlank()) defaultOwners.add(section);
             }
         }
-        for (String board : newBoards) persistence.ensureBoard(board, typeId);
         var sharedBoards = maintainDefaults && !defaultOwners.isEmpty()
                 ? persistence.sharedConfigTypes("board") : List.<PptAnomalyMapper.SharedConfigType>of();
         for (String board : defaultOwners) {
@@ -3346,7 +3350,8 @@ public class PptAnomalyService {
     /** 按数据库配置提取页面正文及指定表格内容。 */
     private void parseSlides(long versionId, InputStream input) throws IOException {
         long typeId = versionMaterialScope(versionId);
-        var chapterSections = chapterSectionMap(typeId);
+        boolean chapterMode = chapterSectionMode(typeId);
+        var chapterSections = chapterMode ? configuredChapterSections(typeId) : Map.<Integer, String>of();
         var routing = departmentRouting(typeId);
         var keywords = routingKeywords(typeId, routing);
         boolean scanDepartmentPages = routing.defaultPolicy() != null || !keywords.isEmpty();
@@ -3381,6 +3386,13 @@ public class PptAnomalyService {
         }
         var auto = new PptImportSnapshotWriter(persistence, mapper)
                 .automaticallyRoutedPages(candidates, keywords, ignored, routing);
+        if (chapterMode) {
+            // 命中部门规则不能代替章节材料的页面板块确认。
+            var routedWithBoard = new HashSet<>(auto);
+            candidates.stream().filter(page -> page.section() == null)
+                    .forEach(page -> routedWithBoard.remove(page.pageNo()));
+            auto = routedWithBoard;
+        }
         for (var page : candidates) {
             if (scopedScans.contains(page.pageNo()) && !auto.contains(page.pageNo())) {
                 persistence.updatePageRecognition(versionId, page.pageNo(), page.title(), write(List.of()),
