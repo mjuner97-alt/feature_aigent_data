@@ -275,6 +275,28 @@ public class V2ToolConfig {
                 toolRoutingAvailabilityResolver, toolRoutingMetrics);
     }
 
+    /**
+     * skill 引用 → source 自动补全扫描器（P1'，方案 §3.2 v3.1 + 前案 B2 提案闭环）。
+     * 启动后台扫一次 + TTL 兜底循环（interval<=0 关闭循环）；管理端点
+     * POST /api/tool-routing/scan-skill-refs 手动触发。提案一律 enabled=false，人工审核启用。
+     */
+    @Bean
+    @ConditionalOnProperty(prefix = "harness.a2a.tool-routing", name = "enabled", havingValue = "true")
+    public com.agentscopea2a.v2.toolrouting.SkillToolReferenceScanner skillToolReferenceScanner(
+            com.agentscopea2a.v2.skills.SkillRoutingMetadataRepository skillRoutingMetadataRepository,
+            ToolRoutingMetadataRepository toolRoutingMetadataRepository,
+            ScriptRegistryMapper scriptRegistryMapper,
+            SqlRegistryMapper sqlRegistryMapper,
+            @Value("${harness.a2a.workspace.path:.agentscope/workspace/harness-a2a}") String workspacePath,
+            @Value("${harness.a2a.tool-search.skill-ref-scan-interval-ms:600000}") long scanIntervalMillis) {
+        log.info("SkillToolReferenceScanner: wired (workspace={}, interval={}ms)",
+                workspacePath, scanIntervalMillis);
+        return new com.agentscopea2a.v2.toolrouting.SkillToolReferenceScanner(
+                skillRoutingMetadataRepository, toolRoutingMetadataRepository,
+                scriptRegistryMapper, sqlRegistryMapper,
+                java.nio.file.Paths.get(workspacePath), scanIntervalMillis);
+    }
+
     @Bean
     public com.agentscopea2a.v2.toolrouting.ToolRoutingMetrics toolRoutingMetrics(
             org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {

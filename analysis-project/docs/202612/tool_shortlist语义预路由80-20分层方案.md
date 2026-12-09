@@ -247,3 +247,19 @@ skill 正文指定的固定 toolId/sqlId/scriptId 不在本工具返回范围。
 | 8 | 灰度节奏 | 测试环境 → 单租户 → 全量，每步看 P0' 四项指标 |
 
 已按默认处理（不再拍板）：工具卡不显示 Tier 标记（对模型是噪音）；topK=5 走配置默认。
+
+
+## 9. 实施进度（2026-12-08）
+
+| 阶段 | 状态 | 交付物 |
+|---|---|---|
+| P0' | ✅ 完成并端到端验证 | `ToolSearchTool`/`ToolSearchService`/`ToolSearchEmbeddingCache` + additive DDL（metric_caliber/source）+ guard 联动 + spec 改写 + metrics。E2E（内网）：tool_search 2 次、tool_index 6+→1、toolMetaInfo 3→0、虚构 ID=0，metrics 计数器工作正常 |
+| P-1 | ✅ 由内网实测替代 | trace 基线对比见 §6；复合题形态假设由实测确认（模型自发按剩余子意图检索） |
+| P1' | ✅ 完成 | ① `SkillToolReferenceScanner`（source 自动补全 + B2 enabled=false 提案 + MISSING_TAGS 跳过 + 引用解除自动回收；启动后台+TTL 10min+管理端点 POST /api/tool-routing/scan-skill-refs）② B3 确认卡片（hiddenIdDirective 附 registry name/description/params_schema，仅 exact ID 触发）③ B6（`ToolRoutingMetadataInput` 加 metricCaliber/source 可选字段，7 参兼容构造器存量零改动）④ B2 提案闭环由 ① 承接（提案 enabled=false，扫描页人工审核启用） |
+| P2'（B1） | ✅ 增量管道完成 | `SkillExecutableAssetRegistrar`：skill 引用 PYTHON/SQL 文件（addFileReference）时 best-effort 注册 script_registry/sql_registry（ID=skill_<skill>_<file>，params_schema 空 schema 标 MISSING_PARAMS_SCHEMA，幂等，失败不阻断引用）；进入 scanner 提案视野 → Tier 1 池扩容路径打通 |
+| P2'（存量回填） | 部分覆盖 | scanner 正则兜底扫 workspace SKILL.md 引用 + B1 新引用触发注册；严格意义的"一次性回填任务"（扫 skill_file_reference 存量 ATTACHMENT py/sql）待需要时补 |
+| 前案 A1/A2/A3/A5/B5 | 未实施 | 属前案自有范围（A5 的 discoveryStreak 熔断已有）；A1 run 预算计数对象已预留（tool_search 与 tool_index 共用 streak key） |
+
+测试：全量 1251 通过（新增 SkillToolReferenceScannerTest 6 例 + ToolSearchToolTest 4 例 + ToolSearchServiceTest 8 例）。
+
+上线清单（灰度）：(1) `harness.a2a.tool-search.enabled=true`（已在本机/内网验证）；(2) 管理页审核 scanner 提案（第一批建议 wenshu 系列）；(3) 按 §6 指标观察一周，调 topK 与提案批次。

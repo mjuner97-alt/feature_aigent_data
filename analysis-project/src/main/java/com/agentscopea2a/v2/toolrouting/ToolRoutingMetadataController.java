@@ -21,10 +21,16 @@ public class ToolRoutingMetadataController {
 
     private final ToolRoutingMetadataAdminService service;
     private final ToolRoutingScanService scanService;
+    private final org.springframework.beans.factory.ObjectProvider<SkillToolReferenceScanner> scannerProvider;
+    private final com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService;
 
-    public ToolRoutingMetadataController(ToolRoutingMetadataAdminService service, ToolRoutingScanService scanService) {
+    public ToolRoutingMetadataController(ToolRoutingMetadataAdminService service, ToolRoutingScanService scanService,
+                                         org.springframework.beans.factory.ObjectProvider<SkillToolReferenceScanner> scannerProvider,
+                                         com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService) {
         this.service = service;
         this.scanService = scanService;
+        this.scannerProvider = scannerProvider;
+        this.adminRoleService = adminRoleService;
     }
 
     @GetMapping
@@ -81,6 +87,19 @@ public class ToolRoutingMetadataController {
     @GetMapping("/status")
     public ToolRoutingStatusResponse status() {
         return scanService.status();
+    }
+
+    /** P1'：手动触发 skill 引用扫描（source 自动补全 + B2 提案 + 引用解除回收），仅管理员可触发，返回摘要。 */
+    @org.springframework.web.bind.annotation.PostMapping("/scan-skill-refs")
+    public SkillToolReferenceScanner.ScanSummary scanSkillRefs(@RequestHeader("X-User-Id") String userId) {
+        if (!adminRoleService.canEditConfig(userId)) {
+            throw new IllegalStateException("ResourceAccessDenied");
+        }
+        SkillToolReferenceScanner scanner = scannerProvider.getIfAvailable();
+        if (scanner == null) {
+            throw new IllegalStateException("SkillToolReferenceScannerNotWired: tool-routing 未启用");
+        }
+        return scanner.scanOnce();
     }
 
 }

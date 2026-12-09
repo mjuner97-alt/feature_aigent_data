@@ -121,7 +121,12 @@ public class ToolRoutingMetadataAdminService {
                 cleanDescription(input.description()),
                 cleanTags(input.topicTags(), true, "TopicTagsRequired"),
                 cleanTags(input.metricTags(), true, "MetricTagsRequired"),
-                cleanTags(input.dimensionTags(), false, ""), input.priority(), input.enabled(), null);
+                cleanTags(input.dimensionTags(), false, ""), input.priority(), input.enabled(), null,
+                blankToNull(input.metricCaliber()), blankToNull(input.source()));
+    }
+
+    private static String blankToNull(String v) {
+        return v == null || v.isBlank() ? null : v.trim();
     }
 
     private ToolRoutingMetadata saveMetadata(ToolRoutingMetadata metadata) {

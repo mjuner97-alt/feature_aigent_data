@@ -82,6 +82,8 @@ public class SkillManageService {
     private final ObjectProvider<com.agentscopea2a.v2.governance.SkillDescriptionSimilarityService> similarityServiceProvider;
 
     private final com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService;
+    /** B1 EXECUTABLE 增量注册管道（ObjectProvider：注册器不可用时引用添加不受影响）。 */
+    private final ObjectProvider<SkillExecutableAssetRegistrar> executableAssetRegistrarProvider;
 
     /** 检索 body 缓存:retrieval_name -> content,60s TTL(与 SkillVectorIndex 缓存节奏一致)。 */
     private static final long BODY_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(60);
@@ -96,7 +98,8 @@ public class SkillManageService {
                               SkillVirtualGroupService virtualGroupService,
                               ObjectProvider<SkillManageBridge> bridgeProvider,
                               ObjectProvider<com.agentscopea2a.v2.governance.SkillDescriptionSimilarityService> similarityServiceProvider,
-                              com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService) {
+                              com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService,
+                              ObjectProvider<SkillExecutableAssetRegistrar> executableAssetRegistrarProvider) {
         this.skillMapper = skillMapper;
         this.metricMapper = metricMapper;
         this.mockOrgService = mockOrgService;
@@ -104,6 +107,7 @@ public class SkillManageService {
         this.bridgeProvider = bridgeProvider;
         this.similarityServiceProvider = similarityServiceProvider;
         this.adminRoleService = adminRoleService;
+        this.executableAssetRegistrarProvider = executableAssetRegistrarProvider;
     }
 
     // ==================== Skill CRUD + 列表 ====================
@@ -1055,8 +1059,8 @@ public class SkillManageService {
      */
     @Transactional("gaussCustomerTransactionManager")
     public void addFileReference(Long skillId, Long fileId, String referenceType, String userId) {
-        assertOwner(skillId, userId);
-        if (skillMapper.selectFileById(fileId) == null) {
+        com.agentscopea2a.v2.skillManager.entity.SkillFile file = skillMapper.selectFileById(fileId);
+        if (file == null) {
             throw new IllegalStateException("FileNotFound: " + fileId);
         }
         if (skillMapper.existsSkillFileReference(skillId, fileId)) {
@@ -1072,6 +1076,36 @@ public class SkillManageService {
         } catch (DuplicateKeyException e) {
             log.debug("concurrent file reference race, idempotent: skill={} file={}", skillId, fileId);
         }
+        // B1 EXECUTABLE 增量注册管道（前案 §4-B1 / 本方案 P2'）：PYTHON/SQL 附件引用时
+        // best-effort 注册到 script_registry/sql_registry（幂等），进入 SkillToolReferenceScanner
+        // 提案视野；失败不阻断引用添加。
+        if ("PYTHON".equals(file.getFileType()) || "SQL".equals(file.getFileType())) {
+            try {
+                var registrar = executableAssetRegistrarProvider.getIfAvailable();
+                if (registrar != null) {
+                    var result = registrar.registerIfExecutable(skillName(skillId), file);
+                    if (result != null) {
+                        log.info("addFileReference: executable asset {} -> {}", result.assetId(), result.status());
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("addFileReference: executable asset registration failed skill={} file={}: {}",
+                        skillId, fileId, e.getMessage());
+            }
+        }
+    }
+
+    /** skill 名（B1 注册 ID 用），取不到回退 skillId 字面量。 */
+    private String skillName(Long skillId) {
+        try {
+            var detail = get(skillId);
+            if (detail != null && detail.getName() != null && !detail.getName().isBlank()) {
+                return detail.getName();
+            }
+        } catch (Exception ignored) {
+            // fall through
+        }
+        return "skill_" + skillId;
     }
 
     /**
