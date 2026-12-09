@@ -4,8 +4,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptReportDepartments, PptApiError, pptAnomalyPermissions, pptConfigErrorMessage, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope } from '../../api/pptAnomaly';
-import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptReminderWindow } from '../../api/pptAnomaly';
+import { isPptRecognitionMode, listPptMaterialIgnoreRules, listPptMaterialTypeSectionModes, listPptReportDepartments, PptApiError, pptAnomalyPermissions, pptConfigErrorMessage, pptManualRecognitionOptions, pptRecognitionModes as modes, searchPptPeople, type PptMaterialIgnoreRule, type PptPerson, type PptRecognitionScope, type PptSectionMode } from '../../api/pptAnomaly';
+import { listPptMaterialTypes, updatePptNotificationSwitches, type PptFeedbackReminderSettings, type PptNotificationFields, type PptReminderWindow } from '../../api/pptAnomaly';
 import { Clock, Document, Download, Plus, Search, UploadFilled, User } from '@element-plus/icons-vue';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
 import PptPeoplePreview from '../../components/ppt/PptPeoplePreview.vue';
@@ -32,8 +32,8 @@ interface Entry {
 /** 标题归属、解析范围及联系人组合数据。 */
 type TitleRow = { name: string; materialType: string; materialTypes?: string[]; section?: Entry; scope?: Entry; contact?: Entry; ownerName?: string };
 
-/** 板块默认联系人及关联标题数量。 */
-type BoardRow = { name: string; materialType: string; materialTypes?: string[]; owner: string | null; ownerName: string | null; titleCount: number };
+/** 板块列表使用的材料类型、默认联系人及章节序号。 */
+type BoardRow = { name: string; materialType: string; materialTypes?: string[]; owner: string | null; ownerName: string | null; sortNo?: number | null; sharedSortNo?: number | null };
 
 // 标签顺序对所有登录用户一致。
 const tabs = [
@@ -46,6 +46,7 @@ const tabs = [
 ] as const;
 const visibleTabs = tabs;
 const configRowKey = (row: TitleRow | BoardRow) => JSON.stringify([row.materialType, row.name]);
+/** 将标题解析范围转换成页面展示文字。 */
 function titleScopeLabel(scope?: Entry) {
   return scope && isPptRecognitionMode(scope.target) ? modes[scope.target] : modes.FULL;
 }
@@ -89,6 +90,9 @@ async function loadPermissions() {
   if (active.value === 'department') search();
 }
 const reminderSettings = ref<Partial<Record<number, PptFeedbackReminderSettings>>>({});
+// 材料类型列表的板块归属模式（按配置 ID 索引），NULL 视为标题预设。
+const materialSectionModes = ref<Record<number, PptSectionMode>>({});
+const materialNotificationFields = ref<Record<number, PptNotificationFields>>({});
 const savingReminderRows = reactive(new Set<number>());
 const defaultReminderSettings: PptFeedbackReminderSettings = {
   enabled: true,
@@ -101,6 +105,7 @@ const defaultReminderSettings: PptFeedbackReminderSettings = {
 
 onMounted(loadPermissions);
 
+/** 保存材料类型的通知开关并处理保存状态。 */
 async function updateNotificationSwitch(id: number, field: 'enabled' | 'notificationEnabled', value: boolean) {
   if (savingReminderRows.has(id) || !canMaintain('material-type')) return;
   const current = reminderSettings.value[id];
@@ -120,11 +125,13 @@ async function updateNotificationSwitch(id: number, field: 'enabled' | 'notifica
 }
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
+/** 将提醒时段的分钟数转换成时分文本。 */
 function clockText(minute: number) {
   const withinDay = minute % 1440;
   return [Math.floor(withinDay / 60), withinDay % 60].map(value => String(value).padStart(2, '0')).join(':');
 }
 
+/** 获取材料类型实际展示的提醒时段。 */
 function reminderWindows(settings: PptFeedbackReminderSettings): PptReminderWindow[] {
   if (settings.windows?.length) return settings.windows;
   const { weeklyStartMinute: start, weeklyEndMinute: end, cutoff } = settings;
@@ -132,6 +139,7 @@ function reminderWindows(settings: PptFeedbackReminderSettings): PptReminderWind
   return [{ daily: true, startMinute: 600, endMinute: weekMinute(0, cutoff) }];
 }
 
+/** 格式化提醒时段及其生效范围。 */
 function scheduleText({ daily, startMinute, endMinute }: PptReminderWindow) {
   if (daily) return `每天 ${clockText(startMinute)} – ${endMinute < startMinute ? '次日 ' : ''}${clockText(endMinute)}`;
   const start = `${weekdays[Math.floor(startMinute / 1440)]} ${clockText(startMinute)}`;
@@ -139,11 +147,13 @@ function scheduleText({ daily, startMinute, endMinute }: PptReminderWindow) {
   return `${start} – ${end}`;
 }
 
+/** 将星期与时分组合为一周内的分钟值。 */
 function weekMinute(day: number, time: string) {
   const [hour, minute] = time.split(':').map(Number);
   return day * 1440 + hour * 60 + minute;
 }
 
+/** 检查用户填写的提醒时间段是否相互重叠。 */
 function notificationWindowsOverlap(windows: PptReminderWindow[]) {
   const sorted = [...windows].sort((left, right) => left.startMinute - right.startMinute);
   return sorted.some((range, index) => index > 0 && range.startMinute < sorted[index - 1].endMinute);
@@ -177,7 +187,26 @@ const peopleLoading = ref(false);
 const sections = ref<BoardRow[]>([]);
 const unavailableSections = ref<{ name: string; missingTypes: string[] }[]>([]);
 const boardRows = ref<BoardRow[]>([]);
-const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '', materialTypes: [] as string[], create: true });
+
+/** 标题预设的经办人从标题配置维护，板块快捷入口只用于另外两种归属模式。 */
+function boardRoutingType(row: BoardRow) {
+  return configuredMaterialTypes(row).find(type => (!applied.materialType || type === applied.materialType)
+    && (keywordSectionModes.value[type] === 'CHAPTER' || keywordSectionModes.value[type] === 'NONE'));
+}
+
+function openBoardHandlers(row: BoardRow) {
+  const materialType = boardRoutingType(row);
+  if (materialType) void router.push({ name: 'ppt-board-handlers', state: { pptBoardHandlers: { materialType, board: row.name } } });
+}
+
+const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '', materialTypes: [] as string[], create: true, sortNo: null as number | null });
+const boardFieldsVisible = computed(() => !boardForm.value.create || boardForm.value.materialTypes.length > 0);
+const boardForKeywordMatching = computed(() => boardForm.value.materialTypes.length > 0
+  && boardForm.value.materialTypes.every(type => keywordSectionModes.value[type] === 'NONE'));
+const showOptionalBoardSortNo = ref(false);
+// 所选材料类型包含章节归属类型时，板块必须维护章节序号。
+const boardSortNoRequired = computed(() => boardForm.value.materialTypes
+  .some(type => keywordSectionModes.value[type] === 'CHAPTER'));
 const boardOwnerIds = ref<string[]>([]);
 const sectionsLoading = ref(false);
 const sectionsReady = ref(false);
@@ -194,6 +223,7 @@ const boardOwnerOptions = computed(() => {
   for (const person of people.value) options.set(person.userId, person.name);
   return [...options];
 });
+/** 更新板块联系人并保留已选人员的显示名称。 */
 function selectBoardOwners(ids: string[]) {
   const options = new Map(boardOwnerOptions.value);
   boardOwnerIds.value = [...ids];
@@ -226,15 +256,18 @@ const keywordMaterialTypesError = ref(false);
 let keywordMaterialTypesLoaded = false;
 let keywordMaterialTypesRequest = 0;
 
+/** 加载关键字配置所需的材料类型与板块归属设置。 */
 async function loadKeywordMaterialTypes() {
   if (keywordMaterialTypesLoaded || keywordMaterialTypesLoading.value) return;
   const requestId = ++keywordMaterialTypesRequest;
   keywordMaterialTypesLoading.value = true;
   keywordMaterialTypesError.value = false;
   try {
-    const types = await listPptMaterialTypes();
+    const [types, sectionModes] = await Promise.all([listPptMaterialTypes(), listPptMaterialTypeSectionModes().catch(() => ({}))]);
     if (requestId !== keywordMaterialTypesRequest) return;
     keywordMaterialTypes.value = types.map(type => type.name);
+    feedbackAddressTypes.value = new Set(types.filter(type => type.notificationFields?.feedbackAddress).map(type => type.name));
+    keywordSectionModes.value = sectionModes;
     keywordMaterialTypesLoaded = true;
   } catch {
     if (requestId === keywordMaterialTypesRequest) keywordMaterialTypesError.value = true;
@@ -243,6 +276,11 @@ async function loadKeywordMaterialTypes() {
   }
 }
 
+// 各材料类型的板块归属模式，用于章节序号的展示与必填校验。
+const keywordSectionModes = ref<Record<string, PptSectionMode>>({});
+const feedbackAddressTypes = ref<ReadonlySet<string>>(new Set());
+
+/** 使材料类型缓存失效，避免配置更新后继续使用旧数据。 */
 function invalidateKeywordMaterialTypes() {
   keywordMaterialTypesRequest++;
   keywordMaterialTypesLoaded = false;
@@ -258,6 +296,7 @@ const departmentHandlerError = ref(false);
 let departmentHandlerSearchId = 0;
 let departmentHandlerSearchTimer: ReturnType<typeof setTimeout> | undefined;
 
+/** 重置部门关键字经办人查询的结果与状态。 */
 function resetDepartmentHandlerSearch() {
   clearTimeout(departmentHandlerSearchTimer);
   departmentHandlerSearchId++;
@@ -266,6 +305,7 @@ function resetDepartmentHandlerSearch() {
   departmentHandlerError.value = false;
 }
 
+/** 增删当前关键字选中的部门经办人。 */
 function selectDepartmentHandler(person: PptPerson, selected: boolean) {
   if (selected && !departmentHandlerIds.value.has(person.userId)) {
     departmentHandlerPeople.value.push(person);
@@ -274,6 +314,7 @@ function selectDepartmentHandler(person: PptPerson, selected: boolean) {
   }
 }
 
+/** 按输入搜索部门关键字经办人候选项。 */
 function searchDepartmentHandlers(value: string) {
   resetDepartmentHandlerSearch();
   const requestId = departmentHandlerSearchId;
@@ -292,6 +333,7 @@ function searchDepartmentHandlers(value: string) {
   }, 200);
 }
 
+/** 处理经办人搜索框的回车，避免顺带提交配置表单。 */
 function preventDepartmentHandlerSearchSubmit(event: KeyboardEvent) {
   if (!event.isComposing) event.preventDefault();
 }
@@ -316,6 +358,20 @@ const materialEditorRules = ref<PptMaterialIgnoreRule[]>([]);
 const materialEditorRulesState = ref<'ready' | 'loading' | 'failed'>('ready');
 let materialEditorRulesRequest = 0;
 const materialEditorReminder = reactive({ ...defaultReminderSettings, notificationEnabled: true });
+// 材料类型的板块归属模式，编辑弹窗内维护。
+const materialEditorSectionMode = ref<PptSectionMode>('TITLE');
+const sectionModeLabels: Record<PptSectionMode, string> = {
+  TITLE: '标题预设', CHAPTER: '章节归属', NONE: '不按板块匹配',
+};
+const sectionModeDescriptions: Record<PptSectionMode, string> = {
+  TITLE: '按已配置的页面标题匹配板块。',
+  CHAPTER: '按页面标题中的章节号匹配板块。',
+  NONE: '可在「板块配置」中维护一个自定义名称。默认只按部门关键字匹配，可通过该板块的「设置板块经办人」维护部门预设经办人。',
+};
+const defaultNotificationFields: PptNotificationFields = {
+  feedbackAddress: false, newsAddress: false, detailAddress: false, materialContact: false, supervisorReport: false,
+};
+const materialEditorNotificationFields = ref<PptNotificationFields>({ ...defaultNotificationFields });
 const materialEditorWeekly = ref(false);
 type ReminderWindowForm = { id: number; startDay: number; startTime: string; endDay: number; endTime: string };
 const materialEditorWindows = ref<ReminderWindowForm[]>([]);
@@ -330,6 +386,7 @@ const windowTimeErrors = computed(() => materialEditorWindowValues.value.map(({ 
 }));
 let reminderWindowId = 0;
 
+/** 在材料类型编辑器增加一个提醒时段。 */
 function addReminderWindow() {
   const error = windowTimeErrors.value.find(Boolean);
   if (error) {
@@ -338,6 +395,7 @@ function addReminderWindow() {
   }
   materialEditorWindows.value.push({ id: ++reminderWindowId, startDay: 0, startTime: '10:00', endDay: 0, endTime: '18:00' });
 }
+/** 还原材料类型提醒编辑器的初始状态。 */
 function resetMaterialEditorReminder() {
   Object.assign(materialEditorReminder, defaultReminderSettings);
   materialEditorWeekly.value = false;
@@ -345,6 +403,7 @@ function resetMaterialEditorReminder() {
   addReminderWindow();
 }
 
+/** 将提醒表单转换成保存接口使用的请求结构。 */
 function materialEditorReminderPayload(): PptFeedbackReminderSettings {
   return {
     ...materialEditorReminder,
@@ -377,6 +436,7 @@ function openDepartmentImport() {
   importOpen.value = true;
 }
 
+/** 更新部门关键字的导入文件选择。 */
 function selectDepartmentFile(event: Event) {
   const input = event.target as HTMLInputElement;
   importFile.value = input.files?.[0];
@@ -443,6 +503,8 @@ async function load() {
         reminderSettings.value = Object.fromEntries(settings.map(({ id, ...values }) => [
           id, savingReminderRows.has(id) ? reminderSettings.value[id] : { ...values, windows: result.reminderWindows?.[id] ?? [] },
         ]));
+        materialSectionModes.value = result.sectionModes ?? {};
+        materialNotificationFields.value = result.notificationFields ?? {};
       }
     }
     total.value = result.total;
@@ -469,6 +531,7 @@ function search() {
   else page.value = 1;
 }
 
+/** 合并短时间内的多次标题搜索输入。 */
 function scheduleTitleSearch() {
   if (active.value !== 'section') return;
   clearTimeout(titleSearchTimer);
@@ -496,9 +559,11 @@ watch([page, size], () => void load());
 
 const titleForm = ref({ originalName: undefined as string | undefined, name: '', section: '', materialType: '', materialTypes: [] as string[],
   handlerUserIds: [] as string[] });
+/** 读取配置项关联的材料类型，兼容旧的单类型数据。 */
 function configuredMaterialTypes(row: { materialType: string; materialTypes?: string[] }) {
   return row.materialTypes ?? (row.materialType ? [row.materialType] : []);
 }
+/** 按现有记录或筛选条件初始化表单的材料类型。 */
 function initialMaterialTypes(row?: { materialType: string; materialTypes?: string[] }) {
   return row ? [...configuredMaterialTypes(row)] : materialTypeFilter.value ? [materialTypeFilter.value] : [];
 }
@@ -518,16 +583,19 @@ const titleHandlerOptions = computed(() => {
   return [...options];
 });
 
+/** 保留已选标题经办人的显示名称。 */
 function rememberTitleHandlers(ids: string[]) {
   const options = new Map(titleHandlerOptions.value);
   knownTitleHandlers.value = new Map(ids.map(id => [id, options.get(id) ?? id]));
 }
 
+/** 打开标题经办人复用弹窗并清理上次操作状态。 */
 function openTitleHandlerReuse() {
   titleHandlerReuseError.value = '';
   titleHandlerReuseOpen.value = true;
 }
 
+/** 合并复用所得的标题经办人并去重。 */
 function applyTitleHandlerReuse(_sourceTitle: string, peopleToAdd: PptPerson[]) {
   const merged = new Map(titleForm.value.handlerUserIds.map(id => [id, knownTitleHandlers.value.get(id) ?? id]));
   for (const person of peopleToAdd) {
@@ -564,6 +632,10 @@ function edit(entry?: Entry) {
   materialEditorRulesState.value = 'ready';
   const rulesRequest = ++materialEditorRulesRequest;
   resetMaterialEditorReminder();
+  materialEditorSectionMode.value = entry?.id != null ? (materialSectionModes.value[entry.id] ?? 'TITLE') : 'TITLE';
+  materialEditorNotificationFields.value = {
+    ...defaultNotificationFields, ...(entry?.id != null ? materialNotificationFields.value[entry.id] : {}),
+  };
   if (active.value === 'material-type' && entry?.id != null) {
     const settings = reminderSettings.value[entry.id];
     if (settings) {
@@ -617,13 +689,21 @@ async function editTitle(row?: TitleRow) {
 /** 打开正式板块及默认联系人的编辑窗口。 */
 function editBoard(row?: BoardRow) {
   editKind.value = 'board';
-  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? '', materialTypes: initialMaterialTypes(row), create: !row };
+  const sortNo = row?.sortNo ?? row?.sharedSortNo ?? null;
+  boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? '', materialTypes: initialMaterialTypes(row), create: !row, sortNo };
+  showOptionalBoardSortNo.value = sortNo != null;
   const ids = row?.owner?.split(',') ?? [];
   boardOwnerIds.value = ids;
   const names = row?.ownerName?.split('、') ?? [];
   knownBoardContacts.value = new Map(ids.map((id, index) => [id, names[index] ?? id]));
   editorOpen.value = true;
   void searchPeople('');
+}
+
+function changeBoardMaterialType(type?: string) {
+  boardForm.value.materialTypes = type ? [type] : [];
+  boardForm.value.sortNo = null;
+  showOptionalBoardSortNo.value = false;
 }
 
 /** 打开指定标题的经办人列表，列表页根据权限提供维护操作。 */
@@ -633,6 +713,7 @@ function openHandlers(row: TitleRow) {
 
 /** 刷新正式板块及默认联系人选项。 */
 let sectionRequestId = 0;
+/** 加载选中材料类型共同可用的板块。 */
 async function loadSections() {
   const id = ++sectionRequestId;
   const { materialTypes, originalName, materialType } = titleForm.value;
@@ -678,15 +759,19 @@ async function save() {
   const isTitle = editKind.value === 'section';
   const isBoard = editKind.value === 'board';
   const isMaterialType = editKind.value === 'material-type';
-  const legacyBoard = isBoard && !boardForm.value.create && !boardForm.value.materialType;
   const legacyTitle = isTitle && titleForm.value.originalName !== undefined && !titleForm.value.materialType;
-  if ((isBoard && !legacyBoard && !boardForm.value.materialTypes.length)
+  if ((isBoard && !boardFieldsVisible.value)
     || (isTitle && !legacyTitle && !titleForm.value.materialTypes.length)) {
     ElMessage.warning('请选择材料类型');
     return;
   }
-  if (isBoard && !boardForm.value.owner?.trim()) {
+  if (isBoard && !boardForKeywordMatching.value && !boardForm.value.owner?.trim()) {
     ElMessage.warning('请选择板块联系人');
+    return;
+  }
+  if (isBoard && boardSortNoRequired.value
+      && (boardForm.value.sortNo == null || !Number.isInteger(boardForm.value.sortNo) || boardForm.value.sortNo < 1)) {
+    ElMessage.warning('章节归属材料类型的板块须填写正整数章节序号');
     return;
   }
   const reminder = isMaterialType ? materialEditorReminderPayload() : undefined;
@@ -721,8 +806,10 @@ async function save() {
   }
   const payload = isTitle ? { ...titleForm.value, materialTypes: legacyTitle ? undefined : titleForm.value.materialTypes,
     ...recognitionScope.value, scanRules: recognition?.changedRules }
-    : isBoard ? { ...boardForm.value, materialTypes: legacyBoard ? undefined : boardForm.value.materialTypes } : isMaterialType
-      ? { name: entry.name, reminder, ignoreRules }
+    : isBoard ? { ...boardForm.value, materialTypes: boardForm.value.create ? boardForm.value.materialTypes : undefined,
+      sortNo: boardForKeywordMatching.value ? null : boardForm.value.sortNo }
+    : isMaterialType
+      ? { name: entry.name, reminder, ignoreRules, sectionMode: materialEditorSectionMode.value, notificationFields: materialEditorNotificationFields.value }
       : { ...entry, handlerUserIds: [...departmentHandlerIds.value] };
   saving.value = true;
   try {
@@ -783,6 +870,7 @@ async function remove(entry: Entry | TitleRow | BoardRow) {
   }
 }
 
+/** 提示材料类型仍被部门关键字引用。 */
 async function showMaterialTypeInUse(name: string) {
   await ElMessageBox.alert(
     `「${name}」正在被部门关键字使用。请到「部门关键字配置」调整相关关键字的材料类型后，再删除此类型。`,
@@ -801,8 +889,7 @@ async function showMaterialTypeInUse(name: string) {
       </el-tabs>
       <div v-if="active === 'department' || active === 'feedback-supervisors'" class="department-routing-note">
         <el-icon aria-hidden="true"><User /></el-icon>
-        <p v-if="active === 'feedback-supervisors'">在「部门配置」启用“关键字经办人”开关后，会优先按照关键字经办人进行分解；“关键字经办人”开关关闭或找不到关键字经办人的情况下，分解到具体的标题经办人。</p>
-        <p v-else>在「部门配置」启用关键字经办人后，识别会合并命中关键字的指定经办人。开关关闭或命中词没有可用经办人时，使用标题下该部门的默认经办人。</p>
+        <p>启用「关键字经办人」后优先使用命中关键字的经办人。开关关闭或没有可用经办人时，使用「板块配置」中为该材料类型和命中部门设置的兜底规则。</p>
       </div>
       <el-button v-if="(active === 'report-notification' || active === 'feedback-supervisors') && keywordMaterialTypesError"
         link type="primary" @click="loadKeywordMaterialTypes">重新加载材料类型</el-button>
@@ -811,6 +898,7 @@ async function showMaterialTypeInUse(name: string) {
       <!-- 督办关系增减可能改变当前账号的可维护部门。 -->
       <PptFeedbackSupervisorConfig v-else-if="active === 'feedback-supervisors'" v-model:material-type="materialTypeFilter"
         :material-types="keywordMaterialTypes" :material-types-loading="keywordMaterialTypesLoading"
+        :feedback-address-types="feedbackAddressTypes"
         :can-manage-all-configurations="canManageAllConfigurations" @changed="loadPermissions" />
       <el-config-provider v-else size="small">
         <form class="config-filters" @submit.prevent="search">
@@ -856,30 +944,36 @@ async function showMaterialTypeInUse(name: string) {
           <el-table-column label="更新时间" width="168" class-name="config-date">
             <template #default="{ row }">{{ dateText(titleUpdated(row)) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="168" fixed="right">
+          <el-table-column label="操作" width="195" fixed="right">
             <template #default="{ row }">
               <div class="row-actions">
                 <el-button link type="primary" @click="editTitle(row)">{{ canMaintainActive ? '编辑' : '查看' }}</el-button>
-                <el-button link type="primary" @click="openHandlers(row)">{{ canMaintainActive ? '设置经办人' : '查看经办人' }}</el-button>
+                <el-button link type="primary" @click="openHandlers(row)">{{ canMaintainActive ? '设置标题经办人' : '查看标题经办人' }}</el-button>
                 <el-button v-if="canMaintainActive" link type="danger" @click="remove(row)">删除</el-button>
               </div>
             </template>
           </el-table-column>
         </el-table>
-        <el-table v-else-if="active === 'board'" v-loading="loading" :data="boardRows" :row-key="configRowKey">
+        <el-table v-else-if="active === 'board'" v-loading="loading" :data="boardRows" :row-key="configRowKey"
+          :empty-text="canMaintainActive && !applied.keyword && keywordSectionModes[applied.materialType] === 'NONE'
+            ? '暂无板块，可点击「新增」自定义板块名称' : undefined">
           <el-table-column label="材料类型" min-width="130">
             <template #default="{ row }">{{ configuredMaterialTypes(row).join('、') || '历史默认' }}</template>
           </el-table-column>
           <el-table-column prop="name" label="板块名称" min-width="180" />
+          <el-table-column label="章节序号" width="96" align="center">
+            <template #default="{ row }">{{ row.sortNo ?? '—' }}</template>
+          </el-table-column>
           <el-table-column label="板块联系人" min-width="180">
             <template #default="{ row }">{{ row.owner ? contactLabel(row.owner, row.ownerName) : '—' }}</template>
           </el-table-column>
-          <el-table-column prop="titleCount" label="关联标题数" width="120" />
-          <el-table-column v-if="canMaintainActive" label="操作" width="110">
+          <el-table-column v-if="canMaintainActive || canMaintain('department')" label="操作" min-width="215">
             <template #default="{ row }">
               <div class="row-actions">
-                <el-button link type="primary" @click="editBoard(row)">编辑</el-button>
-                <el-button link type="danger" @click="remove(row)">删除</el-button>
+                <el-button v-if="canMaintainActive" link type="primary" @click="editBoard(row)">编辑</el-button>
+                <el-button v-if="canMaintainActive" link type="danger" @click="remove(row)">删除</el-button>
+                <el-button v-if="canMaintain('department') && boardRoutingType(row)"
+                  link type="primary" @click="openBoardHandlers(row)">设置板块经办人</el-button>
               </div>
             </template>
           </el-table-column>
@@ -889,6 +983,9 @@ async function showMaterialTypeInUse(name: string) {
             <template #default="{ row }">{{ row.materialTypes?.length ? row.materialTypes.join('、') : '未配置' }}</template>
           </el-table-column>
           <el-table-column prop="name" :label="active === 'material-type' ? '材料类型' : '匹配关键字'" min-width="180" />
+          <el-table-column v-if="active === 'material-type'" label="默认板块归属" width="120">
+            <template #default="{ row }">{{ sectionModeLabels[materialSectionModes[row.id] ?? 'TITLE'] }}</template>
+          </el-table-column>
           <el-table-column v-if="active === 'material-type'" label="逾期提醒时段" min-width="286">
             <template #default="{ row }">
               <div v-if="reminderSettings[row.id]">
@@ -955,7 +1052,7 @@ async function showMaterialTypeInUse(name: string) {
         <div class="department-import-template">
           <el-link :href="`${base}/department/template`" :icon="Download" type="primary">下载 Excel 模板</el-link>
           <p>在第一个工作表填写「匹配关键字」和「部门」，每行一条。已有关键字会提示冲突。</p>
-          <p>「经办人统一认证号」可留空，支持跨部门填写。多人用逗号分隔，留空时使用标题经办人兜底。</p>
+          <p>「经办人统一认证号」可留空，支持跨部门填写。多人用逗号分隔，留空时使用命中部门的兜底规则。</p>
           <p>「材料类型」必填。多个已配置的类型用逗号或单元格内换行分隔。旧模板若无此列，按导入时已有的材料类型填写。</p>
         </div>
         <label class="department-file-picker"
@@ -1035,36 +1132,81 @@ async function showMaterialTypeInUse(name: string) {
           </el-form-item>
         </template>
         <template v-else-if="editKind === 'board'">
-          <el-form-item label="板块名称" required><el-input v-model="boardForm.name" maxlength="512" /></el-form-item>
-          <el-form-item label="板块联系人" required>
-            <el-select :model-value="boardOwnerIds" multiple filterable remote clearable :reserve-keyword="false"
-              :remote-method="searchPeople" :loading="peopleLoading" placeholder="搜索并选择一位或多位联系人"
-              @update:model-value="selectBoardOwners">
-              <el-option v-for="[id, name] in boardOwnerOptions" :key="id" :value="id" :label="contactLabel(id, name)" />
-            </el-select>
-            <small>材料内容的咨询对象。</small>
-          </el-form-item>
-          <el-form-item label="材料类型" required>
-            <span v-if="!boardForm.create && !boardForm.materialType">历史默认</span>
-            <el-select v-else v-model="boardForm.materialTypes" multiple filterable clearable placeholder="请选择材料类型">
+          <el-form-item label="材料类型" :required="boardForm.create">
+            <el-select v-if="boardForm.create" :model-value="boardForm.materialTypes[0] ?? ''" filterable clearable
+              :loading="keywordMaterialTypesLoading" placeholder="请选择材料类型"
+              @update:model-value="changeBoardMaterialType">
               <el-option v-for="name in keywordMaterialTypes" :key="name" :label="name" :value="name" />
             </el-select>
+            <span v-else>{{ boardForm.materialTypes.join('、') || '历史默认' }}</span>
+            <el-button v-if="boardForm.create && keywordMaterialTypesError" link type="primary"
+              @click="loadKeywordMaterialTypes">加载失败，重试</el-button>
           </el-form-item>
+          <template v-if="boardFieldsVisible">
+            <el-form-item label="板块名称" required>
+              <el-input v-model="boardForm.name" maxlength="512" />
+              <small v-if="boardForKeywordMatching">每种材料类型最多配置一个板块。名称仅用于展示，识别按部门关键字匹配。</small>
+            </el-form-item>
+            <el-form-item v-if="!boardForKeywordMatching && (boardSortNoRequired || showOptionalBoardSortNo || boardForm.sortNo != null)"
+              label="章节序号" :required="boardSortNoRequired">
+              <el-input-number v-model="boardForm.sortNo" :min="1" :max="2147483647" :precision="0"
+                aria-label="板块章节序号" />
+              <small>部门按章节归属时，第 N 章归属到章节序号为 N 的板块。</small>
+              <small>同一材料类型的各版本共用章节归属配置，每个章节序号只能对应一个板块。</small>
+              <small v-if="boardForm.materialTypes.some(type => keywordSectionModes[type] === 'NONE')">
+                序号仅应用于支持章节归属的关联材料类型。
+              </small>
+            </el-form-item>
+            <el-form-item label="板块联系人" :required="!boardForKeywordMatching">
+              <el-select :model-value="boardOwnerIds" multiple filterable remote clearable :reserve-keyword="false"
+                :remote-method="searchPeople" :loading="peopleLoading" placeholder="搜索并选择一位或多位联系人"
+                @update:model-value="selectBoardOwners">
+                <el-option v-for="[id, name] in boardOwnerOptions" :key="id" :value="id" :label="contactLabel(id, name)" />
+              </el-select>
+              <small>材料内容的咨询对象。</small>
+            </el-form-item>
+            <el-form-item v-if="!boardForKeywordMatching && !boardSortNoRequired && !showOptionalBoardSortNo && boardForm.sortNo == null">
+              <el-button link type="primary" @click="showOptionalBoardSortNo = true">设置部门章节序号</el-button>
+            </el-form-item>
+          </template>
         </template>
         <template v-else>
           <el-form-item :label="editKind === 'material-type' ? '材料类型名称' : '匹配关键字'" required>
             <el-input v-model="form.name" maxlength="512" />
           </el-form-item>
           <template v-if="editKind === 'material-type'">
+            <el-form-item label="默认板块归属">
+              <el-radio-group v-model="materialEditorSectionMode" class="section-mode-options" aria-label="默认板块归属">
+                <el-radio v-for="(label, value) in sectionModeLabels" :key="value" :value="value" border>
+                  {{ label }}
+                </el-radio>
+              </el-radio-group>
+              <p class="material-option-hint">{{ sectionModeDescriptions[materialEditorSectionMode] }} 已单独配置的部门优先使用自己的规则。</p>
+            </el-form-item>
             <PptInlineIgnoreRules ref="materialRuleEditor" :key="materialEditorRulesRequest" v-model="materialEditorRules"
               :state="materialEditorRulesState" :readonly="!canMaintainEditor || saving" empty-text="材料类型暂无忽略规则。">
               <template #description><small>可选，创建后也可以单独维护</small></template>
             </PptInlineIgnoreRules>
+            <fieldset class="material-notice-options">
+              <legend>通知附加信息</legend>
+              <div class="material-notice-grid" aria-describedby="material-notice-hint">
+                <el-checkbox v-model="materialEditorNotificationFields.feedbackAddress" border>云文档反馈地址</el-checkbox>
+                <el-checkbox v-model="materialEditorNotificationFields.newsAddress" border>网讯地址</el-checkbox>
+                <el-checkbox v-model="materialEditorNotificationFields.detailAddress" border>明细地址</el-checkbox>
+                <el-checkbox v-model="materialEditorNotificationFields.materialContact" border>材料联系人</el-checkbox>
+              </div>
+              <p id="material-notice-hint" class="material-option-hint">请在「部门配置」中维护云文档反馈地址，再在上传时勾选「通过云文档反馈」。其他已勾选的信息可在上传时填写。</p>
+            </fieldset>
+            <fieldset class="material-notice-options">
+              <legend>组织督办通知</legend>
+              <el-checkbox v-model="materialEditorNotificationFields.supervisorReport">材料分解完成后通知组织督办人</el-checkbox>
+              <p class="material-option-hint">按部门发送分析稿和 PPT 原稿，受下方通知总开关控制。</p>
+            </fieldset>
             <div class="material-reminder-editor">
               <div class="notification-heading">
                 <div>
                   <strong>通知设置</strong>
-                  <span>控制此类型的自动分析通知、完成报告和逾期提醒</span>
+                  <span>控制此类型的自动分析通知、组织督办通知、完成报告和逾期提醒</span>
                 </div>
                 <el-switch v-model="materialEditorReminder.notificationEnabled" aria-label="通知总开关"
                   size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭" />
@@ -1158,13 +1300,14 @@ async function showMaterialTypeInUse(name: string) {
                   @click="selectDepartmentHandler(person, false)">移除</el-button>
               </li>
             </ul>
-            <p class="keyword-handler-hint">可跨部门选择多人。留空时使用标题下该部门的经办人。</p>
+            <p class="keyword-handler-hint">可跨部门选择多人。留空时使用命中部门的兜底规则。</p>
           </div>
         </template>
         <div v-if="editKind !== 'material-type'" class="editor-actions" :class="{ 'title-editor-actions': isTitleEditor }">
           <el-button :disabled="saving" @click="editorOpen = false">{{ canMaintainEditor ? '取消' : '关闭' }}</el-button>
           <el-button v-if="canMaintainEditor" native-type="submit" type="primary" :loading="saving"
-            :disabled="(isTitleEditor && recognitionEditor?.loading) || (editKind === 'department' && (keywordMaterialTypesLoading || keywordMaterialTypesError))">保存</el-button>
+            :disabled="(isTitleEditor && recognitionEditor?.loading) || (editKind === 'board' && !boardFieldsVisible)
+              || (editKind === 'department' && (keywordMaterialTypesLoading || keywordMaterialTypesError))">保存</el-button>
         </div>
       </el-form>
       <template v-if="editKind === 'material-type'" #footer>
@@ -1260,6 +1403,56 @@ h2 { margin: 0 0 14px; font-size: 22px; color: #142441; }
   padding: 12px var(--ppt-dialog-gutter);
   border-top: 1px solid #e3eaf4;
   background: #fff;
+}
+.section-mode-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+.section-mode-options :deep(.el-radio),
+.material-notice-grid :deep(.el-checkbox) {
+  height: auto;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fff;
+}
+.section-mode-options :deep(.el-radio.is-checked),
+.material-notice-grid :deep(.el-checkbox.is-checked) {
+  background: #eef4ff;
+}
+.material-option-hint {
+  width: 100%;
+  margin: 8px 0 0;
+  color: #52647d;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.material-notice-options {
+  min-width: 0;
+  margin: 18px 0 0;
+  padding: 10px 12px 12px;
+  border: 1px solid #dce6f3;
+  border-radius: 12px;
+  background: #f7faff;
+}
+.material-notice-options legend {
+  padding: 0 5px;
+  color: #243858;
+  font-weight: 600;
+}
+.material-notice-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 620px) {
+  .material-notice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 420px) {
+  .section-mode-options { grid-template-columns: 1fr; }
 }
 .material-reminder-editor {
   margin-top: 18px;

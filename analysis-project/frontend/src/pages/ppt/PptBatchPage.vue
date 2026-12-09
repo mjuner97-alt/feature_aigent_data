@@ -7,7 +7,7 @@ import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
-import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
+import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
 import { isPptRecognitionMode, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes } from '../../api/pptAnomaly';
 import type { PptBatchSummary, PptVersion } from '../../types/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -47,8 +47,15 @@ const mode = ref<'new' | 'existing'>('new');
 const fixedBatch = ref(false);
 const batchId = ref<number>();
 const batchName = ref('');
-const materialTypes = ref<{ name: string }[]>([]);
+const materialTypes = ref<PptMaterialTypeOption[]>([]);
 const materialType = ref('');
+const notificationFields = computed(() => materialTypes.value.find(item => item.name === materialType.value)?.notificationFields);
+const cloudDocFeedback = ref(false);
+const newsUrl = ref('');
+const detailUrl = ref('');
+const contactImage = ref<File>();
+const contactImageInput = ref<HTMLInputElement>();
+const contactImageError = ref('');
 const versionName = ref<'初稿' | '终稿'>('初稿');
 const batchSearch = ref('');
 const materialTypeFilter = ref('');
@@ -56,11 +63,45 @@ const file = ref<File>();
 const previewPdf = ref<File>();
 const pptFileInput = ref<HTMLInputElement>();
 const previewPdfInput = ref<HTMLInputElement>();
+/** 读取本次选择的文件，并允许再次选择同一文件。 */
 function readSelectedFile(event: Event) {
   const input = event.target as HTMLInputElement;
   const selected = input.files?.[0];
   input.value = '';
   return selected;
+}
+
+/** 清空上传表单的通知附加信息和云文档反馈选项。 */
+function clearNotificationExtras() {
+  cloudDocFeedback.value = false;
+  newsUrl.value = '';
+  detailUrl.value = '';
+  clearContactImage();
+}
+
+/** 清空材料联系人图片、校验信息与文件控件状态。 */
+function clearContactImage() {
+  contactImage.value = undefined;
+  contactImageError.value = '';
+}
+
+// 切换批次或材料类型时清空附加信息，避免把上一种材料的通知选项带进新版本。
+watch([mode, batchId, materialType], clearNotificationExtras);
+
+/** 检查上传图片并更新联系人附件。 */
+function selectContactImage(event: Event) {
+  const selected = readSelectedFile(event);
+  if (!selected) return;
+  clearContactImage();
+  if (selected.size === 0) {
+    contactImageError.value = '材料联系人图片不能为空';
+    return;
+  }
+  if (selected.size > 512 * 1024) {
+    contactImageError.value = '材料联系人图片不能超过 512 KB';
+    return;
+  }
+  contactImage.value = selected;
 }
 const reviewTarget = ref<number>();
 const reviewError = ref('');
@@ -80,6 +121,7 @@ type ReviewRow = {
   originalTitle: string;
   title: string;
   section: string;
+  departmentRouted?: boolean;
   defaultRecognitionMode: PptRecognitionMode | '';
   recognitionMethod: RecognitionMethod;
   recognition?: PptImportRecognition | null;
@@ -95,6 +137,7 @@ const reviewPreviewLoading = ref(false);
 const reviewPreviewError = ref('');
 const reviewPreviewCache = new Map<number, string>();
 let reviewPreviewRequest: AbortController | undefined;
+/** 释放导入核对页的预览资源。 */
 function resetReviewPreviews() {
   reviewPreviewRequest?.abort();
   reviewPreviewRequest = undefined;
@@ -153,7 +196,7 @@ const reuseHandlerTitle = ref('');
 const reuseExistingIds = computed(() => new Set(titleHandlerIds(reuseHandlerTitle.value)));
 const boardEditorOpen = ref(false);
 const editingRow = ref<ReviewRow>();
-const unassignedRows = computed(() => reviewRows.value.filter(row => !row.skip && !row.section));
+const unassignedRows = computed(() => reviewRows.value.filter(row => !row.skip && !row.departmentRouted && !row.section));
 const assigningUnassigned = ref(false);
 const boardMode = ref<'existing' | 'board'>('existing');
 const existingBoard = ref('');
@@ -205,25 +248,30 @@ const draftContact = computed(() => configuredContacts.value.get(draftSection.va
 const canApplyBoard = computed(() => !!draftSection.value && !duplicateBoard.value
   && (boardMode.value === 'board' || boardOptions.value.includes(draftSection.value))
   && (!!draftContact.value || boardContactIds.value.length > 0));
+/** 从板块配置获取联系人认证号。 */
 function boardContactId(section: string) {
   return configuredContacts.value.get(section) || ownerChoices.value.get(section);
 }
 
+/** 生成比较导入标题与配置标题所用的匹配键。 */
 function titleKey(title: string) {
   const value = title.trim();
   return savedTitleHandlers.value.has(value) ? value : value.replace(titlePrefix, '').trim();
 }
 
+/** 读取当前标题在导入草稿中的经办人名单。 */
 function titleHandlerIds(title: string) {
   const key = titleKey(title);
   return [...new Set([...(savedTitleHandlers.value.get(key) ?? []), ...(handlerChoices.value.get(key) ?? [])])];
 }
 
+/** 打开当前标题的经办人维护面板。 */
 function openHandlerList(title: string) {
   handlerListTitle.value = title;
   handlerListOpen.value = true;
 }
 
+/** 从导入草稿移除一个经办人。 */
 function removeDraftHandler(userId: string) {
   if (busy.value) return;
   const title = handlerListKey.value;
@@ -264,12 +312,14 @@ const handlerDropdownOptions: Partial<Options> = {
   ],
 };
 
+/** 打开经办人复用选择器。 */
 function openHandlerReuse(title: string) {
   if (busy.value) return;
   reuseHandlerTitle.value = titleKey(title);
   reuseHandlersOpen.value = true;
 }
 
+/** 合并复用的经办人并去重。 */
 function addReusedHandlers(_sourceTitle: string, people: PptPerson[]) {
   const title = reuseHandlerTitle.value;
   if (!title || busy.value) return;
@@ -286,6 +336,7 @@ function addReusedHandlers(_sourceTitle: string, people: PptPerson[]) {
   reuseHandlersOpen.value = false;
 }
 
+/** 组装经办人选择控件可用的候选项。 */
 function handlerOptions(ids: string[]) {
   const options = new Map(matchingHandlers.value.map(person => [person.userId, person]));
   for (const id of ids) {
@@ -295,24 +346,29 @@ function handlerOptions(ids: string[]) {
   return [...options.values()];
 }
 
+/** 根据导入页的识别和跳过状态生成显示值。 */
 function pageStatus(row: ReviewRow) {
   if (row.pendingRecognition?.has(row.title.trim())) return { key: 'pending', label: '待重新匹配规则' };
   if (row.skip) return { key: 'skipped', label: '已跳过' };
   if (!reviewRecognitionMode(row)) return { key: 'pending', label: '待确认扫描规则' };
+  if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
   if (!boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
   return { key: 'ready', label: '可识别' };
 }
 
+/** 将识别方式转换为选择控件支持的值。 */
 function selectableRecognitionMode(mode: string): PptRecognitionMode | '' {
   return isPptRecognitionMode(mode) ? mode : mode === 'RULE_CONFLICT' ? '' : 'FULL';
 }
 
+/** 读取当前核对页采用的识别方式。 */
 function reviewRecognitionMode(row: ReviewRow) {
   return row.recognitionMethod === 'rules' && row.recognition
     ? selectableRecognitionMode(row.recognition.ruleMode) : row.defaultRecognitionMode;
 }
 
+/** 汇总列表中展示的页面识别设置。 */
 function reviewRecognitionSummary(row: ReviewRow) {
   if (row.pendingRecognition?.has(row.title.trim())) return '待重新匹配当前页';
   const mode = reviewRecognitionMode(row);
@@ -320,11 +376,13 @@ function reviewRecognitionSummary(row: ReviewRow) {
   return `${method} · ${mode ? pptRecognitionModes[mode] : '待确认范围'}`;
 }
 
+/** 更新核对页选用的页面识别规则来源。 */
 function setRecognitionMethod(row: ReviewRow, method: RecognitionMethod) {
   row.recognitionMethod = method;
   setReviewSkip(row, reviewRecognitionMode(row) === 'NO_SCAN');
 }
 
+/** 在变更页面标题后同步依赖标题的识别配置。 */
 function changeReviewTitle(row: ReviewRow, title: string) {
   if (row.title.trim() !== title.trim()) {
     const refreshed = row.refreshedRecognition?.get(title.trim());
@@ -340,6 +398,7 @@ function changeReviewTitle(row: ReviewRow, title: string) {
   row.title = title;
 }
 
+/** 应用导入预览返回的页面标题候选项。 */
 function selectTitleCandidate(row: ReviewRow, index: number) {
   const match = row.titleMatch;
   if (!match) return;
@@ -366,6 +425,7 @@ const recognitionLoading = ref(false);
 const recognitionError = ref('');
 const recognitionSaved = ref(false);
 
+/** 将重新加载的识别配置应用到当前核对页。 */
 function applyRefreshedRecognition(row: ReviewRow, result: PptImportRecognitionPreview) {
   const keepSkipped = row.skip && reviewRecognitionMode(row) !== 'NO_SCAN';
   row.recognition = result.recognition;
@@ -374,6 +434,7 @@ function applyRefreshedRecognition(row: ReviewRow, result: PptImportRecognitionP
   row.skip = keepSkipped || reviewRecognitionMode(row) === 'NO_SCAN';
 }
 
+/** 打开当前核对页的识别设置编辑器。 */
 function openRecognitionEditor(row: ReviewRow) {
   const title = row.title.trim();
   if (busy.value || !title || !canMaintainDefaults.value) return;
@@ -386,12 +447,14 @@ function openRecognitionEditor(row: ReviewRow) {
   if (!recognitionSaved.value) void loadRecognitionSettings();
 }
 
+/** 根据用户选择处理远端规则与当前草稿的冲突。 */
 function resolveRecognitionConflict(row: ReviewRow, mode: unknown) {
   if (typeof mode !== 'string' || !isPptRecognitionMode(mode)) return;
   row.defaultRecognitionMode = mode;
   setRecognitionMethod(row, 'default');
 }
 
+/** 载入核对页的识别及标题规则。 */
 async function loadRecognitionSettings() {
   const target = recognitionTarget.value;
   if (!target) return;
@@ -410,6 +473,7 @@ async function loadRecognitionSettings() {
   }
 }
 
+/** 重新获取指定页的最新识别规则。 */
 async function refreshPageRecognition(row: ReviewRow, title: string) {
   const result = await previewPptImportRecognition({
     file: reviewTarget.value ? undefined : file.value, versionId: reviewTarget.value,
@@ -420,6 +484,7 @@ async function refreshPageRecognition(row: ReviewRow, title: string) {
   applyRefreshedRecognition(row, result);
 }
 
+/** 刷新引用同一标题的页面识别设置。 */
 async function refreshTitleRecognition(title: string) {
   const failures = new Map<string, number[]>();
   for (const row of reviewRows.value) {
@@ -436,6 +501,7 @@ async function refreshTitleRecognition(title: string) {
   return failures;
 }
 
+/** 校验识别编辑器后同步对应页面草稿。 */
 async function saveRecognitionSettings() {
   const target = recognitionTarget.value;
   if (!target || busy.value) return;
@@ -579,11 +645,13 @@ function boardContactName(userId: string) {
   return contactNames.value.get(userId) || reviewPeople.value.find(person => person.userId === userId)?.name || userId;
 }
 
+/** 组成板块联系人在核对页面的显示文字。 */
 function boardContactLabel(userId: string) {
   const name = boardContactName(userId);
   return name === userId ? userId : `${name}（${userId}）`;
 }
 
+/** 更新导入核对页选中的联系人。 */
 function selectReviewContacts(ids: string[]) {
   const row = selectedReviewRow.value;
   if (!row) return;
@@ -613,7 +681,8 @@ function matches(batch: PptBatchSummary, search: string) {
 const matchingBatches = computed(() => batches.value.filter(batch => matches(batch, batchSearch.value)));
 const visible = computed(() => batches.value.filter(batch => matches(batch, query.value)
   && (!materialTypeFilter.value || batch.materialType === materialTypeFilter.value)));
-const canSubmit = computed(() => !!file.value && !!materialType.value && (mode.value === 'new' ? !!batchName.value.trim() : batchId.value !== undefined));
+const canSubmit = computed(() => !!file.value && !!materialType.value && !contactImageError.value
+  && (mode.value === 'new' ? !!batchName.value.trim() : batchId.value !== undefined));
 const batchNameTaken = computed(() => mode.value === 'new' && !!batchName.value.trim()
   && batches.value.some(batch => batch.name.trim() === batchName.value.trim()));
 /** 将材料上传时间格式化为分钟精度，空时间显示占位符。 */
@@ -636,6 +705,7 @@ async function refresh() {
     loading.value = false;
   }
 }
+/** 读取可上传和筛选的材料类型。 */
 async function loadMaterialTypes() {
   materialTypes.value = await listPptMaterialTypes().catch(() => []);
 }
@@ -673,6 +743,7 @@ function openUpload(batch?: PptBatchSummary) {
   uploadError.value = '';
   file.value = undefined;
   previewPdf.value = undefined;
+  clearNotificationExtras();
   batchName.value = '';
   versionName.value = '初稿';
   batchSearch.value = '';
@@ -712,7 +783,8 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         page: page.page,
         originalTitle: titleMatch?.originalTitle ?? page.title ?? '',
         title: page.title ?? '',
-        section: page.section ?? '',
+        section: page.departmentRouted ? '' : page.section ?? '',
+        departmentRouted: page.departmentRouted,
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
         recognitionMethod: useRules ? 'rules' : 'default',
         recognition,
@@ -747,6 +819,10 @@ async function confirmReview() {
   reviewError.value = '';
   try {
     const assignments: PptImportAssignment[] = reviewRows.value.map(row => {
+      if (row.departmentRouted) {
+        return { page: row.page, title: row.title, recognitionMode: row.skip ? 'NO_SCAN' : reviewRecognitionMode(row) || 'FULL',
+          section: '', owner: null, skip: row.skip, remember: false };
+      }
       const section = row.section.trim();
       const owner = row.skip || configuredContacts.value.has(section) ? null : ownerChoices.value.get(section) || null;
       // 页面归属随版本保存，新建板块和记住默认联系人需要全局维护权限。
@@ -761,7 +837,12 @@ async function confirmReview() {
       await confirmPptImport(target, assignments);
     } else if (selectedFile && (mode.value === 'new' || selectedBatchId !== undefined)) {
       const batch = mode.value === 'new' ? { batchName: batchName.value.trim() } : { batchId: selectedBatchId! };
-      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value, materialType.value);
+      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value, materialType.value, {
+        cloudDocFeedback: notificationFields.value?.feedbackAddress && cloudDocFeedback.value,
+        newsUrl: notificationFields.value?.newsAddress ? newsUrl.value.trim() : undefined,
+        detailUrl: notificationFields.value?.detailAddress ? detailUrl.value.trim() : undefined,
+        contactImage: notificationFields.value?.materialContact ? contactImage.value : undefined,
+      });
     } else {
       return;
     }
@@ -816,6 +897,7 @@ async function download(version: PptVersion) {
   }
 }
 
+/** 显示批次删除确认并在成功后刷新列表。 */
 async function confirmDeleteBatch(batch: PptBatchSummary) {
   if (deletingBatchId.value !== undefined) return;
   deletingBatchId.value = batch.id;
@@ -990,6 +1072,33 @@ onMounted(async () => {
             <el-radio-button value="终稿">终稿</el-radio-button>
           </el-radio-group>
         </el-form-item>
+        <el-form-item v-if="notificationFields?.feedbackAddress">
+          <el-checkbox v-model="cloudDocFeedback" class="cloud-feedback-option">
+            <span class="cloud-feedback-title">通过云文档反馈</span>
+            <span class="cloud-feedback-hint">勾选后，通知会附上收件部门已配置的云文档链接。</span>
+          </el-checkbox>
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.newsAddress" label="网讯地址（选填）">
+          <el-input v-model="newsUrl" maxlength="1024" placeholder="http:// 或 https://" />
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.detailAddress" label="明细地址（选填）">
+          <el-input v-model="detailUrl" maxlength="1024" placeholder="http:// 或 https://" />
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.materialContact" label="材料联系人（选填）" :error="contactImageError">
+          <div>
+            <input ref="contactImageInput" type="file" accept="image/png,image/jpeg" hidden :disabled="busy"
+              @change="selectContactImage" />
+            <div class="file-picker-row">
+              <button type="button" class="file-picker-button" aria-label="选择材料联系人图片"
+                :disabled="busy" @click="contactImageInput?.click()">选择图片</button>
+              <span v-if="contactImage" class="file-picker-name">{{ contactImage.name }}</span>
+              <el-button v-if="contactImage || contactImageError" link type="danger" @click="clearContactImage">
+                {{ contactImage ? '移除' : '清除' }}
+              </el-button>
+            </div>
+            <div class="file-hint">支持 PNG、JPEG，最大 512 KB 和 400 万像素。</div>
+          </div>
+        </el-form-item>
         <el-form-item label="PPT 文件">
           <div class="file-picker" :class="{ 'has-file': file }">
             <el-icon class="upload-icon"><UploadFilled /></el-icon>
@@ -1092,7 +1201,7 @@ onMounted(async () => {
                       imageUrl: reviewPreviewUrl, renderStatus: 'READY' } : undefined" />
                 </div>
                 <div class="review-fields">
-                  <div v-if="selectedReviewRow.titleMatch" class="review-field">
+                  <div v-if="selectedReviewRow.titleMatch && !selectedReviewRow.departmentRouted" class="review-field">
                     <label id="ppt-review-title-match-label">匹配标题</label>
                     <el-select :model-value="selectedReviewRow.titleCandidateIndex" :disabled="busy"
                       class="review-title-match-select"
@@ -1104,7 +1213,7 @@ onMounted(async () => {
                     </el-select>
                     <p class="review-field-hint review-original-title">原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</p>
                   </div>
-                  <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
+                  <label v-if="selectedReviewRow.titleCandidateIndex < 0 && !selectedReviewRow.departmentRouted" class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
                     <el-input id="ppt-review-title" :model-value="selectedReviewRow.title" maxlength="512" placeholder="无标题，可留空"
                       :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)" />
@@ -1112,7 +1221,7 @@ onMounted(async () => {
                   <div class="review-field">
                     <div class="review-field-heading">
                       <span>识别方式</span>
-                      <el-button v-if="canMaintainDefaults" type="primary" plain size="small"
+                      <el-button v-if="canMaintainDefaults && !selectedReviewRow.departmentRouted" type="primary" plain size="small"
                         :disabled="busy || !selectedReviewRow.title.trim()"
                         @click="openRecognitionEditor(selectedReviewRow)">
                         {{ selectedReviewRow.pendingRecognition?.has(selectedReviewRow.title.trim()) ? '重新匹配规则' : '配置识别方式' }}
@@ -1127,7 +1236,7 @@ onMounted(async () => {
                       <el-option v-for="[value, label] in pptManualRecognitionOptions" :key="value" :label="label" :value="value" />
                     </el-select>
                   </div>
-                  <div class="review-field">
+                  <div v-if="!selectedReviewRow.departmentRouted" class="review-field">
                     <div class="review-field-heading">
                       <label id="ppt-review-board-label">所属板块</label>
                       <el-button v-if="canMaintainDefaults" link type="primary" :disabled="busy || selectedReviewRow.skip"
@@ -1159,7 +1268,7 @@ onMounted(async () => {
                       <small v-else>请至少选择一位板块联系人。</small>
                     </template>
                   </div>
-                  <div v-if="titleKey(selectedReviewRow.title) && !selectedReviewRow.skip" :key="`handlers-${titleKey(selectedReviewRow.title)}`"
+                  <div v-if="titleKey(selectedReviewRow.title) && !selectedReviewRow.skip && !selectedReviewRow.departmentRouted" :key="`handlers-${titleKey(selectedReviewRow.title)}`"
                     class="review-field review-contact review-title-handlers">
                     <div class="review-field-heading">
                       <label id="ppt-review-handlers-label">标题经办人</label>
@@ -1517,6 +1626,32 @@ onMounted(async () => {
 .dialog-actions { justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e9eef6; }
 .dialog-actions :deep(.el-button) { min-height: 38px; margin-left: 0; border-radius: 8px; }
 .material-upload-form :deep(.el-form-item) { margin-bottom: 22px; }
+.cloud-feedback-option.el-checkbox {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  min-height: 58px;
+  margin: 0;
+  padding: 10px 14px;
+  gap: 12px;
+  border: 1px solid #b5c9ed;
+  border-radius: 8px;
+  background: #f3f7ff;
+  white-space: normal;
+}
+.cloud-feedback-option:not(.is-disabled):hover,
+.cloud-feedback-option.is-checked {
+  border-color: #2855c4;
+  background: #e8f0ff;
+}
+.cloud-feedback-option:has(input:focus-visible) { outline: 2px solid #2855c4; outline-offset: 2px; }
+.cloud-feedback-option :deep(.el-checkbox__inner) { width: 18px; height: 18px; border-color: #7895c8; }
+.cloud-feedback-option :deep(.el-checkbox__input.is-checked .el-checkbox__inner) { border-color: #2855c4; background: #2855c4; }
+.cloud-feedback-option :deep(.el-checkbox__inner::after) { top: 3px; left: 6px; }
+.cloud-feedback-option :deep(.el-checkbox__label) { display: grid; gap: 3px; padding: 0; line-height: 1.4; }
+.cloud-feedback-title { color: #173b92; font-size: 15px; font-weight: 700; }
+.cloud-feedback-hint { color: #465b7c; font-size: 13px; }
+.cloud-feedback-option.is-disabled { opacity: .65; }
 .file-picker { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; padding: clamp(14px, 2.5vw, 22px); border: 1px dashed #a9bde2; border-radius: 10px; background: #f5f8ff; }
 .file-picker:focus-within, .file-picker.has-file { border-color: #2855c4; }
 .file-picker-body { flex: 1; min-width: 0; }

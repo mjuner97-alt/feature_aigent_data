@@ -8,6 +8,7 @@ export const pptNotificationTypeLabels = {
   ASSIGNMENT_CHANGE: '经办人调整',
   OVERDUE_REMINDER: '逾期催复',
   COMPLETION_REPORT: '自动完成报告',
+  SUPERVISOR_REPORT: '组织督办通知',
   MANUAL_REPORT: '手动发送报告',
   UNKNOWN: '类型未识别',
 } as const;
@@ -24,6 +25,7 @@ export interface PptSentMailPage {
   filters: { batchId: number; batchName: string; versionId: number; versionNo: number }[];
 }
 
+/** 读取已送达通知列表及可选的筛选项，支持取消请求。 */
 export async function getPptSentMailPage(page: number, batchId?: number, versionId?: number,
   includeFilters = true, signal?: AbortSignal, notificationType?: PptNotificationType) {
   const query = new URLSearchParams({ page: String(page), includeFilters: String(includeFilters) });
@@ -120,10 +122,12 @@ export interface PptFeedbackRecord {
 export async function listFeedbackRecords() {
   return parse<PptFeedbackRecord[]>(await fetch(`${base}/feedback-records`, { headers: headers() }));
 }
+/** 仅在指定部门时追加用于接口查询的部门参数。 */
 function departmentQuery(department?: string) {
   return department ? '?' + new URLSearchParams({ department }) : '';
 }
 
+/** 读取指定版本原始 PPT 的页面标题。 */
 export async function feedbackOriginalTitles(versionId: number, department?: string) {
   return parse<Record<number, string>>(await fetch(`${base}/versions/${versionId}/feedback-original-titles${departmentQuery(department)}`, { headers: headers() }));
 }
@@ -146,24 +150,28 @@ export interface PptReportConfiguration {
   department: string; materialType: string; materialTypes?: string[]; editable: boolean; recipients: PptReportRecipients;
 }
 
+/** 列出当前可见的报告通知配置。 */
 export async function listPptReportConfigurations() {
   return parse<PptReportConfiguration[]>(await fetch(`${reportNotification}/configurations`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 读取报告通知设置可选的部门。 */
 export async function listPptReportDepartments() {
   return parse<{ name: string; editable: boolean }[]>(await fetch(`${reportNotification}/departments`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 读取指定材料类型与部门的报告收件人。 */
 export async function getPptReportRecipients(department: string, versionId: number) {
   return parse<PptReportRecipients>(await fetch(`${reportNotification}?${new URLSearchParams({ department, versionId: String(versionId) })}`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 保存指定材料类型与部门的主送和抄送名单。 */
 export async function savePptReportRecipients(department: string, materialType: string, { to, cc }: PptReportRecipients,
   materialTypes?: string[]) {
   const response = await fetch(`${reportNotification}?${new URLSearchParams({ department, materialType })}`, {
@@ -172,6 +180,7 @@ export async function savePptReportRecipients(department: string, materialType: 
   if (!response.ok) await parse(response);
 }
 
+/** 删除指定材料类型与部门的报告通知配置。 */
 export async function deletePptReportRecipients(department: string, materialType: string) {
   const response = await fetch(`${reportNotification}?${new URLSearchParams({ department, materialType })}`, {
     method: 'DELETE', headers: headers(),
@@ -179,6 +188,7 @@ export async function deletePptReportRecipients(department: string, materialType
   if (!response.ok) await parse(response);
 }
 
+/** 搜索可加入报告通知名单的人员。 */
 export async function searchPptReportPeople(department: string, keyword: string) {
   const query = new URLSearchParams({ department, keyword });
   return parse<PptPerson[]>(await fetch(`${reportNotification}/people?${query}`, { headers: headers() }));
@@ -220,9 +230,11 @@ export async function updatePptTitleHandler(title: string, userId: string, metho
     method, headers: headers(),
   }));
 }
+/** 搜索可复用经办人的标题配置。 */
 export async function listPptTitleHandlerSources(materialType = '') {
   return parse<string[]>(await fetch(`${base}/keyword-config/title-handler-sources?${new URLSearchParams({ materialType })}`, { headers: headers() }));
 }
+/** 将来源标题的经办人复用到目标标题。 */
 export async function reusePptTitleHandlers(title: string, sourceTitle: string, materialType = '') {
   return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers/reuse?${new URLSearchParams({ title, materialType })}`, {
     method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ sourceTitle }),
@@ -235,6 +247,67 @@ export async function listPptPeople() {
 /** 按姓名或认证号查询可选人员，可限定部门。 */
 export async function searchPptPeople(keyword: string, department = '') {
   return searchPptDirectoryPeople(keyword, department);
+}
+
+export interface PptDepartmentRoutingSettings {
+  sectionMode: 'TITLE' | 'CHAPTER' | 'NONE';
+  handlerSource: 'TITLE' | 'BOARD' | 'PRESET';
+  presetHandlers: string[];
+  boardHandlers: Record<string, string[]>;
+}
+
+export interface PptBoardHandlerList {
+  handlerSource: PptDepartmentRoutingSettings['handlerSource'];
+  switchesSource: boolean;
+  handlers: (PptPerson & { personDepartments: string[] })[];
+}
+
+export interface PptBoardHandlerGroup {
+  department: string;
+  list: PptBoardHandlerList;
+}
+
+const boardHandlersPath = (materialType: string, board: string, department?: string) =>
+  `${base}/keyword-config/boards/handlers?${new URLSearchParams(department === undefined
+    ? { materialType, board } : { materialType, board, department })}`;
+
+export async function listPptBoardHandlerGroups(materialType: string, board: string) {
+  return parse<PptBoardHandlerGroup[]>(await fetch(boardHandlersPath(materialType, board), {
+    headers: headers(), cache: 'no-store',
+  }), '板块经办人加载失败');
+}
+
+export async function updatePptBoardHandler(materialType: string, board: string, department: string, update: {
+  handlerSource: PptBoardHandlerList['handlerSource']; switchSource: boolean;
+} & ({ userId: string; add: boolean } | { userIds: string[]; add: true })) {
+  return parse<PptBoardHandlerList>(await fetch(boardHandlersPath(materialType, board, department), {
+    method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(update),
+  }), '板块经办人保存失败');
+}
+
+const departmentRoutingPath = (materialType: string, department: string) =>
+  `${base}/keyword-config/boards/department-routing?${new URLSearchParams({ materialType, department })}`;
+
+/** 读取指定材料类型与部门的归属分派规则。 */
+export async function getPptDepartmentRouting(materialType: string, department: string) {
+  const response = await fetch(departmentRoutingPath(materialType, department), { headers: headers(), cache: 'no-store' });
+  return response.status === 204 ? null : parse<PptDepartmentRoutingSettings>(response);
+}
+
+/** 保存指定材料类型与部门的归属分派规则。 */
+export async function savePptDepartmentRouting(materialType: string, department: string, settings?: PptDepartmentRoutingSettings) {
+  const response = await fetch(departmentRoutingPath(materialType, department), {
+    method: settings ? 'PUT' : 'DELETE', headers: jsonHeaders(),
+    body: settings ? JSON.stringify(settings) : undefined,
+  });
+  if (!response.ok) await parse(response, '部门经办人规则保存失败');
+}
+
+/** 读取相应材料类型可参与分派的板块。 */
+export async function listPptRoutingBoards(materialType: string) {
+  return parse<{ name: string; sortNo?: number }[]>(await fetch(
+    `${base}/keyword-config/section-options?${new URLSearchParams({ materialType })}`, { headers: headers() },
+  ));
 }
 
 /** 查询当前人员台账，与督办人保存校验使用同一数据源。 */
@@ -274,6 +347,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
   );
 }
 
+/** 提交手动通知并返回 PPT 原稿是否随信附送。 */
 export async function sendPptFeedbackNotification(versionId: number, recordOwner: string | undefined,
   recipients: { to: string[]; cc: string[] }, department: string) {
   const query = new URLSearchParams({ department });
@@ -285,11 +359,12 @@ export async function sendPptFeedbackNotification(versionId: number, recordOwner
   return { originalAttached: response.headers.get('X-Ppt-Original-Attached') !== 'false' };
 }
 
+/** 根据当前部门和反馈范围下载分析 Word。 */
 export async function downloadFeedbackDirectory(versionId: number, scope: 'pending' | 'myAssigned' | 'all', recordOwner?: string, department?: string) {
   const query = new URLSearchParams({ scope });
   if (department) query.set('department', department);
   if (recordOwner) query.set('recordOwner', recordOwner);
-  await downloadResultWord(`${base}/versions/${versionId}/feedback-directory/word?${query}`, '例会材料_反馈汇总.docx');
+  await downloadResultWord(`${base}/versions/${versionId}/feedback-directory/word?${query}`, '材料分析稿.docx');
 }
 /** 将旧通知中的事项定位到最新可访问材料版本。 */
 export async function resolveFeedbackLink(versionId: number, findingId: number, department?: string) {
@@ -322,6 +397,7 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   );
 }
 
+/** 读取所选事项反馈位置的历史修订记录。 */
 export async function feedbackEdits(findingId: number, department?: string) {
   return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, { headers: headers() }));
 }
@@ -336,6 +412,7 @@ export interface PptFeedbackReuseOption {
   };
 }
 
+/** 查询可用于当前事项的历史反馈候选。 */
 export async function feedbackReuseOptions(findingId: number, keyword: string, signal: AbortSignal) {
   const query = new URLSearchParams();
   query.set('keyword', keyword);
@@ -343,14 +420,17 @@ export async function feedbackReuseOptions(findingId: number, keyword: string, s
     await fetch(`${base}/findings/${findingId}/feedback-reuse?${query.toString()}`, { headers: headers(), signal }),
   );
 }
+/** 构建指定历史反馈来源的预览地址。 */
 export function feedbackReusePreviewUrl(findingId: number, sourceId: number) {
   return `${base}/findings/${findingId}/feedback-reuse/${sourceId}/preview`;
 }
 
+/** 构建指定历史反馈附件的读取地址。 */
 export function feedbackReuseAttachmentUrl(findingId: number, sourceId: number, name: string) {
   return `${base}/findings/${findingId}/feedback-reuse/${sourceId}/attachments/${encodeURIComponent(name)}`;
 }
 
+/** 读取人工分派所需的页面、部门和人员选项。 */
 export async function assignmentOptions(versionId: number, includeOriginalTitles = false, newFindingDepartment?: string) {
   const params = new URLSearchParams();
   if (includeOriginalTitles) params.set('includeOriginalTitles', 'true');
@@ -362,6 +442,7 @@ export async function assignmentOptions(versionId: number, includeOriginalTitles
   );
 }
 
+/** 提交人工调整后的事项分派。 */
 export async function saveFindingAssignment(versionId: number, payload:
   { findingId?: number; page: number; department: string; handlers: string[]; expectedHandlers?: string[] }) {
   return parse<{ status: string }>(await fetch(`${base}/versions/${versionId}/finding-assignment`, {
@@ -369,6 +450,7 @@ export async function saveFindingAssignment(versionId: number, payload:
   }));
 }
 
+/** 单独保存事项更新后的经办人名单。 */
 export async function saveFindingHandlers(versionId: number, findingId: number, payload:
   { expectedDepartment: string; expectedHandlers: string[]; handlers: string[] }) {
   return parse<{ status: string }>(await fetch(`${base}/versions/${versionId}/findings/${findingId}/handlers`, {
@@ -380,6 +462,7 @@ export class PptApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** 将预览或原稿读取错误转换成页面提示。 */
 export function pptSourceErrorMessage(error: unknown, fallback: string): string {
   return error instanceof PptApiError && error.message !== '请求失败' ? error.message : fallback;
 }
@@ -406,6 +489,7 @@ async function parse<T>(response: Response, fallback?: string): Promise<T> {
 }
 /** 创建一次例会的材料批次。 */
 export async function createBatch(name:string){return parse<{id:number;name:string}>(await fetch(`${base}/batches`,{method:'POST',headers:jsonHeaders(),body:JSON.stringify({name})}))}
+/** 提交材料批次删除请求。 */
 export async function deleteBatch(batchId: number) {
   return parse<{ deleted: boolean }>(await fetch(`${base}/batches/${batchId}`, {
     method: 'DELETE',
@@ -422,12 +506,35 @@ export async function listBatchSummaries() {
   return parse<PptBatchSummary[]>(await fetch(`${base}/batch-summaries`, { headers: headers() }));
 }
 export interface PptMaterialIgnoreRule { id?: number; materialType?: string; ruleType: 'KEYWORD' | 'CHAPTER'; ruleValue: string; ruleScope: 'PAGE' | 'SECTION'; enabled: boolean }
+/** 材料类型的板块归属模式：标题预设或章节归属。 */
+export type PptSectionMode = 'TITLE' | 'CHAPTER' | 'NONE';
+/** 读取全部材料类型的板块归属模式，未配置的类型按标题预设返回。 */
+export async function listPptMaterialTypeSectionModes() {
+  return parse<Record<string, PptSectionMode>>(
+    await fetch(`${base}/keyword-config/material-types/section-modes`, { headers: headers() }));
+}
+export interface PptNotificationFields {
+  supervisorReport?: boolean;
+  feedbackAddress: boolean;
+  newsAddress: boolean;
+  detailAddress: boolean;
+  materialContact: boolean;
+}
+
+export interface PptMaterialTypeOption {
+  id: number;
+  name: string;
+  target: string;
+  notificationFields?: PptNotificationFields;
+}
+
+/** 分页汇总材料类型与对应的通知选项。 */
 export async function listPptMaterialTypes() {
-  const items: { id?: number; name: string; target: string }[] = [];
+  const items: PptMaterialTypeOption[] = [];
   for (let page = 1; ; page++) {
-    const result = await parse<{ items: typeof items; total: number }>(
+    const result = await parse<{ items: typeof items; total: number; notificationFields?: Record<number, PptNotificationFields> }>(
       await fetch(`${base}/keyword-config/material-type?size=100&page=${page}`, { headers: headers() }));
-    items.push(...result.items);
+    items.push(...result.items.map(item => ({ ...item, notificationFields: result.notificationFields?.[item.id] })));
     if (!result.items.length || items.length >= result.total) return items;
   }
 }
@@ -447,12 +554,14 @@ export interface PptFeedbackReminderSettings {
   windows?: PptReminderWindow[];
 }
 
+/** 读取材料类型的反馈提醒配置。 */
 export async function getPptFeedbackReminderSettings(id: number) {
   return parse<PptFeedbackReminderSettings>(
     await fetch(`${base}/keyword-config/material-types/${id}/feedback-reminder-settings`, { headers: headers() }),
   );
 }
 
+/** 提交材料类型的通知和逾期提醒开关。 */
 export async function updatePptNotificationSwitches(
   id: number,
   switches: Partial<Pick<PptFeedbackReminderSettings, 'enabled' | 'notificationEnabled'>>,
@@ -463,9 +572,11 @@ export async function updatePptNotificationSwitches(
   if (!response.ok) await parse(response);
 }
 
+/** 读取指定材料类型的忽略规则。 */
 export async function listPptMaterialIgnoreRules(materialType: string) {
   return parse<PptMaterialIgnoreRule[]>(await fetch(`${base}/keyword-config/material-types/${encodeURIComponent(materialType)}/ignore-rules`, { headers: headers() }));
 }
+/** 替换指定材料类型的忽略规则。 */
 export async function savePptMaterialIgnoreRules(materialType: string, rules: PptMaterialIgnoreRule[]) {
   const response = await fetch(`${base}/keyword-config/material-types/${encodeURIComponent(materialType)}/ignore-rules`, { method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(rules) });
   if (!response.ok) await parse(response);
@@ -479,16 +590,19 @@ export interface PptScopedDepartmentSettings {
   supervisors: { userId: string; name: string; depts: string[] }[];
   ignoreSettings: PptDepartmentIgnoreSettings;
   keywordHandlers: boolean;
+  feedbackUrl?: string | null;
 }
 
+/** 查询指定材料类型的部门配置。 */
 export async function listPptScopedDepartmentSettings() {
   return parse<PptScopedDepartmentSettings[]>(await fetch(`${base}/keyword-config/departments/material-settings`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 保存或切换指定材料类型与部门的配置。 */
 export async function updatePptScopedDepartmentSettings(department: string, materialType: string,
-  settings?: { supervisorIds: string[]; ignoreSettings: PptDepartmentIgnoreSettings } | { enabled: boolean }) {
+  settings?: { supervisorIds: string[]; ignoreSettings: PptDepartmentIgnoreSettings; feedbackUrl?: string } | { enabled: boolean }) {
   const method = settings ? 'enabled' in settings ? 'PATCH' : 'PUT' : 'DELETE';
   const response = await fetch(`${base}/keyword-config/departments/material-settings?${new URLSearchParams({ department, materialType })}`, {
     method, headers: jsonHeaders(), body: settings ? JSON.stringify(settings) : undefined,
@@ -496,17 +610,20 @@ export async function updatePptScopedDepartmentSettings(department: string, mate
   if (!response.ok) await parse(response);
 }
 
+/** 读取指定部门的关键字经办人偏好。 */
 export async function getPptDepartmentPreferences() {
   return parse<{ customRules: string[]; keywordHandlers: string[] }>(
     await fetch(`${base}/keyword-config/departments/preferences`, { headers: headers() }));
 }
 
+/** 读取部门是否覆盖默认忽略规则及当前规则。 */
 export async function getPptDepartmentIgnoreSettings(department: string) {
   const query = new URLSearchParams({ department });
   return parse<PptDepartmentIgnoreSettings>(
     await fetch(`${base}/keyword-config/departments/ignore-rules?${query}`, { headers: headers() }));
 }
 
+/** 保存部门配置编辑器提交的内容。 */
 export async function savePptDepartmentSettings(department: string, supervisorIds: string[], ignoreSettings: PptDepartmentIgnoreSettings) {
   const query = new URLSearchParams({ department });
   const response = await fetch(`${base}/keyword-config/departments/settings?${query}`, {
@@ -515,12 +632,14 @@ export async function savePptDepartmentSettings(department: string, supervisorId
   if (!response.ok) await parse(response);
 }
 
+/** 移除指定部门的自定义设置。 */
 export async function deletePptDepartmentSettings(department: string) {
   const query = new URLSearchParams({ department });
   const response = await fetch(`${base}/keyword-config/departments/settings?${query}`, { method: 'DELETE', headers: headers() });
   if (!response.ok) await parse(response);
 }
 
+/** 切换部门使用关键字经办人的状态。 */
 export async function switchPptDepartmentKeywordHandlers(department: string, enabled: boolean) {
   const query = new URLSearchParams({ department });
   const response = await fetch(`${base}/keyword-config/departments/keyword-handlers?${query}`, {
@@ -555,16 +674,17 @@ export async function fetchPptPreviewImage(url: string, signal: AbortSignal) {
   return response.blob();
 }
 
+/** 读取分析结果中指定原稿页面的预览。 */
 export function resultSlidePreview(versionId: number, pageNo: number, signal: AbortSignal) {
   return fetchPptPreviewImage(slidePreviewUrl(versionId, pageNo), signal);
 }
 /** 下载指定版本的 Word 反馈汇总并采用服务端文件名。 */
 export async function downloadBatchResult(report: PptResultReport) {
   const query = new URLSearchParams({ versionId: String(report.versionId) });
-  await downloadResultWord(`${base}/batches/${report.batchId}/result/word?${query}`,
-    `${report.batchName}_v${report.versionNo}_反馈汇总.docx`);
+  await downloadResultWord(`${base}/batches/${report.batchId}/result/word?${query}`, '材料分析稿.docx');
 }
 
+/** 优先使用服务端提供的文件名触发浏览器下载。 */
 async function downloadResultWord(path: string, fallbackName: string) {
   const response = await fetch(path, { headers: headers() });
   if (!response.ok) await parse(response);
@@ -610,6 +730,7 @@ export interface PptImportPage {
   skipped: boolean;
   mode: PptRecognitionMode | 'OUT_OF_SCOPE' | 'SKIP' | 'REVIEW' | 'RULE_CONFLICT';
   excluded: boolean;
+  departmentRouted?: boolean;
 }
 export const pptRecognitionModes = {
   FULL: '整页识别',
@@ -625,6 +746,7 @@ export type PptRecognitionMode = keyof typeof pptRecognitionModes;
 export const pptManualRecognitionOptions = Object.entries(pptRecognitionModes)
   .filter(([mode]) => mode !== 'UPPER_TABLE_ONLY');
 
+/** 判断接口返回的值是否为支持的页面识别方式。 */
 export function isPptRecognitionMode(mode: string): mode is PptRecognitionMode {
   return Object.prototype.hasOwnProperty.call(pptRecognitionModes, mode);
 }
@@ -665,18 +787,21 @@ export interface PptTitleRecognitionSettings extends PptRecognitionScope {
 const recognitionSettingsUrl = (title: string, materialType: string) =>
   `${base}/keyword-config/recognition-settings?${new URLSearchParams({ title, materialType })}`;
 
+/** 读取指定材料类型与标题的扫描规则。 */
 export async function listPptTitleScanRules(title: string, materialType = '') {
   return parse<PptTitleScanRule[]>(await fetch(`${base}/keyword-config/scan-rules?${new URLSearchParams({ title, materialType })}`, {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 加载标题的识别范围、方式与扫描规则。 */
 export async function getPptTitleRecognitionSettings(title: string, materialType = '') {
   return parse<PptTitleRecognitionSettings>(await fetch(recognitionSettingsUrl(title, materialType), {
     headers: headers(), cache: 'no-store',
   }));
 }
 
+/** 保存标题编辑器确认的识别配置。 */
 export async function savePptTitleRecognitionSettings(title: string, settings: PptTitleRecognitionSettings, materialType = '') {
   const response = await fetch(recognitionSettingsUrl(title, materialType), {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(settings),
@@ -754,7 +879,15 @@ export async function previewPptImportRecognition(source: { file?: File; version
 }
 
 /** 提交原件、批次选择及页面分派结果并执行识别。 */
-export async function savePptImport(file: File, batch: { batchId: number } | { batchName: string }, assignments: PptImportAssignment[], previewPdf?: File, versionName?: string, materialType?: string) {
+export interface PptImportNotificationExtras {
+  cloudDocFeedback?: boolean;
+  newsUrl?: string;
+  detailUrl?: string;
+  contactImage?: File;
+}
+
+/** 一次提交材料原件、可选附件、通知选项和页面核对结果。 */
+export async function savePptImport(file: File, batch: { batchId: number } | { batchName: string }, assignments: PptImportAssignment[], previewPdf?: File, versionName?: string, materialType?: string, extras?: PptImportNotificationExtras) {
   const body = new FormData();
   body.append('file', file);
   if (previewPdf) body.append('previewPdf', previewPdf);
@@ -762,6 +895,10 @@ export async function savePptImport(file: File, batch: { batchId: number } | { b
   else body.append('batchName', batch.batchName);
   if (materialType) body.append('materialType', materialType);
   if (versionName) body.append('versionName', versionName);
+  if (extras?.cloudDocFeedback) body.append('cloudDocFeedback', 'true');
+  if (extras?.newsUrl) body.append('newsUrl', extras.newsUrl);
+  if (extras?.detailUrl) body.append('detailUrl', extras.detailUrl);
+  if (extras?.contactImage) body.append('contactImage', extras.contactImage);
   // 页面归属作为 JSON 表单分段，与 PPT 文件在同一导入请求中提交。
   body.append('assignments', new Blob([JSON.stringify(assignments)], { type: 'application/json' }));
   return parse<PptVersion>(await fetch(`${base}/imports`, { method: 'POST', headers: headers(), body }));
@@ -822,6 +959,7 @@ export async function saveFeedback(id: number, payload: { judgement: string; exp
   return parse<{ status: string; findingStatus?: PptFinding['status'] }>(await fetch(url, { method: 'PUT', headers: headers(), body }));
 }
 
+/** 提交指定事项或经办位置的反馈完成请求。 */
 export async function completePptFeedback(id: number, baseRevision: string) {
   return parse<{ findingStatus: PptFinding['status'] }>(await fetch(`${base}/findings/${id}/feedback-completion`, {
     method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ baseRevision }),
@@ -853,7 +991,7 @@ export async function deletePptFinding(versionId: number, findingId: number) {
 /** 一条待核对的重识别差异，含原命中、本次命中及经办人变化。 */
 export interface PptReRecognitionChange {
   key: string;
-  action: 'ADD' | 'UPDATE' | 'REMOVE' | 'RESTORE' | 'RESTORE_MANUAL' | 'ASSIGN' | 'REVIEW';
+  action: 'ADD' | 'UPDATE' | 'REMOVE' | 'RESTORE' | 'RESTORE_MANUAL' | 'ASSIGN' | 'SECTION' | 'REVIEW';
   pageNo: number;
   title: string | null;
   department: string;

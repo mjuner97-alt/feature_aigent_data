@@ -24,9 +24,11 @@ public class PptReportMailFiles {
         this.writer = writer;
     }
 
+    /** 本次发送的附件列表及 PPT 原稿是否可用。 */
     record PreparedReport(List<MailFile> files, boolean originalAttached) {}
 
-    PreparedReport prepare(long versionId, Set<Long> departmentFindings, String operator) {
+    /** 按部门可见事项生成 Word，并在原稿可访问时附上 PPT。 */
+    PreparedReport prepare(long versionId, String department, Set<Long> departmentFindings, String operator) {
         if (operator != null && !materials.canDownloadOriginal(versionId, operator)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有发送此 PPT 原件的权限");
         }
@@ -36,7 +38,7 @@ public class PptReportMailFiles {
         var word = new ByteArrayResource(writer.write(report, operator, original.isPresent()));
         var files = new ArrayList<MailFile>(2);
         original.ifPresent(file -> files.add(new MailFile(file.name(), file.resource())));
-        files.add(new MailFile(PptResultController.wordFileName(report), word));
+        files.add(new MailFile(PptAnalysisNaming.wordFileName(report, department), word));
         return new PreparedReport(List.copyOf(files), original.isPresent());
     }
 }

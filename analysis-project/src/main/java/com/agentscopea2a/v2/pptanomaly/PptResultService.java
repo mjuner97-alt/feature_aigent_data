@@ -48,9 +48,9 @@ public class PptResultService {
     /** 指定材料版本按页面组织的反馈汇总结果。 */
     public record Report(long batchId, String batchName, long versionId, int versionNo,
                          String fileName, List<Page> pages,
-                         @com.fasterxml.jackson.annotation.JsonIgnore boolean currentHandlersOnly) {
+                         @com.fasterxml.jackson.annotation.JsonIgnore boolean currentHandlersOnly, String versionName) {
         public Report(long batchId, String batchName, long versionId, int versionNo, String fileName, List<Page> pages) {
-            this(batchId, batchName, versionId, versionNo, fileName, pages, false);
+            this(batchId, batchName, versionId, versionNo, fileName, pages, false, null);
         }
     }
 
@@ -59,6 +59,7 @@ public class PptResultService {
         return generate(batchId, versionId, null, false);
     }
 
+    /** 对传入的事项集合应用读取权限后生成版本报告。 */
     @Transactional(GaussConfig.TX_NAME)
     public Report generateVisible(long versionId, Set<Long> findingIds, String userId, boolean admin) {
         return generateVisible(versionId, findingIds, userId, admin, false);
@@ -70,6 +71,7 @@ public class PptResultService {
         return generateVisible(versionId, findingIds, userId, admin, true);
     }
 
+    /** 对传入的事项集合应用读取权限后生成版本报告。 */
     private Report generateVisible(long versionId, Set<Long> findingIds, String userId, boolean admin,
                                    boolean currentHandlersOnly) {
         if (persistence.lockVersion(versionId) == null) {
@@ -83,6 +85,7 @@ public class PptResultService {
         return generate(batchId, versionId, allowed, currentHandlersOnly);
     }
 
+    /** 按目标版本汇总页面、事项、经办人和反馈结果。 */
     private Report generate(long batchId, Long versionId, Set<Long> findingIds, boolean currentHandlersOnly) {
         var batch = persistence.batches().stream().filter(row -> row.id() == batchId).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "材料批次不存在"));
@@ -127,9 +130,10 @@ public class PptResultService {
             pages.add(new Page(entry.getKey(), entry.getValue().get(0).title(), List.copyOf(pageHandlers), List.copyOf(items)));
         }
         return new Report(batch.id(), batch.name(), version.id(), version.versionNo(), version.fileName(),
-                List.copyOf(pages), currentHandlersOnly);
+                List.copyOf(pages), currentHandlersOnly, version.versionName());
     }
 
+    /** 根据当前经办关系和导出范围组装反馈摘要。 */
     private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
                                            Map<String, Handler> people, boolean currentHandlersOnly) {
         var currentHandlers = assigned.stream().map(Handler::userId).toList();

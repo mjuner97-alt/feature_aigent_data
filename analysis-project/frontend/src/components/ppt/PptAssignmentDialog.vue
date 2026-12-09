@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 维护人工事项的责任部门和经办人。 */
 import { computed, onMounted, ref } from 'vue';
 import { OfficeBuilding } from '@element-plus/icons-vue';
 import {
@@ -50,6 +51,7 @@ const people = computed(() => {
   return [...found].map(([id, label]) => ({ id, label }));
 });
 
+/** 将候选人员的姓名和认证号合并为显示文字。 */
 function personLabel(person: PptPerson) {
   const name = person.name ? `${person.name}（${person.userId}）` : person.userId;
   return allowsCrossDepartment.value && person.department ? `${name} · ${person.department}` : name;
@@ -71,6 +73,7 @@ onMounted(async () => {
   }
 });
 
+/** 切换责任部门并清理依赖该部门的分派选择。 */
 function changeDepartment() {
   ++searchId;
   searching.value = false;
@@ -80,6 +83,7 @@ function changeDepartment() {
   void searchPeople('');
 }
 
+/** 按输入查询可选人员并更新选择列表。 */
 async function searchPeople(keyword: string) {
   const request = ++searchId;
   matchedPeople.value = [];
@@ -98,6 +102,7 @@ async function searchPeople(keyword: string) {
   }
 }
 
+/** 提交表单内容并在成功后通知父页面。 */
 async function save() {
   if (!page.value || !department.value || (requiresHandlers.value && !handlers.value.length) || busy.value) return;
   const target = department.value;

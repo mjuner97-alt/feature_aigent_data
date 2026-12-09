@@ -28,8 +28,10 @@ final class PptImportSnapshotWriter {
     /** 确认导入时，为尚未发布的版本生成完整的事项和经办人快照。 */
     int save(long versionId, Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
              Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
-             Map<String, Set<Integer>> ignoredPagesByDepartment) {
-        var findings = recognize(persistence.analysisSlides(versionId), confirmedHandlers, keywordHandlers, ignoredPagesByDepartment);
+             Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
+             Map<String, List<String>> sectionContacts, PptDepartmentRouting routing) {
+        var findings = recognize(persistence.analysisSlides(versionId), confirmedHandlers, keywordHandlers,
+                ignoredPagesByDepartment, chapterSectionMode, sectionContacts, routing);
         persistence.deleteFindings(versionId);
         int sequence = 0;
         for (var finding : findings) insert(versionId, ++sequence, finding);
@@ -41,7 +43,18 @@ final class PptImportSnapshotWriter {
     List<RecognizedFinding> recognize(List<PptAnomalyMapper.AnalysisSlide> slides,
              Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
              Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
-             Map<String, Set<Integer>> ignoredPagesByDepartment) {
+             Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
+             Map<String, List<String>> sectionContacts) {
+        return recognize(slides, confirmedHandlers, keywordHandlers, ignoredPagesByDepartment, chapterSectionMode,
+                sectionContacts, PptDepartmentRouting.EMPTY);
+    }
+
+    /** 部门规则仅在该部门有关键词命中时生效。 */
+    List<RecognizedFinding> recognize(List<PptAnomalyMapper.AnalysisSlide> slides,
+             Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
+             Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
+             Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
+             Map<String, List<String>> sectionContacts, PptDepartmentRouting routing) {
         var departmentMappings = keywordHandlers.keySet().stream()
                 .filter(mapping -> mapping.keyword() != null && !mapping.keyword().isBlank())
                 .sorted(Comparator.comparingInt((PptAnomalyMapper.DepartmentMapping mapping) -> mapping.keyword().length())
@@ -50,7 +63,6 @@ final class PptImportSnapshotWriter {
                 .toList();
         var findings = new java.util.ArrayList<RecognizedFinding>();
         for (var slide : slides) {
-            String section = slide.section() == null ? slide.title() : slide.section();
             String title = slide.title() == null ? "" : slide.title();
             var titleHandlers = confirmedHandlers.getOrDefault(title,
                     confirmedHandlers.getOrDefault(PptAnomalyService.unnumberedTitle(title), List.of()));
@@ -71,15 +83,23 @@ final class PptImportSnapshotWriter {
             }
             for (var entry : matchesByDepartment.entrySet()) {
                 String department = entry.getKey();
+                var policy = routing.policy(department);
+                String section = policy == null ? (slide.section() == null ? slide.title() : slide.section())
+                        : routing.section(policy, slide);
                 Match match = entry.getValue();
                 var handlers = match.keywords().stream()
                         .map(keyword -> new PptAnomalyMapper.DepartmentMapping(keyword, department))
                         .flatMap(mapping -> keywordHandlers.getOrDefault(mapping, List.of()).stream())
                         .distinct().toList();
-                // 关键词没有配置有效经办人时，取该标题在同一责任部门内的经办人。
                 if (handlers.isEmpty()) {
-                    handlers = titleHandlers.stream().filter(handler -> handler.depts().contains(department))
-                            .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
+                    String source = policy == null ? (chapterSectionMode ? "BOARD" : "TITLE") : policy.handlerSource();
+                    handlers = switch (source) {
+                        case "PRESET" -> policy.presetHandlers();
+                        case "BOARD" -> section == null ? List.of() : (policy == null ? sectionContacts : policy.boardHandlers())
+                                .getOrDefault(section, List.of());
+                        default -> titleHandlers.stream().filter(handler -> handler.depts().contains(department))
+                                .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
+                    };
                 }
                 // 用全部命中片段和关键词计算指纹，固定排序以排除配置顺序的影响。
                 var hits = match.hits().stream().sorted(HIT_ORDER).toList();
@@ -90,6 +110,31 @@ final class PptImportSnapshotWriter {
             }
         }
         return findings;
+    }
+
+    /** 只有每个命中事项都可按部门配置自动确定归属时，才允许跳过页面级板块确认。 */
+    Set<Integer> automaticallyRoutedPages(List<PptAnomalyMapper.AnalysisSlide> slides,
+            Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywords, Map<String, Set<Integer>> ignored,
+            PptDepartmentRouting routing) {
+        if (!routing.isEnabled()) return Set.of();
+        var matches = recognize(slides, Map.of(), keywords, ignored, false, Map.of(), routing);
+        var ready = new java.util.HashSet<Integer>();
+        var unresolved = new java.util.HashSet<Integer>();
+        // 全部参与识别的部门均采用部门规则时，未命中任何部门的页面也无需人工添加板块。
+        if (routing.defaultPolicy() != null || (!keywords.isEmpty()
+                && keywords.keySet().stream().allMatch(key -> routing.policy(key.department()) != null))) {
+            slides.forEach(slide -> ready.add(slide.pageNo()));
+        }
+        for (var finding : matches) {
+            var policy = routing.policy(finding.department());
+            if (policy != null && (finding.section() != null || "NONE".equals(policy.sectionMode()))) {
+                ready.add(finding.pageNo());
+            } else {
+                unresolved.add(finding.pageNo());
+            }
+        }
+        ready.removeAll(unresolved);
+        return ready;
     }
 
     /** 老记录只存了展示词。按候选词重算旧页命中指纹，排除“一个词含顿号”和“多个词”的歧义。 */
@@ -108,6 +153,7 @@ final class PptImportSnapshotWriter {
                 && previousFingerprint.equals(hitFingerprint(hits));
     }
 
+    /** 检查候选文本是否满足当前关键字识别规则。 */
     private List<String> matchTexts(String title, String texts) {
         var fragments = new java.util.ArrayList<String>();
         if (title != null && !title.isBlank()) fragments.add(title);
@@ -115,6 +161,7 @@ final class PptImportSnapshotWriter {
         return fragments;
     }
 
+    /** 生成命中事项在导入快照中用于比较的特征值。 */
     private String hitFingerprint(List<Hit> hits) {
         return "scan:" + fingerprint(write(hits));
     }

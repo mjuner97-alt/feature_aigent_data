@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 选择可复用经办人的来源标题。 */
 import { computed, ref, watch } from 'vue';
 import type { Options } from '@popperjs/core';
 import { listPptTitleHandlerSources, listPptTitleHandlers, type PptPerson } from '../../api/pptAnomaly';

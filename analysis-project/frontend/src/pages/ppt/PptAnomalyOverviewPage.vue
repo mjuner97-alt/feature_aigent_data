@@ -48,6 +48,7 @@ const records = computed(() => [...new Map(
   [...departmentFindings.value, ...assigned.value].map(item => [item.id, item]),
 ).values()]);
 const selected = ref<PptFinding>();
+/** 读取事项当前经办人，供正文和分派弹窗使用。 */
 function handlersFor(id: number) {
   return directory.value?.handlers?.[id] ?? [];
 }
@@ -87,6 +88,7 @@ function feedbackEditors(id: number) {
   });
 }
 
+/** 判断事项当前是否有尚未保存的反馈。 */
 function hasFindingDraft(id: number) {
   return feedbackEditors(id).some(editor => drafts.value.has(editor.key));
 }
@@ -155,6 +157,7 @@ async function downloadOriginal() {
   }
 }
 
+/** 按当前选中版本、部门及反馈范围导出分析稿。 */
 async function exportFeedback() {
   if (exporting.value || directory.value?.departmentViewOnly || !findings.value.length) return;
   exporting.value = true;
@@ -167,6 +170,7 @@ async function exportFeedback() {
   }
 }
 
+/** 合并常用收件人和人员目录的搜索结果。 */
 async function searchNotificationPeople(keyword: string) {
   const sources = await Promise.allSettled([searchSkillUsers(keyword), searchPptPeople(keyword)]);
   const people = sources.flatMap(result => result.status === 'fulfilled' ? result.value : []);
@@ -174,6 +178,7 @@ async function searchNotificationPeople(keyword: string) {
   return [...new Map(people.map(person => [person.userId, person])).values()];
 }
 
+/** 提交用户确认的收件人和抄送人。 */
 async function sendNotification({ to, cc }: { to: string[]; cc: string[] }) {
   if (notifying.value || !to.length) return;
   notifying.value = true;
@@ -217,6 +222,7 @@ const notifyDepartments = computed(() => {
   return [...new Set(related.length ? matched : own)];
 });
 
+/** 初始化手动通知表单并载入部门默认名单。 */
 function openNotification() {
   if (notifyLoading.value || !notifyDepartments.value.length) return;
   notifyDepartment.value = notifyDepartments.value.length === 1 ? notifyDepartments.value[0] : '';
@@ -224,6 +230,7 @@ function openNotification() {
   else void loadNotificationDefaults();
 }
 
+/** 读取当前版本及部门的默认通知收件人。 */
 async function loadNotificationDefaults() {
   const id = ++notificationRequestId;
   notifyLoading.value = true;
@@ -261,6 +268,7 @@ function setDraft(key: string, draft: FeedbackDraft) {
   if (!readOnly.value) drafts.value.set(key, draft);
 }
 
+/** 将保存后返回的事项状态同步到当前页面。 */
 function updateFindingStatus(id: number, status: string, completed?: string[]) {
   const current = directory.value;
   if (!current) return;
@@ -275,6 +283,7 @@ function updateFindingStatus(id: number, status: string, completed?: string[]) {
   };
 }
 
+/** 在用户确认冲突后以最新修订重新提交反馈。 */
 function overwriteFeedback() {
   const conflict = historyDialog.value?.conflict;
   if (!conflict || saving.value) return;
@@ -285,10 +294,12 @@ function overwriteFeedback() {
   void submitFeedback(conflict.complete, conflict.item, conflict.editorKey);
 }
 
+/** 判断当前事项的反馈是否完成。 */
 function isFeedbackComplete(item: PptFinding) {
   return ['CONFIRMED', 'ADJUSTED'].includes(item.status);
 }
 
+/** 计算反馈列表应展示的事项状态。 */
 function findingFeedbackStatus(item: PptFinding) {
   const handlers = handlersFor(item.id);
   if (item.status === 'PENDING_FEEDBACK' && handlers.length > 0) {
@@ -298,11 +309,13 @@ function findingFeedbackStatus(item: PptFinding) {
   return feedbackStatuses[item.status] || '-';
 }
 
+/** 根据当前账号和经办关系决定反馈位置可否编辑。 */
 function feedbackSlotReadOnly(item: PptFinding, handler: string) {
   return readOnly.value || (handler.length > 0 && handler !== directory.value?.viewerId
     && !canManage.value && !item.departments.some(department => ownDepartments.value.includes(department)));
 }
 
+/** 保存当前反馈位置的内容及其修订值。 */
 async function submitFeedback(complete: boolean, item = saveTarget.value, editorKey?: string, baseRevision?: string) {
   if (!item || saving.value || loading.value || readOnly.value) return;
   const editors = feedbackEditors(item.id).filter(editor => editorKey === undefined || editor.key === editorKey);
@@ -372,6 +385,7 @@ async function submitFeedback(complete: boolean, item = saveTarget.value, editor
   } finally { saving.value = false; }
 }
 
+/** 刷新列表并定位到刚新增的事项。 */
 function findingAdded(department: string) {
   addingFinding.value = false;
   scope.value = 'all';
@@ -380,16 +394,19 @@ function findingAdded(department: string) {
   void reload(new Set());
 }
 
+/** 重新加载事项分派和经办信息。 */
 function refreshAssignment() {
   assignmentDialog.value = undefined;
   void reload();
 }
 
+/** 将分派编辑结果同步到当前视图。 */
 function assignmentSaved() {
   ElMessage.success(assignmentDialog.value?.handlersOnly ? '经办人已更新' : '归属已保存');
   refreshAssignment();
 }
 
+/** 确认删除后刷新对应事项列表。 */
 async function removeFinding(item: PptFinding) {
   const targetVersion = versionId.value;
   const title = feedbackPageTitle(directory.value?.originalTitles?.[item.pageNo], item.title);
@@ -441,6 +458,7 @@ function select(item: PptFinding) {
   selected.value = item;
   if (scope.value === 'all') void scrollToFinding(item.id);
 }
+/** 展开并定位到目标事项。 */
 async function scrollToFinding(id: number) {
   await nextTick();
   if (scope.value === 'all' && selected.value?.id === id) {
@@ -590,10 +608,13 @@ watch([findings, resolvedFindingId, scope], ([items, findingId, currentScope], [
   selected.value = next;
   if (next && followLink) void scrollToFinding(next.id);
 });
+/** 打开当前材料版本的通知历史。 */
 function openNotificationHistory() {
-  const params = new URLSearchParams({ version: String(linkedVersionId.value), history: '1', scope: 'mine' });
-  if (linkedFindingId.value) params.set('finding', String(linkedFindingId.value));
-  return router.push({ path: '/ppt-anomaly/overview', query: { department: linkedDepartment.value }, hash: '#' + params });
+  return router.push({ path: '/ppt-anomaly/overview', force: true, state: { pptFeedbackContext: {
+    version: String(linkedVersionId.value), history: '1', scope: 'mine',
+    ...(linkedFindingId.value ? { finding: String(linkedFindingId.value) } : {}),
+    ...(linkedDepartment.value ? { department: linkedDepartment.value } : {}),
+  } } });
 }
 onMounted(async () => {
   void pptAnomalyPermissions().then(permissions => {

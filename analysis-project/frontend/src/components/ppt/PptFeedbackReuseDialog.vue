@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 搜索历史反馈来源并选择可复用的内容。 */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Document, Loading, Search } from '@element-plus/icons-vue';
 import {
@@ -29,15 +30,18 @@ const candidates = computed(() => options.value.map(option => {
   return { option, attachmentUrl, feedback: unpackFeedback(option.explanation, attachmentUrl) };
 }));
 
+/** 生成反馈复用候选项的唯一选择键。 */
 function optionKey(option: PptFeedbackReuseOption) {
   return JSON.stringify([option.source.findingId, option.position]);
 }
 
+/** 切换指定反馈来源的选中状态。 */
 function toggle(option: PptFeedbackReuseOption) {
   const key = optionKey(option);
   if (!selected.value.delete(key)) selected.value.set(key, option);
 }
 
+/** 执行当前筛选条件下的查询。 */
 async function search(value: string) {
   const initial = !request;
   request?.abort();
@@ -65,6 +69,7 @@ async function search(value: string) {
   }
 }
 
+/** 提交用户选定的历史反馈候选项。 */
 function useSelected(replace = false) {
   if (!selected.value.size || loading.value || failure.value || props.applying) return;
   if (props.hasContent && !replace) {

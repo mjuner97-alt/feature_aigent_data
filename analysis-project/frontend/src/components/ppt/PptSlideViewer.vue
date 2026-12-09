@@ -62,6 +62,7 @@ function retry() {
   attempt.value++;
 }
 
+/** 关闭页面放大预览并清理显示状态。 */
 async function closePreview() {
   enlarged.value = false;
   await nextTick();

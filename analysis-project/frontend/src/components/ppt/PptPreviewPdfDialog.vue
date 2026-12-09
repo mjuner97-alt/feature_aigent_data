@@ -17,6 +17,7 @@ const loading = ref(false);
 const slide = ref<PptSlide>();
 let request: AbortController | undefined;
 
+/** 重置当前预览并释放临时图片链接。 */
 function clearPreview() {
   request?.abort();
   request = undefined;
@@ -25,6 +26,7 @@ function clearPreview() {
 }
 onBeforeUnmount(clearPreview);
 
+/** 读取并显示选中的 PDF 预览页。 */
 async function loadPage() {
   if (!Number.isInteger(pageNo.value) || pageNo.value < 1 || pageNo.value > pageCount.value) pageNo.value = 1;
   clearPreview();
@@ -44,6 +46,7 @@ async function loadPage() {
   }
 }
 
+/** 提交表单内容并在成功后通知父页面。 */
 async function save() {
   if (!file.value || busy.value) return;
   if (!file.value.name.toLowerCase().endsWith('.pdf') || !file.value.size || file.value.size > 50 * 1024 * 1024) {

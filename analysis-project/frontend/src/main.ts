@@ -55,6 +55,7 @@ import PptBatchPage from './pages/ppt/PptBatchPage.vue';
 import PptAnomalyShell from './components/ppt/PptAnomalyShell.vue';
 import PptAnomalyOverviewPage from './pages/ppt/PptAnomalyOverviewPage.vue';
 import PptDetailLinkPage from './pages/ppt/PptDetailLinkPage.vue';
+import { cleanPptQuery } from './pages/ppt/pptNavigation';
 
 const routes: RouteRecordRaw[] = [
   { path: '/login', component: LoginPage },
@@ -169,6 +170,7 @@ const routes: RouteRecordRaw[] = [
           { path: 'keyword-config', component: () => import('./pages/ppt/PptKeywordConfigPage.vue'), meta: { title: '参数配置' } },
           // 经办人列表可由登录用户查看，修改配置时由页面和接口校验权限。
           { path: 'keyword-config/title-handlers', component: () => import('./pages/ppt/PptTitleHandlersPage.vue'), meta: { title: '标题经办人' } },
+          { path: 'keyword-config/board-handlers', name: 'ppt-board-handlers', component: () => import('./pages/ppt/PptBoardHandlersPage.vue'), meta: { title: '板块经办人' } },
           { path: 'overview', component: PptAnomalyOverviewPage, meta: { title: 'PPT 异常总览' } },
           { path: 'detail-links', component: PptDetailLinkPage, meta: { title: 'PPT 明细链接', requiresPptProductDepartment: true } },
         ],
@@ -239,8 +241,15 @@ router.beforeEach(async (to, from, next) => {
     return;
   }
   if (to.path === '/ppt-anomaly/keyword-config/title-handlers' && typeof to.query.title === 'string') {
-    const { title, ...query } = to.query;
-    next({ path: to.path, query, hash: to.hash, state: { pptHandlerTitle: title }, replace: true, force: true });
+    const { title, materialType, ...query } = to.query;
+    next({ path: to.path, query, hash: to.hash, state: {
+      pptHandlerTitle: title, ...(typeof materialType === 'string' ? { pptMaterialType: materialType } : {}),
+    }, replace: true, force: true });
+    return;
+  }
+  const cleanPptLocation = cleanPptQuery(to);
+  if (cleanPptLocation) {
+    next(cleanPptLocation);
     return;
   }
   next();

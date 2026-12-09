@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 维护各材料类型下部门的组织督办、忽略规则及云文档反馈地址。 */
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import PptListFilterBar from './PptListFilterBar.vue';
@@ -9,7 +10,12 @@ import {
   type PptMaterialIgnoreRule, type PptPerson, type PptScopedDepartmentSettings,
 } from '../../api/pptAnomaly';
 
-const props = defineProps<{ canManageAllConfigurations: boolean; materialTypes: string[]; materialTypesLoading: boolean }>();
+const props = defineProps<{
+  canManageAllConfigurations: boolean;
+  materialTypes: string[];
+  materialTypesLoading: boolean;
+  feedbackAddressTypes: ReadonlySet<string>;
+}>();
 const emit = defineEmits<{ changed: [] }>();
 const departments = ref<string[]>([]);
 const editableDepartments = ref<string[]>([]);
@@ -22,6 +28,7 @@ type DepartmentRow = {
   materialType: string;
   people: Pick<PptPerson, 'userId' | 'name'>[];
   keywordHandlers: boolean;
+  feedbackUrl?: string | null;
 };
 const rowKey = (row: DepartmentRow) => JSON.stringify([row.name, row.materialType]);
 const loading = ref(true);
@@ -30,7 +37,7 @@ const deleting = ref(false);
 const visibleDepartments = computed(() => {
   return scopedSettings.value.map(row => ({
     name: row.department, materialType: row.materialType, people: row.supervisors,
-    keywordHandlers: row.keywordHandlers,
+    keywordHandlers: row.keywordHandlers, feedbackUrl: row.feedbackUrl,
   })).filter(row =>
     (!department.value || department.value === row.name) && (!typeFilter.value || typeFilter.value === row.materialType));
 });
@@ -39,6 +46,8 @@ const editorOpen = ref(false);
 const editing = ref(false);
 const selectedDepartment = ref('');
 const selectedType = ref('');
+const feedbackUrl = ref('');
+const feedbackAddressEnabled = computed(() => props.feedbackAddressTypes.has(selectedType.value));
 const selected = ref<string[]>([]);
 const choices = ref(new Map<string, PptPerson>());
 const results = ref<PptPerson[]>([]);
@@ -66,14 +75,17 @@ const personOptions = computed(() => {
   return [...people.values()];
 });
 
+/** 将候选人员的姓名和认证号合并为显示文字。 */
 function personLabel(person: Pick<PptPerson, 'userId' | 'name'>) {
   return person.name && person.name !== person.userId ? `${person.name}（${person.userId}）` : person.userId;
 }
 
+/** 检查当前账号能否维护该部门配置。 */
 function canMaintain(name: string) {
   return props.canManageAllConfigurations || editableDepartments.value.includes(name);
 }
 
+/** 读取当前筛选条件下的列表数据。 */
 async function load() {
   loading.value = true;
   loadError.value = '';
@@ -93,6 +105,7 @@ async function load() {
   }
 }
 
+/** 初始化部门配置编辑器并打开弹窗。 */
 function openEditor(row?: DepartmentRow) {
   editing.value = !!row;
   selectedDepartment.value = row?.name ?? (editableDepartments.value.includes(department.value) ? department.value : '');
@@ -101,6 +114,7 @@ function openEditor(row?: DepartmentRow) {
   void loadEditor();
 }
 
+/** 加载当前部门与材料类型组合的配置。 */
 function loadEditor() {
   sourceRequest++;
   searchId++;
@@ -115,6 +129,7 @@ function loadEditor() {
   const name = selectedDepartment.value;
   const type = selectedType.value;
   const scoped = scopedSettings.value.find(row => row.department === name && row.materialType === type);
+  feedbackUrl.value = scoped?.feedbackUrl ?? '';
   const people = scoped?.supervisors.map(person => ({ ...person, department: person.depts[0] || '' })) ?? [];
   selected.value = people.map(person => person.userId);
   for (const person of people) choices.value.set(person.userId, person);
@@ -123,6 +138,7 @@ function loadEditor() {
   if (type) void loadMaterialRules();
 }
 
+/** 读取材料类型默认的忽略规则。 */
 async function loadMaterialRules() {
   const request = ++sourceRequest;
   ruleState.value = 'loading';
@@ -136,12 +152,14 @@ async function loadMaterialRules() {
   }
 }
 
+/** 切换是否使用部门自定义的忽略规则。 */
 function customizeRules() {
   if (!rulesEditable.value || ruleState.value !== 'ready') return;
   draftRules.value = [];
   custom.value = true;
 }
 
+/** 执行当前筛选条件下的查询。 */
 async function search(keyword: string) {
   const id = ++searchId;
   const term = keyword.trim();
@@ -161,6 +179,7 @@ async function search(keyword: string) {
   }
 }
 
+/** 提交表单内容并在成功后通知父页面。 */
 async function save() {
   const name = selectedDepartment.value;
   const type = selectedType.value;
@@ -172,7 +191,8 @@ async function save() {
   saveError.value = '';
   try {
     const ignoreSettings = { custom: customRules, rules };
-    await updatePptScopedDepartmentSettings(name, type, { supervisorIds: selected.value, ignoreSettings });
+    await updatePptScopedDepartmentSettings(name, type,
+      { supervisorIds: selected.value, ignoreSettings, feedbackUrl: feedbackAddressEnabled.value ? feedbackUrl.value.trim() : undefined });
     editorOpen.value = false;
     emit('changed');
     await load();
@@ -184,6 +204,7 @@ async function save() {
   }
 }
 
+/** 切换该部门的关键字经办人设置。 */
 async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
   const { name, materialType } = row;
   const key = rowKey(row);
@@ -200,6 +221,7 @@ async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
   }
 }
 
+/** 确认后删除选中的配置。 */
 async function remove({ name, materialType }: DepartmentRow) {
   if (deleting.value) return;
   deleting.value = true;
@@ -250,6 +272,11 @@ onMounted(load);
       <el-table-column label="部门" min-width="150">
         <template #default="{ row }">{{ row.name || '未配置' }}</template>
       </el-table-column>
+      <el-table-column v-if="feedbackAddressTypes.size" label="云文档反馈地址" min-width="180" show-overflow-tooltip>
+        <template #default="{ row }">
+          {{ feedbackAddressTypes.has(row.materialType) ? (row.feedbackUrl || '未配置') : '—' }}
+        </template>
+      </el-table-column>
       <el-table-column label="组织督办人（统一认证号）" min-width="260">
         <template #default="{ row }">
           <div v-if="row.people.length" class="supervisor-people">
@@ -298,6 +325,11 @@ onMounted(load);
             <el-option v-if="editing && !editableDepartments.includes(selectedDepartment)" :value="selectedDepartment" :label="selectedDepartment" />
             <el-option v-for="name in editableDepartments" :key="name" :label="name" :value="name" />
           </el-select>
+        </el-form-item>
+        <el-form-item v-if="feedbackAddressEnabled && selectedDepartment" label="云文档反馈地址">
+          <el-input v-model="feedbackUrl" maxlength="1024" clearable
+            placeholder="请输入以 http:// 或 https:// 开头的地址" />
+          <small>用于该部门的通知邮件，留空时邮件省略此项。</small>
         </el-form-item>
         <el-form-item label="组织督办人">
           <el-select v-model="selected" multiple filterable remote :reserve-keyword="false" :remote-method="search"

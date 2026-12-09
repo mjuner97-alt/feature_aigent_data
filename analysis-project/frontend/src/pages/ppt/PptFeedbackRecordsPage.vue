@@ -14,6 +14,7 @@ type Page = PptFeedbackRecord['page'] & { configurableTitle: string | null; reci
 const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
 const removedFromRecognition = (page: Page) => page.status === 'NOT_MATCHED';
 
+/** 为反馈状态排序提供稳定的优先级。 */
 function feedbackStatusRank(page: Page) {
   if (removedFromRecognition(page)) return 3;
   if (page.recipient === null || page.status === 'UNASSIGNED') return 0;
@@ -37,6 +38,7 @@ const records = ref<PptFeedbackRecord[]>([]);
 const originalTitles = ref(new Map<number, Record<number, string> | null>());
 const loadingTitles = new Set<number>();
 
+/** 加载原稿页标题供反馈记录展示。 */
 async function loadOriginalTitles(row: Recipient, expanded: Recipient[]) {
   const id = row.versionId;
   if (!row.pages.length || !expanded.some(item => item.key === row.key)
@@ -172,6 +174,7 @@ function openDetail(row: Recipient) {
   else emptyVersion.value = row;
 }
 
+/** 带上版本和部门范围打开反馈详情。 */
 function openDepartmentDetail(versionId: number, department: string) {
   void router.push({
     path: '/ppt-anomaly/overview',
@@ -216,12 +219,14 @@ watch(archivedPage, async (page, _, onCleanup) => {
   }
 });
 
+/** 打开当前版本的经办人配置弹窗。 */
 function openVersionAssignments(row: Page) {
   versionAssignments.value = {
     versionId: row.versionId, versionNo: row.versionNo, section: row.section, pageNo: row.pageNo,
   };
 }
 
+/** 关闭版本分派弹窗并清除当前目标。 */
 function closeVersionAssignments(changed: boolean) {
   versionAssignments.value = undefined;
   if (changed) void load();

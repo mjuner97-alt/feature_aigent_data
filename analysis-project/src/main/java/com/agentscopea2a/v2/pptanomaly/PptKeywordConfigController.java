@@ -91,7 +91,8 @@ public class PptKeywordConfigController {
     /** 配置记录的分页结果。 */
     public record Page(List<Entry> items, long total, List<PptAnomalyMapper.MaterialReminderSettings> reminderSettings,
                        Map<Long, List<PptAnomalyMapper.ReminderWindow>> reminderWindows,
-                       Map<Long, List<Handler>> departmentHandlers) {}
+                       Map<Long, List<Handler>> departmentHandlers, Map<Long, String> sectionModes,
+                       Map<Long, PptNotificationExtras.Fields> notificationFields) {}
     /** 标题及其板块、解析模式和联系人组合信息。 */
     public record TitleRow(String name, Entry section, Entry scope, Entry contact, String ownerName, String materialType, List<String> materialTypes) {}
     /** 标题配置的分页查询结果。 */
@@ -130,9 +131,14 @@ public class PptKeywordConfigController {
                                    Integer weeklyEndMinute, Boolean notificationEnabled,
                                    List<PptAnomalyMapper.ReminderWindow> windows) {}
 
-    public record MaterialTypeEdit(String name, ReminderSettings reminder, List<PptAnomalyMapper.MaterialIgnoreRule> ignoreRules) {}
+    /** 材料类型支持的板块归属模式：标题预设（默认）与章节归属。 */
+    static final Set<String> SECTION_MODES = Set.of("TITLE", "CHAPTER", "NONE");
+
+    public record MaterialTypeEdit(String name, ReminderSettings reminder, List<PptAnomalyMapper.MaterialIgnoreRule> ignoreRules,
+                                   String sectionMode, PptNotificationExtras.Fields notificationFields) {}
     public record NotificationSwitches(Boolean enabled, Boolean notificationEnabled) {}
 
+    /** 返回材料反馈的提醒时间、周期及开关配置。 */
     @GetMapping("/material-types/{id}/feedback-reminder-settings")
     public ReminderSettings feedbackReminderSettings(@PathVariable long id) {
         var settings = persistence.feedbackReminderSettings(id);
@@ -142,6 +148,7 @@ public class PptKeywordConfigController {
                 reminderWindows(List.of(id)).getOrDefault(id, List.of()));
     }
 
+    /** 校验并保存提醒配置。 */
     @PutMapping("/material-types/{id}/feedback-reminder-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -152,6 +159,7 @@ public class PptKeywordConfigController {
         saveReminderSettings(id, settings);
     }
 
+    /** 更新材料类型的自动通知和逾期提醒开关。 */
     @PatchMapping("/material-types/{id}/feedback-reminder-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void updateNotificationSwitches(@PathVariable long id, @RequestBody NotificationSwitches switches,
@@ -161,6 +169,7 @@ public class PptKeywordConfigController {
         requireRow(persistence.updateNotificationSwitches(id, switches.enabled(), switches.notificationEnabled()));
     }
 
+    /** 创建材料类型以及对应的通知与识别配置。 */
     @PostMapping("/material-types")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -169,6 +178,7 @@ public class PptKeywordConfigController {
         saveMaterialType(null, body, editor);
     }
 
+    /** 编辑材料类型及其通知、提醒和识别配置。 */
     @PutMapping("/material-types/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -177,14 +187,44 @@ public class PptKeywordConfigController {
         saveMaterialType(id, body, editor);
     }
 
+    /** 在材料类型写入过程中同步保存其关联配置。 */
     private void saveMaterialType(Long id, MaterialTypeEdit body, String editor) {
         requireConfigWrite("material-type", id, null, editor);
         String name = required(body.name(), CONFIG_NAME_LIMIT);
         save("material-type", id, new Entry(id, name, name, null, null, null));
-        saveReminderSettings(id == null ? persistence.materialTypeConfigId(name) : id, body.reminder());
+        long typeId = id == null ? persistence.materialTypeConfigId(name) : id;
+        // 板块归属模式：标题预设写回 NULL，存量材料类型零回填。
+        String sectionMode = body.sectionMode() == null || body.sectionMode().isBlank()
+                ? "TITLE" : body.sectionMode().strip().toUpperCase(Locale.ROOT);
+        if (!SECTION_MODES.contains(sectionMode)) throw bad("板块归属模式无效");
+        if (id != null && "NONE".equals(sectionMode)) {
+            // save() 已锁定当前材料类型，与新增板块的校验互斥。
+            PptConfigMaterialTypes.requireSingleBoard(persistence.sections(typeId), List.of());
+        }
+        saveReminderSettings(typeId, body.reminder());
+        requireRow(persistence.updateMaterialTypeSectionMode(typeId, "TITLE".equals(sectionMode) ? null : sectionMode));
+        if (body.notificationFields() != null) {
+            requireRow(persistence.updateMaterialTypeNotificationFields(typeId, body.notificationFields().mask()));
+        }
         if (body.ignoreRules() != null) service.replaceMaterialIgnoreRules(name, body.ignoreRules());
     }
 
+    /** 读取全部材料类型的板块归属模式，供板块配置的章节序号维护使用。 */
+    @GetMapping("/material-types/section-modes")
+    public Map<String, String> materialTypeSectionModes() {
+        var modes = new LinkedHashMap<String, String>();
+        for (var row : persistence.materialTypeSectionModes()) {
+            modes.put(row.name(), displaySectionMode(row.sectionMode()));
+        }
+        return modes;
+    }
+
+    /** 将缺省的板块归属模式转换为前端显示值。 */
+    private static String displaySectionMode(String storedMode) {
+        return storedMode != null && SECTION_MODES.contains(storedMode) ? storedMode : "TITLE";
+    }
+
+    /** 读取材料类型可用的逾期提醒时段。 */
     private Map<Long, List<PptAnomalyMapper.ReminderWindow>> reminderWindows(List<Long> ids) {
         if (ids.isEmpty()) return Map.of();
         Map<Long, List<PptAnomalyMapper.ReminderWindow>> result = new HashMap<>();
@@ -194,6 +234,7 @@ public class PptKeywordConfigController {
         return result;
     }
 
+    /** 持久化提醒开关、间隔和各提醒时段。 */
     private void saveReminderSettings(long id, ReminderSettings settings) {
         if (settings == null) throw bad("请填写提醒设置");
         if (settings.cutoff() == null || !settings.cutoff().matches("([01][0-9]|2[0-3]):[0-5][0-9]")
@@ -221,6 +262,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 校验提醒时段的边界和重叠情况。 */
     private static void validateReminderWindows(List<PptAnomalyMapper.ReminderWindow> windows) {
         for (var window : windows) {
             if (window == null || window.startMinute() == null || window.endMinute() == null) {
@@ -241,11 +283,13 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 读取材料类型的忽略规则。 */
     @GetMapping("/material-types/{materialType}/ignore-rules")
     public List<PptAnomalyMapper.MaterialIgnoreRule> materialIgnoreRules(@PathVariable String materialType) {
         return service.materialIgnoreRules(materialType);
     }
 
+    /** 校验并替换指定材料类型的忽略规则。 */
     @PutMapping("/material-types/{materialType}/ignore-rules")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void saveMaterialIgnoreRules(@PathVariable String materialType,
@@ -256,15 +300,17 @@ public class PptKeywordConfigController {
     }
 
     public record DepartmentIgnoreSettings(boolean custom, List<PptAnomalyMapper.DepartmentIgnoreRule> rules) {}
-    public record DepartmentSettings(List<String> supervisorIds, DepartmentIgnoreSettings ignoreSettings) {}
+    public record DepartmentSettings(List<String> supervisorIds, DepartmentIgnoreSettings ignoreSettings, String feedbackUrl) {}
     public record DepartmentPreferences(List<String> customRules, List<String> keywordHandlers) {}
     public record KeywordHandlerSwitch(boolean enabled) {}
 
+    /** 读取部门的关键字经办人开关与忽略规则偏好。 */
     @GetMapping("/departments/preferences")
     public DepartmentPreferences departmentPreferences() {
         return new DepartmentPreferences(persistence.departmentIgnoreRuleOverrides(), persistence.keywordHandlerDepartments());
     }
 
+    /** 设置部门是否采用关键字经办人分派。 */
     @PatchMapping("/departments/keyword-handlers")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -275,6 +321,7 @@ public class PptKeywordConfigController {
         else persistence.disableDepartmentKeywordHandlers(name);
     }
 
+    /** 保存部门配置编辑器提交的维护内容。 */
     @PutMapping("/departments/settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -289,6 +336,7 @@ public class PptKeywordConfigController {
         replaceDepartmentIgnoreRules(name, settings.ignoreSettings());
     }
 
+    /** 删除部门的自定义设置。 */
     @DeleteMapping("/departments/settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -300,14 +348,18 @@ public class PptKeywordConfigController {
         persistence.disableDepartmentKeywordHandlers(name);
     }
 
+    /** 部门配置行及其督办人、忽略规则和关键字经办人开关。 */
     public record ScopedDepartmentSettings(String materialType, String department,
-            List<PptAnomalyService.DirectoryPerson> supervisors, DepartmentIgnoreSettings ignoreSettings, boolean keywordHandlers) {}
+            List<PptAnomalyService.DirectoryPerson> supervisors, DepartmentIgnoreSettings ignoreSettings,
+            boolean keywordHandlers, String feedbackUrl) {}
 
+    /** 组装指定材料类型下各部门的独立配置。 */
     @GetMapping("/departments/material-settings")
     public List<ScopedDepartmentSettings> scopedDepartmentSettings() {
         return service.scopedDepartmentSettings();
     }
 
+    /** 保存材料类型与部门组合下的督办人、规则和反馈地址。 */
     @PutMapping("/departments/material-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -322,10 +374,23 @@ public class PptKeywordConfigController {
         }
         if (!service.ledgerPeople(ids).keySet().containsAll(ids)) throw bad("请选择人员台账中的督办人");
         var rules = normalizeDepartmentIgnoreRules(name, settings.ignoreSettings());
+        String feedbackUrl = null;
+        boolean updateFeedbackUrl = settings.feedbackUrl() != null;
+        if (updateFeedbackUrl) {
+            if (!PptNotificationExtras.Fields.fromMask(persistence.materialTypeNotificationFields(typeId)).feedbackAddress()) {
+                throw bad("请先在材料类型配置中勾选云文档反馈地址");
+            }
+            try {
+                feedbackUrl = PptMaterialDetailUrls.normalize(settings.feedbackUrl(), "云文档反馈地址");
+            } catch (IllegalArgumentException e) {
+                throw bad(e.getMessage());
+            }
+        }
         service.saveScopedDepartmentSettings(typeId, name, ids, settings.ignoreSettings().custom(), rules,
-                false);
+                feedbackUrl, updateFeedbackUrl);
     }
 
+    /** 更新一个材料类型下该部门的关键字经办人开关。 */
     @PatchMapping("/departments/material-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -337,6 +402,7 @@ public class PptKeywordConfigController {
         requireRow(persistence.switchScopedDepartmentKeywordHandlers(typeId, name, setting.enabled()));
     }
 
+    /** 删除指定材料类型与部门组合的设置。 */
     @DeleteMapping("/departments/material-settings")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -347,6 +413,7 @@ public class PptKeywordConfigController {
         requireRow(persistence.deleteScopedDepartmentSettings(typeId, name));
     }
 
+    /** 锁定材料类型的部门配置维护范围。 */
     private String lockDepartmentSettings(String department, String editor) {
         String name = required(department, CONFIG_NAME_LIMIT);
         // 与督办人编辑共用配置行锁，保证部门权限校验和写入使用同一版本的督办关系。
@@ -355,6 +422,211 @@ public class PptKeywordConfigController {
         return name;
     }
 
+    /** 板块配置页按材料类型及部门维护归属和兜底人员。 */
+    public record DepartmentRoutingEdit(String sectionMode, String handlerSource, List<String> presetHandlers,
+                                        Map<String, List<String>> boardHandlers) {}
+
+    public record BoardHandlerPerson(String userId, String name, String department, List<String> personDepartments) {}
+    public record BoardHandlerList(String handlerSource, boolean switchesSource, List<BoardHandlerPerson> handlers) {}
+    public record BoardHandlerGroup(String department, BoardHandlerList list) {}
+    public record BoardHandlerEdit(String userId, boolean add, String handlerSource, boolean switchSource,
+                                   List<String> userIds) {
+        public BoardHandlerEdit(String userId, boolean add, String handlerSource, boolean switchSource) {
+            this(userId, add, handlerSource, switchSource, null);
+        }
+    }
+
+    private record BoardHandlerScope(String board, String defaultMode, Map<String, Long> boardIds) {
+        BoardHandlerContext context(PptDepartmentRouting.Policy rule) {
+            String defaultSource = "NONE".equals(defaultMode) ? "PRESET" : "BOARD";
+            var active = rule == null ? new PptDepartmentRouting.Policy(defaultMode, defaultSource, List.of(), Map.of()) : rule;
+            String source = "TITLE".equals(active.sectionMode()) || "TITLE".equals(active.handlerSource()) ? "TITLE"
+                    : "NONE".equals(active.sectionMode()) ? "PRESET" : defaultSource;
+            return new BoardHandlerContext(board, active, source, boardIds);
+        }
+    }
+
+    private record BoardHandlerContext(String board, PptDepartmentRouting.Policy rule, String source,
+                                       Map<String, Long> boardIds) {
+        List<String> handlerIds() {
+            return switch (source) {
+                case "PRESET" -> rule.presetHandlers();
+                case "BOARD" -> rule.boardHandlers().getOrDefault(board, List.of());
+                default -> List.of();
+            };
+        }
+
+        boolean switchesSource() {
+            return !"TITLE".equals(source) && !source.equals(rule.handlerSource());
+        }
+    }
+
+    /** 汇总当前用户可维护部门的板块经办人。 */
+    @GetMapping(value = "/boards/handlers", params = "!department")
+    public List<BoardHandlerGroup> boardHandlerGroups(@RequestParam String materialType, @RequestParam String board,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        var access = service.configDepartmentAccess(editor);
+        long typeId = service.requireMaterialTypeId(materialType);
+        var scope = boardHandlerScope(typeId, board);
+        var rules = service.editableDepartmentRoutings(typeId, access::canMaintain, scope.boardIds());
+        var departments = new java.util.TreeSet<>(access.departments());
+        if (access.allDepartments()) departments.addAll(service.configDirectoryDepartments());
+        departments.addAll(rules.keySet());
+        var contexts = new LinkedHashMap<String, BoardHandlerContext>();
+        departments.stream().filter(access::canMaintain).forEach(name -> contexts.put(name, scope.context(rules.get(name))));
+        var ids = contexts.values().stream().flatMap(context -> context.handlerIds().stream()).distinct().toList();
+        var directory = service.ledgerPeople(ids);
+        return contexts.entrySet().stream().map(entry -> new BoardHandlerGroup(entry.getKey(),
+                boardHandlerList(entry.getValue(), entry.getKey(), directory))).toList();
+    }
+
+    @GetMapping(value = "/boards/handlers", params = "department")
+    public BoardHandlerList boardHandlers(@RequestParam String materialType, @RequestParam String board,
+            @RequestParam String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = required(department, CONFIG_NAME_LIMIT);
+        service.configDepartmentAccess(editor).requireMaintenance(name);
+        return boardHandlerList(boardHandlerContext(service.requireMaterialTypeId(materialType), board, name), name);
+    }
+
+    /** 在部门规则锁内批量新增或单个移除经办人，保留其他板块的名单。 */
+    @PatchMapping("/boards/handlers")
+    @Transactional(GaussConfig.TX_NAME)
+    public BoardHandlerList updateBoardHandler(@RequestParam String materialType, @RequestParam String board,
+            @RequestParam String department, @RequestBody BoardHandlerEdit setting,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        var context = boardHandlerContext(typeId, board, name);
+        String source = context.source();
+        if ("TITLE".equals(source)) throw bad("当前部门使用标题规则，请到标题配置维护经办人");
+        if (!source.equals(setting.handlerSource()) || (context.switchesSource() && !setting.switchSource())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "部门经办人规则已变化，请刷新列表后重试");
+        }
+        var ids = new ArrayList<>(context.handlerIds());
+        if (setting.userIds() != null) {
+            if (!setting.add() || setting.userId() != null || setting.userIds().isEmpty()) throw bad("请选择要新增的经办人");
+            var requested = setting.userIds().stream().map(id -> required(id, HANDLER_ID_LIMIT)).distinct().toList();
+            if (!service.ledgerPeople(requested).keySet().containsAll(requested)) throw bad("请选择人员台账中的经办人");
+            requested.stream().filter(id -> !ids.contains(id)).forEach(ids::add);
+        } else if (setting.add()) {
+            String userId = required(setting.userId(), HANDLER_ID_LIMIT);
+            if (service.ledgerPerson(userId) == null) throw bad("请选择人员台账中的经办人");
+            if (!ids.contains(userId)) ids.add(userId);
+        } else if (!ids.remove(required(setting.userId(), HANDLER_ID_LIMIT))) {
+            return boardHandlerList(context, name);
+        }
+        var boards = new LinkedHashMap<>(context.rule().boardHandlers());
+        if ("BOARD".equals(source)) boards.put(context.board(), ids);
+        var boardHandlers = new LinkedHashMap<Long, List<String>>();
+        if ("BOARD".equals(source)) {
+            context.boardIds().forEach((boardName, id) -> {
+                var handlers = boards.getOrDefault(boardName, List.of());
+                if (!handlers.isEmpty()) boardHandlers.put(id, handlers);
+            });
+        }
+        var preset = "PRESET".equals(source) ? ids : List.<String>of();
+        service.saveDepartmentRouting(typeId, name, context.rule().sectionMode(), source, preset, boardHandlers);
+        return boardHandlerList(new BoardHandlerContext(context.board(),
+                new PptDepartmentRouting.Policy(context.rule().sectionMode(), source, preset, boards),
+                source, context.boardIds()), name);
+    }
+
+    private BoardHandlerContext boardHandlerContext(long typeId, String board, String department) {
+        var scope = boardHandlerScope(typeId, board);
+        return scope.context(service.editableDepartmentRouting(typeId, department, scope.boardIds()).orElse(null));
+    }
+
+    private BoardHandlerScope boardHandlerScope(long typeId, String board) {
+        String boardName = required(board, CONFIG_NAME_LIMIT);
+        String defaultMode = persistence.materialTypeSectionMode(typeId);
+        if (!"CHAPTER".equals(defaultMode) && !"NONE".equals(defaultMode)) {
+            throw bad("该材料类型的经办人由标题配置维护");
+        }
+        var boardIds = new LinkedHashMap<String, Long>();
+        persistence.routingBoards(typeId).forEach(row -> boardIds.put(row.name(), row.id()));
+        if (!boardIds.containsKey(boardName)) throw bad("该材料类型下的板块不存在：" + boardName);
+        return new BoardHandlerScope(boardName, defaultMode, boardIds);
+    }
+
+    private BoardHandlerList boardHandlerList(BoardHandlerContext context, String department) {
+        return boardHandlerList(context, department, service.ledgerPeople(context.handlerIds()));
+    }
+
+    private BoardHandlerList boardHandlerList(BoardHandlerContext context, String department,
+            Map<String, PptAnomalyService.DirectoryPerson> directory) {
+        var handlers = context.handlerIds().stream().map(id -> {
+            var person = directory.get(id);
+            return new BoardHandlerPerson(id, person == null ? id : person.name(), department,
+                    person == null ? List.of() : person.depts());
+        }).toList();
+        return new BoardHandlerList(context.source(), context.switchesSource(), handlers);
+    }
+
+    /** 读取部门的板块归属和经办分派规则。 */
+    @GetMapping("/boards/department-routing")
+    public org.springframework.http.ResponseEntity<DepartmentRoutingEdit> departmentRouting(
+            @RequestParam(name = "materialType") String materialType,
+            @RequestParam(name = "department") String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = required(department, CONFIG_NAME_LIMIT);
+        service.configDepartmentAccess(editor).requireMaintenance(name);
+        long typeId = service.requireMaterialTypeId(materialType);
+        var rule = service.departmentRouting(typeId).policies().get(name);
+        return rule == null ? org.springframework.http.ResponseEntity.noContent().build()
+                : org.springframework.http.ResponseEntity.ok(new DepartmentRoutingEdit(rule.sectionMode(), rule.handlerSource(),
+                        rule.presetHandlers(), rule.boardHandlers()));
+    }
+
+    /** 校验部门的板块和经办分派设置后保存。 */
+    @PutMapping("/boards/department-routing")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void saveDepartmentRouting(@RequestParam(name = "materialType") String materialType,
+            @RequestParam(name = "department") String department, @RequestBody DepartmentRoutingEdit setting,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        String mode = required(setting.sectionMode(), 16);
+        String source = required(setting.handlerSource(), 16);
+        if (!SECTION_MODES.contains(mode) || !Set.of("TITLE", "BOARD", "PRESET").contains(source)) {
+            throw bad("请选择有效的板块归属和经办人兜底方式");
+        }
+        if ("BOARD".equals(source) && !"CHAPTER".equals(mode)) {
+            throw bad("板块经办人仅适用于按章节归属");
+        }
+        var presets = "PRESET".equals(source) ? PptAnomalyController.recipientIds(setting.presetHandlers()) : List.<String>of();
+        var boards = new LinkedHashMap<Long, List<String>>();
+        if ("BOARD".equals(source) && setting.boardHandlers() != null) {
+            var boardIds = new HashMap<String, Long>();
+            persistence.routingBoards(typeId).forEach(board -> boardIds.put(board.name(), board.id()));
+            setting.boardHandlers().forEach((board, ids) -> {
+                Long id = boardIds.get(board);
+                if (id == null) throw bad("该材料类型下的板块不存在：" + board);
+                var handlers = PptAnomalyController.recipientIds(ids);
+                if (!handlers.isEmpty()) boards.put(id, handlers);
+            });
+        }
+        var ids = new java.util.LinkedHashSet<>(presets);
+        boards.values().forEach(ids::addAll);
+        if (!service.ledgerPeople(List.copyOf(ids)).keySet().containsAll(ids)) {
+            throw bad("请选择人员台账中的经办人");
+        }
+        service.saveDepartmentRouting(typeId, name, mode, source, presets, boards);
+    }
+
+    /** 删除部门覆盖规则，使其重新采用材料类型默认设置。 */
+    @DeleteMapping("/boards/department-routing")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void deleteDepartmentRouting(@RequestParam(name = "materialType") String materialType,
+            @RequestParam(name = "department") String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        persistence.deleteDepartmentRouting(editScopeId(materialType, true), name);
+    }
+
+    /** 返回部门的忽略规则和覆盖状态。 */
     @GetMapping("/departments/ignore-rules")
     public DepartmentIgnoreSettings departmentIgnoreRules(@RequestParam String department) {
         var configured = persistence.departmentIgnoreRules(List.of(required(department, CONFIG_NAME_LIMIT)));
@@ -362,6 +634,7 @@ public class PptKeywordConfigController {
                 .filter(rule -> !"OVERRIDE".equals(rule.ruleType())).toList());
     }
 
+    /** 保存部门主动启用的忽略规则覆盖。 */
     @PutMapping("/departments/ignore-rules")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -371,6 +644,7 @@ public class PptKeywordConfigController {
         replaceDepartmentIgnoreRules(lockDepartmentSettings(department, editor), settings);
     }
 
+    /** 替换部门的旧覆盖规则或恢复类型默认规则。 */
     private void replaceDepartmentIgnoreRules(String name, DepartmentIgnoreSettings settings) {
         var normalized = normalizeDepartmentIgnoreRules(name, settings);
         persistence.deleteDepartmentIgnoreRules(name);
@@ -380,6 +654,7 @@ public class PptKeywordConfigController {
         normalized.forEach(persistence::insertDepartmentIgnoreRule);
     }
 
+    /** 统一规则输入格式并去重，供部门设置保存。 */
     private List<PptAnomalyMapper.DepartmentIgnoreRule> normalizeDepartmentIgnoreRules(String name, DepartmentIgnoreSettings settings) {
         if (settings == null) throw bad("请填写部门忽略规则配置");
         var rules = settings.custom() && settings.rules() != null ? settings.rules() : List.<PptAnomalyMapper.DepartmentIgnoreRule>of();
@@ -439,6 +714,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 按材料类型和标题读取有效的识别扫描规则。 */
     private List<PptScanRule> rulesForTitle(String title, long typeId) {
         return PptScanRule.forTitle(persistence.scanRules(typeId), title, true);
     }
@@ -458,11 +734,13 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 在同一保存操作中替换指定标题的扫描规则。 */
     private void replaceScanRules(String title, List<PptScanRule> rules, long typeId) {
         persistence.deleteScanRules(title, typeId);
         rules.forEach(rule -> persistence.insertScanRule(rule, typeId));
     }
 
+    /** 校验标题扫描规则的类型和参数。 */
     private static List<PptScanRule> validateScanRules(String title, List<PptScanRule> rules) {
         if (rules == null || rules.size() > 50) throw bad("每个标题最多配置 50 条规则");
         var names = new java.util.HashSet<String>();
@@ -567,6 +845,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 校验并替换标题的预设经办人。 */
     private void replaceTitleHandlers(String title, List<String> userIds, long typeId) {
         var people = userIds.stream().distinct().map(service::ledgerPerson).toList();
         if (people.stream().anyMatch(person -> person == null || person.depts().isEmpty())) {
@@ -600,6 +879,7 @@ public class PptKeywordConfigController {
         return readTitleHandlers(title, typeId);
     }
 
+    /** 查询可供复用经办人配置的标题。 */
     @GetMapping("/title-handler-sources")
     public List<String> titleHandlerSources(@RequestParam(defaultValue = "") String materialType) {
         long typeId = scopeId(materialType);
@@ -701,6 +981,7 @@ public class PptKeywordConfigController {
         configTypes.save("title", name, membership);
     }
 
+    /** 保存标题名称、所属板块和识别配置。 */
     private void saveTitle(long typeId, String original, String name, String section, TitleEdit body, List<PptScanRule> rules) {
         if (original != null) requireRow(persistence.lockConfiguredTitle(original, typeId).size());
         Entry oldSection = scopedEntries("section", typeId).get(original == null ? name : original);
@@ -735,6 +1016,7 @@ public class PptKeywordConfigController {
         configTypes.save("title", name, membership);
     }
 
+    /** 删除当前材料类型作用域下的标题配置及关联规则。 */
     private void deleteTitle(String name, long typeId) {
         requireRow(persistence.lockConfiguredTitle(name, typeId).size());
         Entry section = scopedEntries("section", typeId).get(name);
@@ -778,6 +1060,7 @@ public class PptKeywordConfigController {
         return new TitlePage(items, matches.size());
     }
 
+    /** 组装标题配置列表中的板块、范围及经办人数据。 */
     private List<TitleRow> titleRows(long typeId, String materialType) {
         var sections = scopedEntries("section", typeId);
         var scopes = scopedEntries("scope", typeId);
@@ -791,6 +1074,7 @@ public class PptKeywordConfigController {
         }).toList();
     }
 
+    /** 解析配置查询需要覆盖的材料类型作用域。 */
     private Map<String, Long> configScopes(String materialType) {
         if (materialType != null && !materialType.isBlank()) {
             return Map.of(materialType, scopeId(materialType));
@@ -801,16 +1085,19 @@ public class PptKeywordConfigController {
         return scopes;
     }
 
+    /** 将请求中的材料类型解析为作用域 ID。 */
     private long scopeId(String materialType) {
         return materialType == null || materialType.isBlank() ? 0 : service.requireMaterialTypeId(materialType);
     }
 
+    /** 校验编辑目标并解析其原有材料类型作用域。 */
     private long editScopeId(String materialType, boolean create) {
         long typeId = create ? service.requireMaterialTypeId(materialType) : scopeId(materialType);
         if (typeId != 0 && persistence.lockMaterialTypeName(typeId) == null) throw bad("材料类型不存在");
         return typeId;
     }
 
+    /** 按材料类型作用域读取指定类别的配置项。 */
     private Map<String, Entry> scopedEntries(String kind, long typeId) {
         if (typeId == 0) return entriesByName(kind);
         Map<String, Entry> entries = new LinkedHashMap<>();
@@ -848,11 +1135,23 @@ public class PptKeywordConfigController {
         var reminderSettings = "material-type".equals(kind) && !items.isEmpty()
                 ? persistence.materialReminderSettings(items.stream().map(Entry::id).toList())
                 : List.<PptAnomalyMapper.MaterialReminderSettings>of();
+        var sectionModes = new HashMap<Long, String>();
+        var notificationFields = new HashMap<Long, PptNotificationExtras.Fields>();
+        if ("material-type".equals(kind) && !items.isEmpty()) {
+            var itemIds = items.stream().map(Entry::id).collect(java.util.stream.Collectors.toSet());
+            for (var row : persistence.materialTypeSectionModes()) {
+                if (!itemIds.contains(row.id())) continue;
+                sectionModes.put(row.id(), displaySectionMode(row.sectionMode()));
+                notificationFields.put(row.id(), PptNotificationExtras.Fields.fromMask(row.notificationFields()));
+            }
+        }
         return new Page(items, total, reminderSettings,
                 reminderWindows(reminderSettings.stream().map(PptAnomalyMapper.MaterialReminderSettings::id).toList()),
-                "department".equals(kind) && !items.isEmpty() ? departmentHandlers(items) : Map.of());
+                "department".equals(kind) && !items.isEmpty() ? departmentHandlers(items) : Map.of(),
+                sectionModes, notificationFields);
     }
 
+    /** 批量组装部门关键字已配置的经办人。 */
     private Map<Long, List<Handler>> departmentHandlers(List<Entry> items) {
         var assignments = persistence.departmentKeywordHandlers(items.stream().map(Entry::id).toList());
         var directory = service.ledgerPeople(assignments.stream().map(PptAnomalyMapper.DepartmentKeywordHandler::userId).toList());
@@ -871,10 +1170,12 @@ public class PptKeywordConfigController {
         return persistence.sections(0);
     }
 
-    /** 可选板块、默认联系人及关联标题数量。 */
-    public record SectionOption(String name, String owner, String ownerName, long titleCount, String materialType, List<String> materialTypes) {}
-    /** 板块名称、联系人及新增标记。 */
-    public record BoardEdit(String name, String owner, boolean create, String originalName, String materialType, List<String> materialTypes) {}
+    /** 可选板块、默认联系人、章节序号及关联标题数量。 */
+    public record SectionOption(String name, String owner, String ownerName, long titleCount, String materialType,
+                                List<String> materialTypes, Integer sortNo, Integer sharedSortNo) {}
+    /** 板块名称、联系人、章节序号及新增标记。 */
+    public record BoardEdit(String name, String owner, boolean create, String originalName, String materialType,
+                            List<String> materialTypes, Integer sortNo) {}
 
     /** 汇总板块联系人及关联标题数量，供板块配置页面使用。 */
     @GetMapping("/section-options")
@@ -882,7 +1183,8 @@ public class PptKeywordConfigController {
                                                @RequestParam(defaultValue = "false") boolean legacy) {
         if (legacy) return withBoardOwnerNames(boardRows(0, ""));
         var links = persistence.sharedConfigTypes("board");
-        var scopedBoards = configScopes(materialType).entrySet().stream()
+        var scopes = configScopes(materialType);
+        var scopedBoards = scopes.entrySet().stream()
                 .flatMap(scope -> boardRows(scope.getValue(), scope.getKey()).stream()).toList();
         var countsByName = scopedBoards.stream().collect(java.util.stream.Collectors.groupingBy(SectionOption::name));
         var visibleBoards = scopedBoards.stream()
@@ -891,31 +1193,53 @@ public class PptKeywordConfigController {
                     long titleCount = types.size() <= 1 || !materialType.isBlank() ? row.titleCount()
                             : countsByName.get(row.name()).stream().filter(board -> types.contains(board.materialType()))
                             .mapToLong(SectionOption::titleCount).sum();
-                    return new SectionOption(row.name(), row.owner(), null, titleCount, row.materialType(), types);
+                    Integer sharedSortNo = row.sortNo() == null && types.size() > 1
+                            ? sharedBoardSortNo(links, row.name(), scopes.get(row.materialType())) : null;
+                    return new SectionOption(row.name(), row.owner(), null, titleCount, row.materialType(), types,
+                            row.sortNo(), sharedSortNo);
                 })
                 .filter(row -> !materialType.isBlank() || row.materialTypes().isEmpty()
                         || row.materialType().equals(row.materialTypes().get(0))).toList();
         return withBoardOwnerNames(visibleBoards);
     }
 
+    /** 编辑共享板块时，允许从支持章节序号的成员读取原值。 */
+    private Integer sharedBoardSortNo(List<PptAnomalyMapper.SharedConfigType> links, String name, long typeId) {
+        return PptConfigMaterialTypes.memberIds(links, name, typeId).stream()
+                .filter(member -> member != typeId && !"NONE".equals(persistence.materialTypeSectionMode(member)))
+                .flatMap(member -> persistence.boardSections(member).stream())
+                .filter(board -> board.name().equals(name) && board.sortNo() != null)
+                .map(PptAnomalyMapper.BoardSection::sortNo)
+                .findFirst().orElse(null);
+    }
+
+    /** 补齐板块配置列表里联系人认证号对应的显示名称。 */
     private List<SectionOption> withBoardOwnerNames(List<SectionOption> boards) {
         var ownerNames = service.contactGroupNames(boards.stream().map(SectionOption::owner).toList());
         return boards.stream().map(row -> new SectionOption(row.name(), row.owner(), ownerNames.get(row.owner()),
-                row.titleCount(), row.materialType(), row.materialTypes())).toList();
+                row.titleCount(), row.materialType(), row.materialTypes(), row.sortNo(), row.sharedSortNo())).toList();
     }
 
+    /** 读取材料类型范围内的板块、名称及联系人。 */
     private List<SectionOption> boardRows(long typeId, String materialType) {
         var contacts = scopedEntries("contact", typeId);
+        var sortNos = new HashMap<String, Integer>();
+        if (!"NONE".equals(persistence.materialTypeSectionMode(typeId))) {
+            for (var row : persistence.boardSections(typeId)) {
+                if (row.sortNo() != null) sortNos.put(row.name(), row.sortNo());
+            }
+        }
         var titleCounts = scopedEntries("section", typeId).values().stream().collect(
                 java.util.stream.Collectors.groupingBy(Entry::target, java.util.stream.Collectors.counting()));
         return persistence.sections(typeId).stream().map(name -> {
             var contact = contacts.get(name);
             String owner = contact == null ? null : contact.target();
-            return new SectionOption(name, owner, null, titleCounts.getOrDefault(name, 0L), materialType, List.of());
+            return new SectionOption(name, owner, null, titleCounts.getOrDefault(name, 0L), materialType, List.of(),
+                    sortNos.get(name), null);
         }).toList();
     }
 
-    /** 创建或更新正式板块及其默认联系人。 */
+    /** 创建或更新正式板块及其默认联系人，章节归属类型还需维护章节序号。 */
     @PostMapping("/boards")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @Transactional(GaussConfig.TX_NAME)
@@ -923,14 +1247,19 @@ public class PptKeywordConfigController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
         service.requireBoardAndTitleMaintenance(editor);
         String name = required(body.name(), 512);
-        if (body.owner() == null || body.owner().isBlank()) throw bad("请选择板块联系人");
         String original = body.create() || body.originalName() == null ? name : required(body.originalName(), 512);
         var membership = configMembership("board", original, body.create() ? null : scopeId(body.materialType()),
                 body.materialType(), body.materialTypes());
-        String owners = service.requireContactGroup(body.owner());
+        boolean hasOwner = body.owner() != null && !body.owner().isBlank();
+        if (!hasOwner && membership.selected().stream().anyMatch(typeId -> !"NONE".equals(persistence.materialTypeSectionMode(typeId)))) {
+            throw bad("请选择板块联系人");
+        }
+        String owners = hasOwner ? service.requireContactGroup(body.owner()) : null;
         if (!original.equals(name)) requireSharedTitlesCanFollowBoard(original, membership);
+        // 先按类型校验章节序号，再统一写入，保证校验与保存使用同一份板块行锁。
+        validateBoardSortNo(membership.selected(), original, body.sortNo());
         for (long typeId : membership.selected()) {
-            saveBoard(typeId, !membership.previous().contains(typeId), original, name, owners);
+            saveBoard(typeId, !membership.previous().contains(typeId), original, name, owners, body.sortNo());
         }
         for (long typeId : membership.previous()) {
             if (!membership.selected().contains(typeId)) deleteBoard(original, typeId);
@@ -938,6 +1267,29 @@ public class PptKeywordConfigController {
         configTypes.save("board", name, membership);
     }
 
+    /** 校验章节序号：正整数、章节归属类型必填、同材料类型内唯一。包内可见供单元测试复用。 */
+    void validateBoardSortNo(List<Long> typeIds, String original, Integer sortNo) {
+        for (long typeId : typeIds) {
+            String mode = persistence.materialTypeSectionMode(typeId);
+            if ("NONE".equals(mode)) continue;
+            if (sortNo == null) {
+                if ("CHAPTER".equals(mode)) throw bad("章节归属材料类型的板块必须填写章节序号");
+                continue;
+            }
+            if (sortNo < 1) throw bad("章节序号须为正整数");
+            // 锁住类型内全部板块行，避免并发保存时唯一性校验失效。
+            persistence.lockBoardSections(typeId);
+            var taken = persistence.boardSections(typeId).stream()
+                    .filter(row -> sortNo.equals(row.sortNo()) && !row.name().equals(original))
+                    .toList();
+            if (!taken.isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "章节序号 " + sortNo + " 已被板块「" + taken.get(0).name() + "」使用");
+            }
+        }
+    }
+
+    /** 校验共享标题是否可以随板块更新归属。 */
     private void requireSharedTitlesCanFollowBoard(String original, PptConfigMaterialTypes.Membership board) {
         var titleGroups = persistence.sharedConfigTypes("title");
         var renamed = board.previous().stream().filter(board.selected()::contains).toList();
@@ -952,6 +1304,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 计算共享配置编辑涉及的原材料类型和目标材料类型。 */
     private PptConfigMaterialTypes.Membership configMembership(String kind, String name, Long originalType,
                                                                String materialType, List<String> selected) {
         if (selected == null && originalType == null) selected = java.util.Collections.singletonList(materialType);
@@ -960,12 +1313,18 @@ public class PptKeywordConfigController {
         return membership;
     }
 
-    private void saveBoard(long typeId, boolean create, String original, String name, String owners) {
+    /** 保存板块、联系人与不同归属模式下的章节序号。 */
+    private void saveBoard(long typeId, boolean create, String original, String name, String owners, Integer sortNo) {
         var names = persistence.sections(typeId);
         if ((create || !original.equals(name)) && names.contains(name)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已存在");
         }
         if (!create && !names.contains(original)) requireRow(0);
+        // 共享板块新增的每个材料类型都需要独立满足数量限制。
+        boolean keywordOnly = "NONE".equals(persistence.materialTypeSectionMode(typeId));
+        if (create && keywordOnly) {
+            PptConfigMaterialTypes.requireSingleBoard(names, List.of(name));
+        }
         var contact = create ? null : scopedEntries("contact", typeId).get(original);
         if (create) {
             try {
@@ -984,12 +1343,17 @@ public class PptKeywordConfigController {
                                 entry.upperLimitRatio(), entry.firstRow(), entry.lastRow())));
                     }
                 }
-                if (contact != null) {
+                if (contact != null && owners != null) {
                     requireRow(persistence.updateConfig("contact", new Entry(contact.id(), name, owners, null, null, null)));
                 }
             }
         }
-        saveScoped(typeId, "contact", contact == null ? null : contact.id(), new Entry(null, name, owners, null, null, null));
+        if (owners != null) {
+            saveScoped(typeId, "contact", contact == null ? null : contact.id(), new Entry(null, name, owners, null, null, null));
+        } else if (contact != null) {
+            requireRow(persistence.deleteConfig("contact", contact.id()));
+        }
+        requireRow(persistence.updateBoardSortNo(typeId, name, keywordOnly ? null : sortNo));
     }
 
     /** 删除未关联标题的板块及其默认联系人配置。 */
@@ -1005,6 +1369,7 @@ public class PptKeywordConfigController {
         configTypes.save("board", boardName, membership);
     }
 
+    /** 在校验板块仍未被使用后删除其配置。 */
     private void deleteBoard(String boardName, long typeId) {
         if (!persistence.sections(typeId).contains(boardName)) requireRow(0);
         if (scopedEntries("section", typeId).values().stream().anyMatch(entry -> boardName.equals(entry.target()))) {
@@ -1032,6 +1397,7 @@ public class PptKeywordConfigController {
                 "department", person.getDepartment() == null ? "" : person.getDepartment())).toList();
     }
 
+    /** 返回部门关键字批量导入所用的模板。 */
     @GetMapping("/department/template")
     public ResponseEntity<byte[]> departmentTemplate() throws IOException {
         try (var workbook = new XSSFWorkbook(); var output = new ByteArrayOutputStream()) {
@@ -1095,6 +1461,7 @@ public class PptKeywordConfigController {
         return Map.of("imported", entries.size());
     }
 
+    /** 解析导入文件中的部门关键字与关联配置。 */
     private static Map<Integer, Entry> readDepartmentKeywords(MultipartFile file) {
         if (file == null || file.isEmpty()) throw bad("请选择包含部门关键字的 Excel 文件");
         String filename = file.getOriginalFilename();
@@ -1153,6 +1520,7 @@ public class PptKeywordConfigController {
         return entries;
     }
 
+    /** 按预期格式读取导入表中的单元格内容。 */
     private static String importCell(Row row, int column, DataFormatter formatter) {
         var cell = row.getCell(column);
         if (cell != null && (cell.getCellType() == CellType.FORMULA || cell.getCellType() == CellType.ERROR)) {
@@ -1167,6 +1535,7 @@ public class PptKeywordConfigController {
         return formatter.formatCellValue(cell).trim();
     }
 
+    /** 校验导入行的必填字段并保留错误行信息。 */
     private static void requireImportValue(String value, String label, int limit, int row) {
         if (value.isBlank()) throw bad("第 " + row + " 行：请填写" + label);
         if (value.length() > limit) throw bad("第 " + row + " 行：" + label + "不能超过 " + limit + " 个字符");
@@ -1212,6 +1581,7 @@ public class PptKeywordConfigController {
         requireRow(persistence.deleteConfig(kind, id));
     }
 
+    /** 阻止会破坏共享关联的单项配置操作。 */
     private void requireIndependentConfig(String kind, long id) {
         if (!Set.of("section", "scope", "contact").contains(kind)) return;
         persistence.lockConfigMaterialTypes();
@@ -1220,6 +1590,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 检查仍引用指定材料类型的部门关键字。 */
     @GetMapping("/material-types/{id}/department-keyword-references")
     public Map<String, Boolean> materialTypeKeywordReferences(@PathVariable long id,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
@@ -1255,6 +1626,7 @@ public class PptKeywordConfigController {
         saveScoped(0, kind, id, body);
     }
 
+    /** 在已解析的材料类型作用域下新增或更新配置。 */
     private void saveScoped(long typeId, String kind, Long id, Entry body) {
         checkKind(kind);
         String name = required(body.name(), CONFIG_NAME_LIMIT);
@@ -1320,6 +1692,7 @@ public class PptKeywordConfigController {
         }
     }
 
+    /** 创建部门关键字并保存其材料类型及经办人关联。 */
     private long createDepartmentKeyword(String name, String target) {
         Map<String, Object> row = new HashMap<>();
         row.put("name", name);
@@ -1328,23 +1701,27 @@ public class PptKeywordConfigController {
         return ((Number) row.get("id")).longValue();
     }
 
+    /** 按固定顺序锁定材料类型，防止关键字配置并发冲突。 */
     private void lockMaterialTypes(List<Long> typeIds) {
         for (long typeId : typeIds.stream().distinct().sorted().toList()) {
             if (persistence.lockMaterialTypeName(typeId) == null) throw bad("材料类型不存在");
         }
     }
 
+    /** 校验当前范围内是否出现相同的关键字配置。 */
     private void requireUniqueKeyword(Long id, String name, List<Long> typeIds, String prefix) {
         if (!typeIds.isEmpty() && persistence.hasOverlappingDepartmentKeyword(id, name, typeIds)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, prefix + "所选材料类型已有相同的匹配关键字");
         }
     }
 
+    /** 保存部门关键字配置的经办人顺序。 */
     private void saveDepartmentKeywordHandlers(long id, List<String> handlerIds) {
         persistence.deleteDepartmentKeywordHandlers(id);
         if (!handlerIds.isEmpty()) persistence.insertDepartmentKeywordHandlers(id, handlerIds);
     }
 
+    /** 校验并解析部门关键字关联的材料类型。 */
     private static List<Long> resolveKeywordMaterialTypes(List<String> names, Map<String, Entry> configuredTypes,
                                                            String messagePrefix) {
         if (names.isEmpty()) throw bad(messagePrefix + "请选择至少一种材料类型");
@@ -1357,6 +1734,7 @@ public class PptKeywordConfigController {
         }).distinct().toList();
     }
 
+    /** 替换部门关键字与材料类型之间的关联。 */
     private void saveDepartmentKeywordMaterialTypes(long id, List<Long> typeIds) {
         persistence.deleteDepartmentKeywordMaterialTypes(id);
         if (!typeIds.isEmpty()) persistence.insertDepartmentKeywordMaterialTypes(id, typeIds);

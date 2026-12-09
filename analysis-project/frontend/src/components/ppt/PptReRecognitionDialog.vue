@@ -13,6 +13,7 @@ const reviewCount = computed(() => result.value?.changes.filter(change => change
 const appliedCount = computed(() => (result.value?.changes.length ?? 0) - reviewCount.value);
 let request: AbortController | undefined;
 
+/** 提交重识别确认并处理返回的识别结果。 */
 async function runRecognition() {
   if (request || result.value) return;
   const active = new AbortController();

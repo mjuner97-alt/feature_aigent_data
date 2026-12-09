@@ -54,6 +54,7 @@ final class PptFeedbackLayout {
         }
     }
 
+    /** 将保存的反馈版式解析成可用于恢复的结构。 */
     private LinkedHashMap<String, String> read(String json) {
         try {
             return mapper.readValue(json, new TypeReference<>() {});

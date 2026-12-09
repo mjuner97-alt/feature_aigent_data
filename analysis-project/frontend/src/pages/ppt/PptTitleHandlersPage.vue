@@ -35,6 +35,7 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined;
 const handlerIds = computed(() => new Set(handlers.value.map(person => person.userId)));
 const reuseOpen = ref(false);
 const reuseError = ref('');
+/** 打开历史来源选择器并初始化本次复用状态。 */
 function openReuse() {
   reuseError.value = '';
   reuseOpen.value = true;
@@ -110,6 +111,7 @@ async function search() {
   }
 }
 
+/** 延迟提交搜索输入，合并连续的查询操作。 */
 function scheduleSearch() {
   clearTimeout(searchTimer);
   const term = keyword.value.trim();

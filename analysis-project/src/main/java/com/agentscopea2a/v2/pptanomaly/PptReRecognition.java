@@ -14,7 +14,7 @@ public final class PptReRecognition {
     private PptReRecognition() {}
 
     /** 预览动作。REVIEW 仅提示人工核对，其余动作可在确认后写入数据库。 */
-    public enum Action { ADD, UPDATE, REMOVE, RESTORE, RESTORE_MANUAL, ASSIGN, REVIEW }
+    public enum Action { ADD, UPDATE, REMOVE, RESTORE, RESTORE_MANUAL, ASSIGN, SECTION, REVIEW }
 
     /** 页面展示的一条差异，包含原命中、本次命中和新增经办人。 */
     public record Change(String key, Action action, int pageNo, String title, String department,
@@ -28,7 +28,8 @@ public final class PptReRecognition {
     public record Existing(long id, int pageNo, String title, String department, String keywords,
                            String sourceText, String fingerprint, String status, int assignmentRevision,
                            String handlerIds, Long feedbackId, Long assignmentChangeId, String transferredFrom,
-                           int recognitionRevision, boolean manualCreation, String recognizedKeywords, String handlerOverride) {
+                           int recognitionRevision, boolean manualCreation, String recognizedKeywords, String handlerOverride,
+                           String section) {
         boolean archived() { return "NOT_MATCHED".equals(status); }
         boolean manuallyAdded() { return manualCreation || (fingerprint != null && fingerprint.startsWith("manual:")); }
         /** 人工补录、删除或转派过的事项需要人工核对。 */
@@ -58,7 +59,8 @@ public final class PptReRecognition {
     }
 
     /** 计算事项新增、更新、退出、恢复及经办人追加，保留识别冲突供人工核对。 */
-    static Plan compare(List<Existing> existing, List<RecognizedFinding> matches, PptHandlerInheritance handlerInheritance) {
+    static Plan compare(List<Existing> existing, List<RecognizedFinding> matches, PptHandlerInheritance handlerInheritance,
+                        PptDepartmentRouting routing) {
         var original = new TreeMap<Key, List<Existing>>(Comparator.comparingInt(Key::page).thenComparing(Key::department));
         var protectedKeys = new HashSet<Key>();
         var ambiguousPages = new HashSet<Integer>();
@@ -113,6 +115,8 @@ public final class PptReRecognition {
                     entries.add(change(key, Action.UPDATE, item, match, additions, null));
                 } else if (!additions.isEmpty()) {
                     entries.add(change(key, Action.ASSIGN, item, match, additions, null));
+                } else if (routing.policy(key.department()) != null && !Objects.equals(item.section(), match.section())) {
+                    entries.add(change(key, Action.SECTION, item, match, List.of(), "部门规则变更后更新板块归属"));
                 } else {
                     unchanged++;
                 }

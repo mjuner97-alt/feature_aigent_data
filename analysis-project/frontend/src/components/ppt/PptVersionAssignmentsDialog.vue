@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 查看和调整指定材料版本的经办人分派。 */
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { assignmentOptions, feedbackDirectory } from '../../api/pptAnomaly';
@@ -11,6 +12,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [changed: boolean] }>();
 let changed = false;
 
+/** 关闭当前配置弹窗。 */
 function close() {
   emit('close', changed);
 }
@@ -45,15 +47,18 @@ const chapters = computed(() => {
 });
 const activePages = computed(() => chapters.value.get(activeChapter.value) ?? []);
 
+/** 读取事项当前经办人，供正文和分派弹窗使用。 */
 function handlersFor(findingId: number) {
   return data.value?.directory.handlers[findingId] ?? [];
 }
 
+/** 从当前分派范围计算可选部门。 */
 function availableDepartments(page: Page) {
   const assigned = new Set(page.findings.flatMap(finding => finding.departments));
   return (data.value?.options.departments ?? []).filter(department => !assigned.has(department));
 }
 
+/** 加载目标版本的经办人分派信息。 */
 async function loadAssignments() {
   loading.value = true;
   error.value = '';
@@ -80,12 +85,14 @@ async function loadAssignments() {
   }
 }
 
+/** 刷新分派列表并更新当前选择。 */
 function reloadAssignments() {
   changed = true;
   editing.value = undefined;
   void loadAssignments();
 }
 
+/** 将分派编辑结果同步到当前视图。 */
 function assignmentSaved() {
   changed = true;
   ElMessage.success('分派已更新');

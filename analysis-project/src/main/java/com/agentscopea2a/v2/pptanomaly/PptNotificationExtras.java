@@ -1,0 +1,111 @@
+package com.agentscopea2a.v2.pptanomaly;
+
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.util.HtmlUtils;
+
+import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.Base64;
+import java.util.Locale;
+
+/** 随材料版本保存并显示在通知正文中的补充信息。 */
+public record PptNotificationExtras(String newsUrl, String detailUrl, String contactImageDataUrl) {
+    private static final int MAX_IMAGE_BYTES = 512 * 1024;
+    private static final long MAX_IMAGE_PIXELS = 4_000_000;
+
+    /** 材料类型的通知选项；位掩码中已有的位同时用于读取历史配置。 */
+    public record Fields(boolean feedbackAddress, boolean newsAddress, boolean detailAddress, boolean materialContact,
+                         boolean supervisorReport) {
+        static final Fields NONE = new Fields(false, false, false, false);
+        private static final int FEEDBACK = 1;
+        private static final int NEWS = 2;
+        private static final int DETAIL = 4;
+        private static final int CONTACT = 8;
+        private static final int SUPERVISOR_REPORT = 16;
+
+        public Fields(boolean feedbackAddress, boolean newsAddress, boolean detailAddress, boolean materialContact) {
+            this(feedbackAddress, newsAddress, detailAddress, materialContact, false);
+        }
+
+        /** 编码为材料类型配置中的通知选项位掩码。 */
+        int mask() {
+            return (feedbackAddress ? FEEDBACK : 0) | (newsAddress ? NEWS : 0)
+                    | (detailAddress ? DETAIL : 0) | (materialContact ? CONTACT : 0)
+                    | (supervisorReport ? SUPERVISOR_REPORT : 0);
+        }
+
+        /** 从数据库的位掩码还原各项独立开关。 */
+        static Fields fromMask(int mask) {
+            return new Fields((mask & FEEDBACK) != 0, (mask & NEWS) != 0,
+                    (mask & DETAIL) != 0, (mask & CONTACT) != 0, (mask & SUPERVISOR_REPORT) != 0);
+        }
+    }
+
+    /** 按材料类型开关校验上传的链接和联系人图片。 */
+    static PptNotificationExtras fromUpload(Fields fields, String newsUrl, String detailUrl, MultipartFile contactImage) {
+        String news = uploadLink(fields.newsAddress(), newsUrl, "网讯地址");
+        String details = uploadLink(fields.detailAddress(), detailUrl, "明细地址");
+        return new PptNotificationExtras(news, details, uploadImage(fields.materialContact(), contactImage));
+    }
+
+    /** 验证上传链接已启用且使用支持的协议。 */
+    private static String uploadLink(boolean enabled, String value, String label) {
+        if (value == null || value.isBlank()) return null;
+        if (!enabled) throw new IllegalArgumentException("当前材料类型未启用" + label);
+        return PptMaterialDetailUrls.normalize(value, label);
+    }
+
+    /** 校验图片格式、字节数和像素数后生成内嵌数据。 */
+    private static String uploadImage(boolean enabled, MultipartFile image) {
+        if (image == null) return null;
+        if (!enabled) throw new IllegalArgumentException("当前材料类型未启用材料联系人");
+        if (image.isEmpty()) throw new IllegalArgumentException("材料联系人图片不能为空");
+        if (image.getSize() > MAX_IMAGE_BYTES) throw new IllegalArgumentException("材料联系人图片不能超过 512 KB");
+        try {
+            byte[] bytes = image.getBytes();
+            try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+                var readers = ImageIO.getImageReaders(input);
+                if (!readers.hasNext()) throw new IllegalArgumentException("材料联系人图片仅支持 PNG 和 JPEG");
+                var reader = readers.next();
+                try {
+                    String format = reader.getFormatName().toLowerCase(Locale.ROOT);
+                    if (!format.equals("png") && !format.equals("jpeg")) {
+                        throw new IllegalArgumentException("材料联系人图片仅支持 PNG 和 JPEG");
+                    }
+                    reader.setInput(input, true, true);
+                    if ((long) reader.getWidth(0) * reader.getHeight(0) > MAX_IMAGE_PIXELS) {
+                        throw new IllegalArgumentException("材料联系人图片不能超过 400 万像素");
+                    }
+                    reader.read(0);
+                    return "data:image/" + format + ";base64," + Base64.getEncoder().encodeToString(bytes);
+                } finally {
+                    reader.dispose();
+                }
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("无法读取材料联系人图片，请重新选择", e);
+        }
+    }
+
+    /** 渲染邮件末尾已启用的补充链接和联系人图片。 */
+    String html(Fields fields) {
+        var html = new StringBuilder();
+        if (fields.newsAddress()) appendLink(html, "网讯地址", newsUrl);
+        if (fields.detailAddress()) appendLink(html, "明细地址", detailUrl);
+        if (fields.materialContact() && contactImageDataUrl != null) {
+            html.append("<p>材料联系人：<br><img style=\"max-width:100%;height:auto\" alt=\"材料联系人\" src=\"")
+                    .append(HtmlUtils.htmlEscape(contactImageDataUrl)).append("\"></p>");
+        }
+        return html.toString();
+    }
+
+    /** 对可选链接执行 HTML 转义后加入邮件正文。 */
+    private static void appendLink(StringBuilder html, String label, String url) {
+        if (url == null || url.isBlank()) return;
+        String escaped = HtmlUtils.htmlEscape(url);
+        html.append("<p>").append(label).append("：<a href=\"").append(escaped).append("\">")
+                .append(escaped).append("</a></p>");
+    }
+}

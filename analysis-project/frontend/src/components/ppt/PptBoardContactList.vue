@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 展示板块联系人并处理联系人名单的排版。 */
 import { computed } from 'vue';
 
 const props = defineProps<{ userIds: string; names?: string | null }>();

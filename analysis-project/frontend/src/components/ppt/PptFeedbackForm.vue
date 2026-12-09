@@ -130,6 +130,7 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
   }
 }, { immediate: true, flush: 'post' });
 
+/** 将反馈保存格式拆成编辑器可以展示的片段。 */
 function feedbackFragment(feedback: ReturnType<typeof unpackFeedback>, attachmentUrl: (name: string) => string) {
   const content = document.createElement('template');
   content.innerHTML = feedback.html;
@@ -165,6 +166,7 @@ async function editableFeedback(content: DocumentFragment, signal: AbortSignal) 
   return content;
 }
 
+/** 打开历史来源选择器并初始化本次复用状态。 */
 function openReuse() {
   const element = editor.value;
   if (!element || editorDisabled.value) return;
@@ -173,12 +175,14 @@ function openReuse() {
   reuseOpen.value = true;
 }
 
+/** 关闭反馈复用面板并清理目标。 */
 function closeReuse() {
   reuseRequest?.abort();
   reuseOpen.value = false;
   reuseApplying.value = false;
 }
 
+/** 将选中的历史反馈内容合并到当前草稿。 */
 async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
   const element = editor.value;
   if (!options.length || !element || editorDisabled.value || reuseApplying.value) return;
@@ -293,6 +297,7 @@ function rememberCaret() {
   }
 }
 
+/** 移除反馈草稿中指定的表格片段。 */
 function removeTablePart(part: 'row' | 'column') {
   const element = editor.value;
   const cell = activeCell.value;

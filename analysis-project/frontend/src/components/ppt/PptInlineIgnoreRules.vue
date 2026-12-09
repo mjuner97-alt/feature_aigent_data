@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 在配置表单内编辑并校验忽略规则。 */
 import { ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import type { PptMaterialIgnoreRule } from '../../api/pptAnomaly';
@@ -8,6 +9,7 @@ defineProps<{ state: 'ready' | 'loading' | 'failed'; readonly?: boolean; emptyTe
 const type = ref<PptMaterialIgnoreRule['ruleType']>('KEYWORD');
 const value = ref('');
 
+/** 按忽略规则类型清理并校验输入值。 */
 function normalizeRuleValue(ruleType: PptMaterialIgnoreRule['ruleType'], value: string) {
   const trimmed = value.trim();
   if (!trimmed) throw new Error('请填写规则值');
@@ -18,6 +20,7 @@ function normalizeRuleValue(ruleType: PptMaterialIgnoreRule['ruleType'], value: 
   return String(Number(trimmed));
 }
 
+/** 生成经过校验、可用于提交的当前编辑内容。 */
 function prepareSave(draft = rules.value) {
   try {
     const normalized = draft.map(rule => ({ ...rule, ruleValue: normalizeRuleValue(rule.ruleType, rule.ruleValue) }));
@@ -31,6 +34,7 @@ function prepareSave(draft = rules.value) {
 
 defineExpose({ prepareSave });
 
+/** 校验当前规则并添加到待保存列表。 */
 function addRule() {
   if (!value.value.trim()) return;
   const scope = type.value === 'CHAPTER' ? 'SECTION' : 'PAGE';

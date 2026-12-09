@@ -20,12 +20,15 @@ public interface PptAnomalyMapper {
 
     /** 读取同一版本的已有事项、历史退出事项及反馈和分派修订。 */
     List<com.agentscopea2a.v2.pptanomaly.PptReRecognition.Existing> reRecognitionFindings(@Param("id") long versionId);
+    /** 写入重新识别后的事项板块。 */
+    int updateRecognizedFindingSection(@Param("id") long findingId, @Param("section") String section);
 
     /** 查询版本内已占用的最大事项序号，包含退出和人工删除的事项。 */
     int maxFindingSequence(@Param("id") long versionId);
 
     /** 将不再命中的事项移出当前清单，保留其反馈及其他关联记录。 */
     void archiveReRecognitionFinding(@Param("id") long findingId);
+    /** 恢复误移出的手工事项，只更新可见状态和识别修订。 */
     void restoreManualFinding(@Param("id") long findingId, @Param("status") String status);
 
     /** 更新原事项的命中内容和待办状态，并递增重识别修订号。 */
@@ -40,6 +43,7 @@ public interface PptAnomalyMapper {
 
     /** 同步保存督办名单和部门关系，并记录操作人。 */
     int saveFeedbackSupervisors(@Param("ids") String ids, @Param("disabledIds") String disabledIds,
+    /** 登记事项的送达时间与反馈截止时间。 */
                                 @Param("assignments") String assignments,
                                 @Param("user") String user);
     int markFeedbackNotified(@Param("ids") List<Long> ids, @Param("sentAt") java.time.LocalDateTime sentAt,
@@ -47,11 +51,15 @@ public interface PptAnomalyMapper {
 
     record ReminderScope(long versionId, String department) {}
     record FeedbackReminder(long findingId, String recipient, int page, String title, java.time.LocalDateTime deadline) {}
+    /** 列出达到逾期提醒条件的版本与部门。 */
     List<ReminderScope> dueFeedbackReminderScopes(@Param("now") java.time.LocalDateTime now,
+    /** 按版本和部门查询本次应提醒的未反馈经办人。 */
             @Param("weekMinute") int weekMinute);
     List<FeedbackReminder> dueFeedbackReminders(@Param("scope") ReminderScope scope,
+    /** 更新待反馈事项最近一次提醒时间。 */
                                                @Param("now") java.time.LocalDateTime now, @Param("weekMinute") int weekMinute);
     int markFeedbackReminded(@Param("ids") List<Long> ids, @Param("sentAt") java.time.LocalDateTime sentAt);
+    /** 保存逾期催复通知及本次涉及的事项 ID。 */
     int recordFeedbackReminder(@Param("version") long version, @Param("department") String department,
             @Param("subject") String subject, @Param("body") String body, @Param("to") String to,
             @Param("cc") String cc, @Param("ids") String ids, @Param("status") String status,
@@ -59,12 +67,17 @@ public interface PptAnomalyMapper {
 
     record AssignmentNotice(String eventId, long versionId, long findingId, String recipient,
                             String department, String previousDepartment, String previousHandlers) {}
+    /** 登记经办人调整收到的单条待发送通知。 */
     int enqueueAssignmentNotice(@Param("event") String event, @Param("version") long version,
+    /** 读取待发送的人工分派通知。 */
             @Param("finding") long finding, @Param("recipient") String recipient,
             @Param("previousDepartment") String previousDepartment, @Param("previousHandlers") String previousHandlers);
     List<AssignmentNotice> pendingAssignmentNotices();
+    /** 锁定指定调整事件与收件人的待发送通知。 */
     AssignmentNotice lockAssignmentNotice(@Param("event") String event, @Param("recipient") String recipient);
+    /** 记录经办人调整通知的最终处理状态。 */
     int finishAssignmentNotice(@Param("event") String event, @Param("recipient") String recipient,
+    /** 将事项标记为删除，同时保留历史记录。 */
                               @Param("status") String status);
     int deleteFinding(@Param("id") long id, @Param("user") String user);
 
@@ -76,6 +89,7 @@ public interface PptAnomalyMapper {
 
     /** 查询所有已保存的报告通知配置，供配置页统一展示。 */
     List<DepartmentReportRecipients> allReportRecipients();
+    /** 删除指定作用域下的报告收件人配置。 */
     int deleteReportRecipients(@Param("department") String department, @Param("materialTypeId") long materialTypeId);
 
     /** 按部门名称读取报告通知的默认名单。 */
@@ -95,32 +109,50 @@ public interface PptAnomalyMapper {
     /** 自动通知使用原始文件名和导入时间。 */
     record FeedbackReminderSettings(boolean enabled, String cutoff, int intervalMinutes,
             Integer weeklyStartMinute, Integer weeklyEndMinute, Boolean notificationEnabled) {}
+    /** 读取默认逾期提醒配置。 */
     FeedbackReminderSettings feedbackReminderSettings(@Param("id") long id);
     record MaterialReminderSettings(long id, boolean enabled, String cutoff, int intervalMinutes,
             Integer weeklyStartMinute, Integer weeklyEndMinute, Boolean notificationEnabled) {}
+    /** 读取各材料类型的提醒设置及有效默认值。 */
     List<MaterialReminderSettings> materialReminderSettings(@Param("ids") List<Long> ids);
+    /** 保存材料类型的提醒周期、截止时刻及提醒间隔。 */
     int updateFeedbackReminderSettings(@Param("id") long id, @Param("settings") FeedbackReminderSettings settings);
+    /** 更新材料类型的通知总开关和逾期提醒开关。 */
     int updateNotificationSwitches(@Param("id") long id, @Param("enabled") Boolean enabled,
                                    @Param("notificationEnabled") Boolean notificationEnabled);
     record ReminderWindow(boolean daily, Integer startMinute, Integer endMinute) {}
     record MaterialReminderWindow(long configId, boolean daily, int startMinute, int endMinute) {
         public ReminderWindow window() { return new ReminderWindow(daily, startMinute, endMinute); }
     }
+    /** 批量查询材料类型配置的提醒时段。 */
     List<MaterialReminderWindow> materialReminderWindows(@Param("ids") List<Long> ids);
+    /** 移除旧提醒时段，为整组替换做准备。 */
     int deleteReminderWindows(@Param("id") long id);
+    /** 批量保存材料类型新设置的提醒时段。 */
     int insertReminderWindows(@Param("id") long id, @Param("windows") List<ReminderWindow> windows);
+    /** 按名称查找材料类型配置。 */
     Long findMaterialTypeConfigId(@Param("name") String name);
+    /** 按材料类型名称查找配置 ID。 */
     long materialTypeConfigId(@Param("name") String name);
+    /** 锁定材料类型配置，并返回当前名称。 */
     String lockMaterialTypeName(@Param("id") long id);
+    /** 按固定顺序锁定材料类型，串行维护共享配置。 */
     List<Long> lockConfigMaterialTypes();
     record SharedConfigType(String groupId, String name, long typeId, String materialType) {}
+    /** 列出指定配置类别的共享组成员。 */
     List<SharedConfigType> sharedConfigTypes(@Param("kind") String kind);
+    /** 判断指定配置项是否存在共享关联。 */
     boolean isSharedConfigEntry(@Param("id") long id);
+    /** 关联共享配置组，传入空值时解除共享。 */
     void setSharedConfigGroup(@Param("kind") String kind, @Param("name") String name,
+    /** 材料类型改名后同步批次上的类型名称。 */
                               @Param("typeId") long typeId, @Param("groupId") String groupId);
     int renameBatchMaterialType(@Param("previousName") String previousName, @Param("name") String name);
+    /** 判断指定材料版本是否启用自动通知。 */
     boolean materialNotificationsEnabled(@Param("versionId") long versionId);
+    /** 判断指定版本当前是否在允许提醒的时段内。 */
     boolean materialOverdueReminderAllowed(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now,
+    /** 列出仍有待发送分析通知的版本。 */
                                            @Param("weekMinute") int weekMinute);
     List<Long> pendingInitialNoticeVersions();
 
@@ -132,6 +164,7 @@ public interface PptAnomalyMapper {
                     .replaceFirst("[-－](初稿|终稿)$", "") + "-" + stage;
         }
     }
+    /** 查询通知标题所需的版本信息和同批次同稿件类型上传历史。 */
     NoticeMaterial noticeMaterial(@Param("versionId") long versionId);
     /** 幂等登记事项与接收人的通知记录，并校验待反馈状态及当前经办关系。 */
     int recordSimulatedNotice(@Param("notice") FeedbackNotice notice, @Param("subject") String subject,
@@ -145,32 +178,50 @@ public interface PptAnomalyMapper {
                        String subject, String toUsers, String ccUsers, java.time.LocalDateTime sentAt,
                        PptNotificationType notificationType) {}
     record SentMailFilter(long batchId, String batchName, long versionId, int versionNo) {}
+    /** 按筛选条件分页读取已发送通知。 */
     List<SentMailRow> sentMailPage(@Param("batchId") Long batchId, @Param("versionId") Long versionId,
+    /** 统计满足当前筛选范围的已发送通知。 */
                                    @Param("notificationType") PptNotificationType notificationType,
                                    @Param("departments") List<String> departments,
                                    @Param("size") int size, @Param("offset") long offset);
     long countSentMails(@Param("batchId") Long batchId, @Param("versionId") Long versionId,
+    /** 读取通知记录筛选器可用的批次与版本。 */
                         @Param("notificationType") PptNotificationType notificationType,
                         @Param("departments") List<String> departments);
     List<SentMailFilter> sentMailFilters(@Param("departments") List<String> departments);
+    /** 读取指定版本可见部门最近一次分析通知的时间。 */
     java.time.LocalDateTime latestAnalysisNotificationAt(@Param("versionId") long versionId,
                                                          @Param("departments") List<String> departments);
     record AnalysisNotificationTime(long versionId, String department, java.time.LocalDateTime sentAt) {}
+    /** 按可见版本批量查询，避免反馈列表逐部门查询。 */
     List<AnalysisNotificationTime> analysisNotificationTimes(@Param("versionIds") List<Long> versionIds);
+    /** 判断部门是否收过可打开共享反馈页的通知。 */
     boolean hasSentDepartmentNotification(@Param("versionId") long versionId, @Param("department") String department);
 
+    /** 读取版本的邮件历史，排除仍在队列中的报告。 */
     List<FeedbackMailRecord> feedbackMailRecords(@Param("versionId") long versionId,
                                                   @Param("departments") List<String> departments);
-    record CompletionReport(long id, long versionId, String department) {}
+    /** 待发送报告队列项，通知类型决定采用完成报告或督办报告流程。 */
+    record PendingReport(long id, long versionId, String department, PptNotificationType notificationType) {}
+    /** 按版本和部门登记待发送的反馈完成报告。 */
     int enqueueCompletionReport(@Param("versionId") long versionId, @Param("department") String department);
-    List<CompletionReport> pendingCompletionReports();
-    boolean completionReportPending(@Param("id") long id);
-    void cancelCompletionReport(@Param("id") long id);
-    void markCompletionReportSent(@Param("id") long id, @Param("subject") String subject,
+    /** 版本锁内按部门登记组织督办报告，避免重复排队。 */
+    int enqueueSupervisorReport(@Param("versionId") long versionId, @Param("department") String department);
+    /** 读取待发送的组织督办报告和已启用通知的完成报告。 */
+    List<PendingReport> pendingReports();
+    /** 版本锁内复查报告是否仍处于待发送状态。 */
+    boolean reportPending(@Param("id") long id);
+    /** 取消尚未发送且已失去发送条件的报告。 */
+    void cancelReport(@Param("id") long id);
+    /** 将待发送报告更新为已送达并保存最终正文和收件人。 */
+    void markReportSent(@Param("id") long id, @Param("subject") String subject,
+    /** 已有的事项通知也可用于识别历史邮件收件人。 */
                                    @Param("body") String body, @Param("toUsers") String toUsers,
                                    @Param("ccUsers") String ccUsers, @Param("sentAt") java.time.LocalDateTime sentAt);
     List<RecipientNoticeTime> previousFeedbackNoticeTimes(@Param("versionId") long versionId, @Param("subject") String subject);
+    /** 按版本、部门和主题读取已发送邮件的收件信息。 */
     List<SentFeedbackMail> sentFeedbackMails(@Param("versionId") long versionId, @Param("department") String department,
+    /** 保存已送达邮件的正文、收件人、类型和时间。 */
                                              @Param("subject") String subject);
     int recordFeedbackMail(@Param("versionId") long versionId, @Param("department") String department,
                            @Param("subject") String subject, @Param("body") String body, @Param("toUsers") String toUsers,
@@ -196,11 +247,43 @@ public interface PptAnomalyMapper {
                       String departments, String owner, String status, String relation) {}
     /** 事项主键及历史单一负责人。 */
     record Owner(long id, String userId) {}
+    /** 从事项主键定位所属的材料版本。 */
     Long findingVersionId(@Param("id") long id);
     /** 规则识别所需的页面文本和板块归属。 */
-    record AnalysisSlide(long id, String title, String texts, String section, String defaultOwner, int pageNo) {}
+    record AnalysisSlide(long id, String title, String texts, String section, String defaultOwner, int pageNo,
+                         Integer chapterNumber) {
+        @org.apache.ibatis.annotations.AutomapConstructor
+        public AnalysisSlide {}
+        public AnalysisSlide(long id, String title, String texts, String section, String defaultOwner, int pageNo) {
+            this(id, title, texts, section, defaultOwner, pageNo, null);
+        }
+    }
     /** 导入页面的标题、板块归属和跳过状态。 */
-    record PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded) {}
+    record PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded,
+                          boolean departmentRouted) {
+        @org.apache.ibatis.annotations.AutomapConstructor
+        public PageAssignment {}
+        public PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded) {
+            this(page, title, section, skipped, mode, excluded, false);
+        }
+    }
+
+    record DepartmentRoutingRow(String department, String sectionMode, String handlerSource, String presetHandlers,
+                                String boardHandlers) {}
+    record RoutingBoard(long id, String name, Integer sortNo) {}
+    /** 读取指定材料类型与部门的归属覆盖规则。 */
+    List<DepartmentRoutingRow> departmentRouting(@Param("typeId") long typeId);
+    /** 列出参与部门归属设置的正式板块。 */
+    List<RoutingBoard> routingBoards(@Param("typeId") long typeId);
+    /** 新增或更新部门对材料归属与经办分派的覆盖设置。 */
+    int saveDepartmentRouting(@Param("typeId") long typeId, @Param("rule") DepartmentRoutingRow rule);
+    /** 删除部门归属覆盖，恢复材料类型的默认规则。 */
+    int deleteDepartmentRouting(@Param("typeId") long typeId, @Param("department") String department);
+    /** 读取可用于部门自动归属的关键字。 */
+    List<DepartmentMapping> routingKeywords(@Param("typeId") long typeId);
+    /** 更新页面识别快照里的经办归属数据。 */
+    int saveSlideRouting(@Param("id") long versionId, @Param("page") int page,
+                         @Param("chapter") Integer chapter, @Param("routed") boolean routed);
     interface IgnoreRule {
         String ruleType();
         String ruleValue();
@@ -217,38 +300,78 @@ public interface PptAnomalyMapper {
 
     /** 创建例会材料批次并记录上传用户。 */
     int createBatch(Map<String,Object> row);
+    /** 锁定批次表，串行执行批次名称校验与创建。 */
     void lockBatchCreation();
+    /** 检查批次名称是否占用。 */
     boolean batchNameExists(String name);
+    /** 记录批次当前使用的材料类型。 */
     int updateBatchMaterialType(@Param("id") long id, @Param("materialType") String materialType);
+    record MaterialNotificationConfig(long id, int fields) {}
+    record VersionNotificationContent(int fields, String newsUrl, String detailUrl, String contactImageDataUrl,
+                                      String feedbackUrl, boolean cloudDocFeedback) {}
+    /** 读取上传时生效的材料类型 ID 和通知选项。 */
+    MaterialNotificationConfig materialNotificationConfig(@Param("batchId") long batchId);
+    /** 汇总版本附加信息和收件部门的云文档反馈地址。 */
+    VersionNotificationContent versionNotificationContent(@Param("versionId") long versionId,
+                                                          @Param("department") String department);
+    /** 组织督办报告的部门收件人列表与可选云文档地址。 */
+    record SupervisorReportSettings(String supervisorIds, String feedbackUrl) {}
+    /** 在通知总开关与督办选项启用时读取该部门的督办人和反馈地址。 */
+    SupervisorReportSettings supervisorReportSettings(@Param("versionId") long versionId,
+                                                       @Param("department") String department);
     /** 查询材料批次列表。 */
     List<Batch> batches();
     /** 汇总各批次最新版本、文件名称及识别状态。 */
     List<com.agentscopea2a.v2.pptanomaly.PptAnomalyModels.BatchSummary> batchSummaries();
+
+    /** 查询材料批次当前使用的类型名称。 */
     String batchMaterialType(@Param("id") long batchId);
+    /** 读取指定材料类型下维护的忽略规则。 */
     List<MaterialIgnoreRule> materialIgnoreRules(@Param("materialType") String materialType);
+    /** 保存一条材料类型级的忽略条件。 */
     int insertMaterialIgnoreRule(@Param("rule") MaterialIgnoreRule rule);
+    /** 清空指定材料类型的忽略规则。 */
     int deleteMaterialIgnoreRules(@Param("materialType") String materialType);
+    /** 材料类型改名时迁移对应的忽略规则。 */
     int renameMaterialIgnoreRules(@Param("previousName") String previousName, @Param("name") String name);
+    /** 读取部门覆盖后可用的忽略规则。 */
     List<DepartmentIgnoreRule> departmentIgnoreRules(@Param("departments") List<String> departments);
+    /** 查询哪些部门覆盖了材料类型的忽略规则。 */
     List<String> departmentIgnoreRuleOverrides();
+    /** 读取已启用关键字经办人的部门。 */
     List<String> keywordHandlerDepartments();
+    /** 登记部门使用关键字经办人的开关。 */
     void enableDepartmentKeywordHandlers(@Param("department") String department);
+    /** 移除该部门的关键字经办人启用配置。 */
     void disableDepartmentKeywordHandlers(@Param("department") String department);
+    /** 为部门保存一条自定义忽略条件。 */
     int insertDepartmentIgnoreRule(@Param("rule") DepartmentIgnoreRule rule);
+    /** 清空部门的自定义忽略规则。 */
     int deleteDepartmentIgnoreRules(@Param("department") String department);
     /** 锁定批次记录，串行分配该批次的新版本号。 */
     Long lockBatch(@Param("id") long id);
 
+    /** 按固定顺序锁定待处理批次的全部材料版本。 */
     List<Long> lockBatchVersions(@Param("id") long id);
+    /** 按固定顺序锁定待处理批次的全部事项。 */
     List<Long> lockBatchFindings(@Param("id") long id);
+    /** 删除批次内版本的待反馈通知记录。 */
     void deleteBatchFeedbackNotices(@Param("id") long id);
+    /** 删除批次内所有事项的反馈数据。 */
     void deleteBatchFindingFeedback(@Param("id") long id);
+    /** 删除批次内事项的分派变更记录。 */
     void deleteBatchAssignmentChanges(@Param("id") long id);
+    /** 删除批次内所有版本的材料事项。 */
     void deleteBatchFindings(@Param("id") long id);
+    /** 删除批次内所有版本的页面记录。 */
     void deleteBatchSlides(@Param("id") long id);
+    /** 删除批次内版本的邮件记录和待发送报告。 */
     void deleteBatchMailRecords(@Param("id") long id);
+    /** 删除指向该批次版本的反馈详情链接。 */
     void deleteBatchDetailLinks(@Param("id") long id);
+    /** 在子记录清理完成后删除该批次的材料版本。 */
     void deleteBatchVersions(@Param("id") long id);
+    /** 删除已完成子记录清理的材料批次。 */
     void deleteBatch(@Param("id") long id);
     /** 查询同一批次已有的最大版本号。 */
     int maxVersion(@Param("id") long id);
@@ -273,6 +396,7 @@ public interface PptAnomalyMapper {
     /** 读取版本上传用户，用于上传人权限校验。 */
     String versionUploader(@Param("id") long id);
 
+    /** 查询结果汇总中各事项对应的经办人。 */
     Long versionBatchId(@Param("id") long id);
     /** 一次反馈的判断、说明及提交用户。 */
     record FeedbackNote(String judgement, String explanation, String userId) {}
@@ -281,6 +405,7 @@ public interface PptAnomalyMapper {
 
     record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String title, String chapter,
                             String department, String explanation, LocalDateTime createdAt, String handlerFeedback) {}
+    /** 在同批次上一已识别版本中读取同责任部门的可复用反馈。 */
     List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("keyword") String keyword,
                                                    @Param("source") Long source);
     /** 读取指定事项最新提交的一次反馈。 */
@@ -297,6 +422,7 @@ public interface PptAnomalyMapper {
     FeedbackState feedbackState(@Param("id") long id);
 
     record ResultFeedback(long findingId, String judgement, String explanation, String handlerFeedback) {}
+    /** 读取结果报告需要的事项反馈内容。 */
     List<ResultFeedback> resultFeedback(@Param("id") long versionId, @Param("findingIds") Set<Long> findingIds);
 
     /** 分栏数据；旧记录未分栏时返回汇总说明。 */
@@ -306,13 +432,16 @@ public interface PptAnomalyMapper {
     /** 只写入分栏布局，保留原反馈内容、提交时间和作者。 */
     int saveFeedbackLayout(@Param("id") long feedbackId, @Param("layout") String layout);
 
+    /** 读取指定反馈位置的全部历史修订。 */
     List<FeedbackRevision> feedbackRevisions(@Param("id") long id);
 
     record FindingAssignment(long id, int page, String department, String departments,
                              int revision, String status, String handlerOverride) {}
 
+    /** 调整操作持有版本锁，并锁定目标事项以读取一致的经办快照。 */
     FindingAssignment findingAssignment(@Param("version") long version, @Param("id") long id);
 
+    /** 按配置顺序读取事项经办人。 */
     List<String> assignmentHandlers(@Param("id") long id);
 
     /** 批量查询指定事项中已完成反馈的经办人。 */
@@ -327,26 +456,33 @@ public interface PptAnomalyMapper {
     /** 删除指定事项中不在新名单内的经办人记录。 */
     void deleteRemovedAssignmentHandlers(@Param("id") long id, @Param("handlers") List<String> handlers);
 
+    /** 清空旧经办人，为写入新的分派名单做准备。 */
     int deleteAssignmentHandlers(@Param("id") long id);
 
+    /** 补齐经办人关联，保留已有记录及其反馈完成时间。 */
     int addAssignmentHandler(@Param("id") long id, @Param("user") String user);
 
+    /** 清除旧版单人负责人记录，并将补齐经办人的事项转为待反馈。 */
     int prepareFindingHandlerChange(@Param("id") long id);
 
+    /** 更新事项的责任部门和归属状态。 */
     int updateFindingAssignment(@Param("id") long id, @Param("department") String department,
                                 @Param("departments") String departments, @Param("revision") int revision,
                                 @Param("status") String status);
 
+    /** 记录调整事项归属和经办人的历史。 */
     int recordAssignmentChange(@Param("id") long id, @Param("revision") int revision,
                                @Param("previousDepartment") String previousDepartment,
                                @Param("department") String department,
                                @Param("previousHandlers") String previousHandlers,
                                @Param("handlers") String handlers, @Param("user") String user);
 
+    /** 检查同版本、同页的指定部门是否已存在其他有效事项。 */
     boolean assignmentExists(@Param("version") long version, @Param("page") int page,
                              @Param("department") String department, @Param("departments") String departments,
                              @Param("exclude") long exclude);
 
+    /** 无原文时用一个空格保留 source_text 的非空约束。 */
     long createManualFinding(@Param("version") long version, @Param("page") int page,
                              @Param("department") String department, @Param("departments") String departments);
     /** 为指定版本的板块分配负责人。 */
@@ -363,9 +499,11 @@ public interface PptAnomalyMapper {
     /** 按识别序号查询指定版本的事项。 */
     List<FindingRow> findings(@Param("id") long id);
 
+    /** 限定到指定页面后读取有效的材料事项。 */
     List<FindingRow> findingsOnPage(@Param("id") long id, @Param("page") int page);
 
     record FindingDepartmentStatus(String departments, String status) {}
+    /** 读取有效事项的部门和反馈状态，用于按部门汇总。 */
     List<FindingDepartmentStatus> findingDepartmentStatuses(@Param("id") long id);
     /** 结果汇总使用的事项与经办人关系。 */
     record ResultHandler(long findingId, String userId) {}
@@ -376,6 +514,7 @@ public interface PptAnomalyMapper {
     List<ResultHandler> visibleFindingHandlers(@Param("id") long versionId, @Param("findingIds") Set<Long> findingIds);
     /** 查询指定用户在版本中负责的事项主键。 */
     List<Long> recipientFindingIds(@Param("version") long versionId, @Param("user") String userId);
+    /** 查询当前经办人在同一版本中受分派事项的责任部门。 */
     List<String> recipientFindingDepartments(@Param("version") long versionId, @Param("user") String userId);
     /** 判断用户是否属于当前事项的反馈接收人。 */
     boolean isFindingRecipient(@Param("id") long id, @Param("user") String userId);
@@ -437,14 +576,19 @@ public interface PptAnomalyMapper {
     int findingStatus(@Param("id") long id, @Param("status") String status);
     /** 读取数据库中的标题解析模式及表格行范围配置。 */
     List<Entry> scopes(@Param("typeId") long typeId);
+    /** 读取指定标题下的匹配与扫描规则。 */
     List<com.agentscopea2a.v2.pptanomaly.PptScanRule> scanRules(@Param("typeId") long typeId);
+    /** 删除指定标题的旧扫描规则。 */
     int deleteScanRules(@Param("title") String title, @Param("typeId") long typeId);
+    /** 保存指定标题下的一条扫描规则。 */
     int insertScanRule(@Param("rule") com.agentscopea2a.v2.pptanomaly.PptScanRule rule, @Param("typeId") long typeId);
+    /** 标题改名时同步移动匹配扫描规则。 */
     int renameScanRules(@Param("original") String original, @Param("title") String title, @Param("typeId") long typeId);
     /** 保存解析页面，兼容更新历史跳过页面的提取结果。 */
     int createSlide(@Param("id") long id, @Param("page") int page, @Param("title") String title, @Param("texts") String texts, @Param("render") String render, @Param("mode") String mode);
     /** 锁定材料版本并读取状态，协调识别、分派和通知操作。 */
     String lockVersion(@Param("id") long id);
+    /** 读取版本当前的上传、确认或识别状态。 */
     String versionStatus(@Param("id") long id);
     /** 统计指定版本的识别事项数量。 */
     int findingCount(@Param("id") long id);
@@ -464,11 +608,13 @@ public interface PptAnomalyMapper {
     List<String> importSections(@Param("id") long id);
     /** 保存当前版本页面的板块、联系人和跳过标记。 */
     int setPageAssignment(@Param("id") long id, @Param("page") int page,
+    /** 保存页面采用的识别方式和对应规则参数。 */
                           @Param("section") String section, @Param("owner") String owner, @Param("skip") boolean skip);
     int updatePageRecognition(@Param("id") long id, @Param("page") int page, @Param("title") String title,
                               @Param("texts") String texts, @Param("mode") String mode);
     /** 首次保存标题的默认板块归属，已有映射保留原值。 */
     int rememberSection(@Param("title") String title, @Param("section") String section, @Param("typeId") long typeId);
+    /** 首次保存上传确认的识别范围，保留已有的范围和表格参数。 */
     int rememberScope(@Param("title") String title, @Param("mode") String mode, @Param("typeId") long typeId);
     /** 读取标题已保存的默认板块归属。 */
     String rememberedSection(@Param("title") String title, @Param("typeId") long typeId);
@@ -480,22 +626,57 @@ public interface PptAnomalyMapper {
     record BoardOwner(String name, String owner) {}
     /** 查询板块默认联系人配置。 */
     List<BoardOwner> boardOwners(@Param("typeId") long typeId);
+    /** 板块名称及其章节归属序号。 */
+    record BoardSection(String name, Integer sortNo) {}
+    /** 读取板块的章节序号映射，未配置的板块 sort_no 为空。 */
+    List<BoardSection> boardSections(@Param("typeId") long typeId);
+    /** 锁定材料类型下的全部板块行，供章节序号唯一性校验与写入使用。 */
+    List<Long> lockBoardSections(@Param("typeId") long typeId);
+    /** 按章节序号取板块名，章节号超界或板块未配序号时返回空。 */
+    String boardSectionBySortNo(@Param("typeId") long typeId, @Param("sortNo") int sortNo);
+    /** 材料类型行及其板块归属模式。 */
+    record MaterialTypeMode(long id, String name, String sectionMode, int notificationFields) {}
+    /** 读取全部材料类型的板块归属模式。 */
+    List<MaterialTypeMode> materialTypeSectionModes();
+    /** 读取单个材料类型的板块归属模式，NULL 表示标题预设。 */
+    String materialTypeSectionMode(@Param("typeId") long typeId);
+    /** 保存材料类型的板块归属模式，标题预设写回 NULL。 */
+    int updateMaterialTypeSectionMode(@Param("id") long id, @Param("sectionMode") String sectionMode);
+    /** 保存材料类型的通知选项位掩码。 */
+    int updateMaterialTypeNotificationFields(@Param("id") long id, @Param("fields") int fields);
+    /** 读取材料类型的通知选项位掩码。 */
+    int materialTypeNotificationFields(@Param("id") long id);
+    /** 保存板块的章节序号，标题预设模式写回 NULL。 */
+    int updateBoardSortNo(@Param("typeId") long typeId, @Param("name") String name, @Param("sortNo") Integer sortNo);
+    /** 固化单页解析得到的章节归属板块，供确认导入和重识别读取。 */
+    int updateSlideSection(@Param("id") long id, @Param("page") int page, @Param("section") String section);
     /** 按板块和联系人统计当前版本的导入分派结果。 */
     List<SectionWork> importOwners(@Param("id") long id);
     /** 读取部门关键词及其目标部门配置。 */
     List<DepartmentMapping> departments();
+    /** 读取材料分析所需的部门关键字配置。 */
     List<DepartmentKeywordHandler> analysisDepartmentKeywords(@Param("versionId") long versionId);
+    /** 列出指定材料类型下配置过关键字的部门。 */
     List<String> keywordDepartmentsForMaterialType(@Param("materialType") String materialType);
+    /** 按配置顺序读取关键字经办人。 */
     List<DepartmentKeywordHandler> departmentKeywordHandlers(@Param("configIds") List<Long> configIds);
     record DepartmentKeywordMaterialType(long configId, String name) {}
+    /** 读取部门关键字关联的材料类型。 */
     List<DepartmentKeywordMaterialType> departmentKeywordMaterialTypes(@Param("configIds") List<Long> configIds);
+    /** 解除部门关键字已有的材料类型关联。 */
     void deleteDepartmentKeywordMaterialTypes(@Param("id") long id);
+    /** 保存部门关键字与材料类型的关联。 */
     void insertDepartmentKeywordMaterialTypes(@Param("configId") long configId, @Param("typeIds") List<Long> typeIds);
+    /** 创建部门关键字配置并回填主键。 */
     int createDepartmentKeyword(Map<String, Object> row);
+    /** 检查同部门关键字在目标材料类型间是否冲突。 */
     boolean hasOverlappingDepartmentKeyword(@Param("id") Long id, @Param("name") String name,
+    /** 判断材料类型是否仍被部门关键字引用。 */
                                             @Param("typeIds") List<Long> typeIds);
     boolean hasDepartmentKeywordsForMaterialType(@Param("id") long id);
+    /** 清除部门关键字关联的经办人。 */
     void deleteDepartmentKeywordHandlers(@Param("id") long id);
+    /** 按选中的顺序批量写入关键字经办人。 */
     void insertDepartmentKeywordHandlers(@Param("configId") long configId, @Param("userIds") List<String> userIds);
     /** 将材料版本标记为已完成识别。 */
     int markAnalyzed(@Param("id") long id);
@@ -508,7 +689,9 @@ public interface PptAnomalyMapper {
     /** 同一批次新版中能唯一定位页面的人工事项及其最后一次反馈。 */
     record ManualFindingCarrySource(long sourceFindingId, int pageNo, String department, Long targetFindingId,
                                     Long feedbackId, String handlerFeedback, String explanation) {}
+    /** 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 */
     List<ManualFindingCarrySource> manualFindingCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+    /** 新版沿用手工事项及名单。匹配到的自动事项合并在同一行。 */
     void keepCarriedManualFinding(@Param("id") long findingId, @Param("status") String status);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
@@ -524,36 +707,53 @@ public interface PptAnomalyMapper {
                               String legacyAutomatic, String legacySelected, String sourceFingerprint,
                               String sourceSlideTitle, String sourceSlideText) {}
 
+    /** 读取可供新版继承的旧版经办人和分派来源。 */
     List<HandlerCarrySource> handlerCarrySources(@Param("id") long versionId, @Param("previous") long previous);
 
+    /** 首次写入分派快照时，兼容曾在同一责任部门多次手调的历史事项。 */
     String legacyAutomaticHandlers(@Param("id") long findingId);
 
+    /** 保存该事项人工调整后的经办人覆盖。 */
     void saveHandlerOverride(@Param("id") long findingId, @Param("state") String state);
     /** 复制来源反馈，按传入布局保存旧栏位和新增栏位。 */
     int carryFeedback(@Param("id") long findingId, @Param("source") long feedbackId, @Param("layout") String layout);
     /** 统计指定类别及筛选条件下的配置数量。 */
     List<Entry> scopedConfigs(@Param("kind") String kind, @Param("typeId") long typeId);
+    /** 在材料类型作用域内新增配置项。 */
     int createScopedConfig(@Param("kind") String kind, @Param("entry") Entry entry, @Param("typeId") long typeId);
     record ScopedDepartmentSettings(String materialType, String department, String supervisorIds,
-                                    boolean customRules, String ignoreRules, boolean keywordHandlers) {}
+                                    boolean customRules, String ignoreRules, boolean keywordHandlers,
+                                    String feedbackUrl) {}
 
+    /** 读取各材料类型与部门组合的独立配置。 */
     List<ScopedDepartmentSettings> scopedDepartmentSettings(@Param("typeId") Long typeId);
+    /** 按版本对应的材料类型读取该部门的组织督办人。 */
     String scopedSupervisorIds(@Param("versionId") long versionId, @Param("department") String department);
-    int saveScopedDepartmentSettings(@Param("typeId") long typeId, @Param("settings") ScopedDepartmentSettings settings);
+    /** 保存部门的督办人、忽略规则和可选反馈地址。 */
+    int saveScopedDepartmentSettings(@Param("typeId") long typeId, @Param("settings") ScopedDepartmentSettings settings,
+    /** 删除指定材料类型与部门的独立配置。 */
+                                     @Param("updateFeedbackUrl") boolean updateFeedbackUrl);
     int deleteScopedDepartmentSettings(@Param("typeId") long typeId, @Param("department") String department);
+    /** 更新指定材料类型与部门的关键字经办人开关。 */
     int switchScopedDepartmentKeywordHandlers(@Param("typeId") long typeId, @Param("department") String department,
+    /** 检查材料类型是否仍有关联的部门配置。 */
                                              @Param("enabled") boolean enabled);
     boolean hasScopedMaterialSettings(@Param("id") long id);
+    /** 检查是否仍存在尚未分类的历史批次。 */
     boolean hasUntypedMaterialBatches();
+    /** 读取指定版本所属材料类型的配置 ID。 */
     Long versionMaterialTypeId(@Param("id") long versionId);
 
+    /** 统计当前筛选条件下的配置记录。 */
     long filteredConfigCount(@Param("kind") String kind, @Param("keyword") String keyword,
                              @Param("target") String target, @Param("materialType") String materialType);
 
+    /** 按类别、筛选条件和分页参数读取配置。 */
     List<Entry> filteredConfigs(@Param("kind") String kind, @Param("keyword") String keyword,
                                @Param("target") String target, @Param("materialType") String materialType,
                                @Param("size") int size, @Param("offset") long offset);
 
+    /** 统计指定类别及筛选条件下的配置数量。 */
     long configCount(@Param("kind") String kind, @Param("keyword") String keyword, @Param("target") String target);
     /** 按类别、名称和目标值分页查询材料类型、部门关键字及标题板块相关配置。 */
     List<Entry> configs(@Param("kind") String kind, @Param("keyword") String keyword, @Param("target") String target, @Param("size") int size, @Param("offset") long offset);

@@ -15,11 +15,13 @@
             updated_by=#{user},updated_at=CURRENT_TIMESTAMP
         WHERE config_id=1
     </update>
+    <!-- 登记事项的送达时间与反馈截止时间。 -->
     <update id="markFeedbackNotified">
         UPDATE digital_qa_ppt_finding SET first_feedback_notified_at=#{sentAt}, feedback_deadline_at=#{deadline}
         WHERE first_feedback_notified_at IS NULL AND status='PENDING_FEEDBACK' AND id IN
         <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
     </update>
+    <!-- 按材料类型配置和默认值合成生效的逾期提醒参数。 -->
     <sql id="effectiveReminderSettings">
         COALESCE(c.reminder_enabled,d.enabled,TRUE) AS enabled,
         COALESCE(c.reminder_cutoff,d.cutoff,'18:00') AS cutoff,
@@ -28,12 +30,14 @@
         c.reminder_weekly_end_minute AS weekly_end_minute,
         c.notification_enabled
     </sql>
+    <!-- 读取默认逾期提醒配置。 -->
     <select id="feedbackReminderSettings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackReminderSettings">
         SELECT <include refid="effectiveReminderSettings"/>
         FROM digital_qa_ppt_keyword_config c
         LEFT JOIN digital_qa_ppt_feedback_reminder_settings d ON d.id=1
         WHERE c.id=#{id} AND c.kind='material-type'
     </select>
+    <!-- 读取各材料类型的提醒设置及有效默认值。 -->
     <select id="materialReminderSettings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$MaterialReminderSettings">
         SELECT c.id, <include refid="effectiveReminderSettings"/>
         FROM digital_qa_ppt_keyword_config c
@@ -41,6 +45,7 @@
         WHERE c.kind='material-type' AND c.id IN
         <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
     </select>
+    <!-- 保存材料类型的提醒周期、截止时刻及提醒间隔。 -->
     <update id="updateFeedbackReminderSettings">
         UPDATE digital_qa_ppt_keyword_config
         SET reminder_enabled=<choose><when test="settings.enabled">TRUE</when><otherwise>FALSE</otherwise></choose>,
@@ -54,6 +59,7 @@
             updated_at=CURRENT_TIMESTAMP
         WHERE id=#{id} AND kind='material-type'
     </update>
+    <!-- 更新材料类型的通知总开关和逾期提醒开关。 -->
     <update id="updateNotificationSwitches">
         UPDATE digital_qa_ppt_keyword_config
         SET
@@ -66,16 +72,20 @@
             updated_at=CURRENT_TIMESTAMP
         WHERE id=#{id} AND kind='material-type'
     </update>
+    <!-- 按名称查找材料类型配置。 -->
     <select id="findMaterialTypeConfigId" resultType="long">
         SELECT id FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND name=#{name}
     </select>
+    <!-- 按材料类型名称查找配置 ID。 -->
     <select id="materialTypeConfigId" resultType="long">
         SELECT id FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND name=#{name}
     </select>
+    <!-- 按固定顺序锁定材料类型，串行维护共享配置。 -->
     <select id="lockConfigMaterialTypes" resultType="long">
         SELECT id FROM digital_qa_ppt_keyword_config WHERE kind = 'material-type' ORDER BY id FOR UPDATE
     </select>
 
+    <!-- 列出指定配置类别的共享组成员。 -->
     <select id="sharedConfigTypes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SharedConfigType">
         <choose>
             <when test='kind == "report-notification"'>
@@ -96,6 +106,7 @@
         </choose>
     </select>
 
+    <!-- 判断指定配置项是否存在共享关联。 -->
     <select id="isSharedConfigEntry" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_keyword_config c
@@ -106,6 +117,7 @@
         )
     </select>
 
+    <!-- 关联共享配置组，传入空值时解除共享。 -->
     <update id="setSharedConfigGroup">
         <choose>
             <when test='kind == "report-notification"'>
@@ -120,20 +132,25 @@
         </choose>
     </update>
 
+    <!-- 锁定材料类型配置，并返回当前名称。 -->
     <select id="lockMaterialTypeName" resultType="string">
         SELECT name FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND id=#{id} FOR UPDATE
     </select>
+    <!-- 材料类型改名后同步批次上的类型名称。 -->
     <update id="renameBatchMaterialType">
         UPDATE digital_qa_ppt_material_batch SET material_type=#{name} WHERE material_type=#{previousName}
     </update>
+    <!-- 批量查询材料类型配置的提醒时段。 -->
     <select id="materialReminderWindows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$MaterialReminderWindow">
         SELECT config_id,daily,start_minute,end_minute FROM digital_qa_ppt_reminder_window WHERE config_id IN
         <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
         ORDER BY config_id,start_minute,end_minute
     </select>
+    <!-- 移除旧提醒时段，为整组替换做准备。 -->
     <delete id="deleteReminderWindows">
         DELETE FROM digital_qa_ppt_reminder_window WHERE config_id=#{id}
     </delete>
+    <!-- 批量保存材料类型新设置的提醒时段。 -->
     <insert id="insertReminderWindows">
         INSERT INTO digital_qa_ppt_reminder_window(config_id,daily,start_minute,end_minute) VALUES
         <foreach collection="windows" item="window" separator=",">
@@ -141,13 +158,16 @@
                 #{window.startMinute},#{window.endMinute})
         </foreach>
     </insert>
+    <!-- 判断版本上传时间是否落在北京时间当前周。 -->
     <sql id="uploadedInCurrentWeek">
         v.uploaded_at &gt;= DATE_TRUNC('week', CAST(#{now} AS TIMESTAMP))
         AND v.uploaded_at &lt; DATE_TRUNC('week', CAST(#{now} AS TIMESTAMP)) + INTERVAL '7 days'
     </sql>
+    <!-- 统一判断材料类型的通知总开关，兼容历史空值。 -->
     <sql id="notificationEnabled">
         COALESCE(c.notification_enabled,TRUE)=TRUE
     </sql>
+    <!-- 判断指定材料版本是否启用自动通知。 -->
     <select id="materialNotificationsEnabled" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version v
@@ -155,6 +175,7 @@
             WHERE v.id=#{versionId} AND <include refid="notificationEnabled"/>
         )
     </select>
+    <!-- 判断指定版本当前是否在允许提醒的时段内。 -->
     <select id="materialOverdueReminderAllowed" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version v
@@ -162,17 +183,21 @@
             WHERE v.id=#{versionId} AND <include refid="overdueReminderAllowedNow"/>
         )
     </select>
+    <!-- 关联批次材料类型和默认提醒设置。 -->
     <sql id="feedbackReminderSettingsJoin">
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
         LEFT JOIN digital_qa_ppt_keyword_config c ON c.kind='material-type' AND c.name=b.material_type
         LEFT JOIN digital_qa_ppt_feedback_reminder_settings d ON d.id=1
     </sql>
+    <!-- 将生效的提醒分钟数转换为 SQL 时间间隔。 -->
     <sql id="feedbackReminderInterval">
         COALESCE(c.reminder_interval_minutes,d.interval_minutes,60) * INTERVAL '1 minute'
     </sql>
+    <!-- 将同一周内的分钟数换算为配置所需的日内或周内分钟数。 -->
     <sql id="reminderWindowMinute">
         (CASE WHEN w.daily THEN MOD(CAST(#{weekMinute} AS INTEGER),1440) ELSE #{weekMinute} END)
     </sql>
+    <!-- 校验当前周、通知开关和提醒时段是否允许催复。 -->
     <sql id="overdueReminderAllowedNow">
         <include refid="notificationEnabled"/> AND <include refid="uploadedInCurrentWeek"/>
         AND (
@@ -202,6 +227,7 @@
             )
         )
     </sql>
+    <!-- 合并待反馈状态、截止时间和上次提醒间隔条件。 -->
     <sql id="dueFeedbackReminder">
         f.status='PENDING_FEEDBACK'
         AND <include refid="overdueReminderAllowedNow"/>
@@ -215,13 +241,16 @@
             WHERE newer.batch_id=v.batch_id AND newer.version_no &gt; v.version_no AND newer.status='ANALYZED'
         )
     </sql>
+    <!-- 判断指定经办人对当前事项是否仍需反馈。 -->
     <sql id="handlerFeedbackPending">
         NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_finding_handler done
             WHERE done.finding_id=f.id AND done.user_id=${handler} AND done.feedback_completed_at IS NOT NULL
         )
     </sql>
+    <!-- 为无责任部门的事项补齐提醒分组名称。 -->
     <sql id="reminderDepartment">COALESCE(NULLIF(TRIM(f.feedback_department),''),'未分配部门')</sql>
+    <!-- 列出达到逾期提醒条件的版本与部门。 -->
     <select id="dueFeedbackReminderScopes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ReminderScope">
         SELECT DISTINCT v.id AS version_id, <include refid="reminderDepartment"/> AS department
         FROM digital_qa_ppt_finding f
@@ -231,6 +260,7 @@
         AND EXISTS (SELECT 1 FROM digital_qa_ppt_finding_recipient r WHERE r.finding_id=f.id)
         ORDER BY version_id,department
     </select>
+    <!-- 按版本和部门查询本次应提醒的未反馈经办人。 -->
     <select id="dueFeedbackReminders" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackReminder">
         SELECT f.id AS finding_id,r.user_id AS recipient,s.page_no AS page,f.title,
                COALESCE(f.feedback_deadline_at, DATE_TRUNC('minute', f.first_feedback_notified_at) + CASE WHEN EXISTS (
@@ -252,20 +282,24 @@
             AND <include refid="handlerFeedbackPending"><property name="handler" value="r.user_id"/></include>
         ORDER BY f.id,r.user_id FOR UPDATE OF f
     </select>
+    <!-- 更新待反馈事项最近一次提醒时间。 -->
     <update id="markFeedbackReminded">
         UPDATE digital_qa_ppt_finding SET last_feedback_reminded_at=#{sentAt}
         WHERE id IN <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>
     </update>
+    <!-- 保存逾期催复通知及本次涉及的事项 ID。 -->
     <insert id="recordFeedbackReminder">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,
             sent_by,status,sent_at,reminder_finding_ids,notification_type)
         VALUES (#{version},#{department},#{subject},#{body},#{to},#{cc},'SYSTEM',#{status},
             #{sentAt,jdbcType=TIMESTAMP},#{ids},'OVERDUE_REMINDER')
     </insert>
+    <!-- 登记经办人调整收到的单条待发送通知。 -->
     <insert id="enqueueAssignmentNotice">
         INSERT INTO digital_qa_ppt_assignment_notice(event_id,version_id,finding_id,recipient,previous_department,previous_handlers)
         VALUES (#{event},#{version},#{finding},#{recipient},#{previousDepartment,jdbcType=VARCHAR},#{previousHandlers})
     </insert>
+    <!-- 读取待发送的人工分派通知。 -->
     <select id="pendingAssignmentNotices" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AssignmentNotice">
         SELECT n.event_id,n.version_id,n.finding_id,n.recipient,f.feedback_department AS department,
                n.previous_department,n.previous_handlers
@@ -278,6 +312,7 @@
           AND (n.attempted_at IS NULL OR n.attempted_at &lt; CURRENT_TIMESTAMP - INTERVAL '1 minute')
         ORDER BY n.created_at LIMIT 100
     </select>
+    <!-- 锁定指定调整事件与收件人的待发送通知。 -->
     <select id="lockAssignmentNotice" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AssignmentNotice">
         SELECT n.event_id,n.version_id,n.finding_id,n.recipient,f.feedback_department AS department,
                n.previous_department,n.previous_handlers
@@ -286,12 +321,14 @@
         WHERE n.event_id=#{event} AND n.recipient=#{recipient} AND n.status IN ('PENDING','FAILED')
         FOR UPDATE OF n
     </select>
+    <!-- 记录经办人调整通知的最终处理状态。 -->
     <update id="finishAssignmentNotice">
         UPDATE digital_qa_ppt_assignment_notice SET status=#{status},attempts=attempts+1,
             attempted_at=CURRENT_TIMESTAMP,
             sent_at=CASE WHEN #{status}='SENT' THEN CURRENT_TIMESTAMP ELSE NULL END
         WHERE event_id=#{event} AND recipient=#{recipient}
     </update>
+    <!-- 将事项标记为删除，同时保留历史记录。 -->
     <update id="deleteFinding">
         UPDATE digital_qa_ppt_finding SET deleted_previous_status=status,status='DELETED',deleted_by=#{user},deleted_at=CURRENT_TIMESTAMP
         WHERE id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
@@ -306,6 +343,7 @@
             replace('[~s　]+$', '~', chr(92)), ''
         )
     </sql>
+    <!-- 复用反馈事项比对时的标题归一化表达式。 -->
     <sql id="feedbackTitleKey">
         regexp_replace(
             regexp_replace(COALESCE(${title}, ''),
@@ -313,6 +351,7 @@
             replace('[~s　]+$', '~', chr(92)), ''
         )
     </sql>
+    <!-- 复用反馈事项比对时的部门归一化表达式。 -->
     <sql id="feedbackDepartmentKey">
         CASE WHEN length(trim(${finding}.feedback_department)) &gt; 0 THEN trim(${finding}.feedback_department)
              WHEN json_array_length(CAST(${finding}.auto_departments AS JSON))=1
@@ -335,12 +374,14 @@
         FROM digital_qa_ppt_material_version v WHERE v.id=#{versionId}
     </select>
 
+    <!-- 提供首次分析通知的事项、经办人和材料范围。 -->
     <sql id="initialNoticeSource">
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_finding f ON f.version_id=v.id
         JOIN digital_qa_ppt_finding_recipient handler ON handler.finding_id=f.id
         JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
     </sql>
+    <!-- 筛出仍待反馈且尚未送达的经办人事项。 -->
     <sql id="initialNoticePending">
         v.status='ANALYZED' AND f.status='PENDING_FEEDBACK' AND handler.user_id IS NOT NULL
         AND <include refid="handlerFeedbackPending"><property name="handler" value="handler.user_id"/></include>
@@ -355,6 +396,7 @@
               AND n.kind='PENDING' AND n.assignment_revision=f.assignment_revision
         )
     </sql>
+    <!-- 列出仍有待发送分析通知的版本。 -->
     <select id="pendingInitialNoticeVersions" resultType="long">
         SELECT DISTINCT v.id
         <include refid="initialNoticeSource"/>
@@ -362,6 +404,7 @@
         WHERE <include refid="initialNoticePending"/> AND <include refid="notificationEnabled"/>
         ORDER BY v.id
     </select>
+    <!-- 读取指定版本尚未发送的待反馈通知。 -->
     <select id="feedbackNotices" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackNotice">
         SELECT v.id AS version_id, f.id AS finding_id, handler.user_id AS recipient,
                'PENDING' AS kind, f.title, v.id AS link_version, v.version_no, f.feedback_department AS department,
@@ -395,6 +438,7 @@
         WHERE version_id=#{versionId} AND subject=#{subject} AND notified_at IS NOT NULL
         GROUP BY recipient
     </select>
+    <!-- 按版本、部门和主题读取已发送邮件的收件信息。 -->
     <select id="sentFeedbackMails" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SentFeedbackMail">
         SELECT to_users,cc_users,sent_at FROM digital_qa_ppt_mail_record
         WHERE version_id=#{versionId} AND department=#{department} AND subject=#{subject}
@@ -414,6 +458,7 @@
             </choose>
         </if>
     </sql>
+    <!-- 限定通知记录只统计已送达且在可见部门范围内的邮件。 -->
     <sql id="sentMailHistory">
         FROM digital_qa_ppt_mail_record m
         JOIN digital_qa_ppt_material_version v ON v.id=m.version_id
@@ -421,11 +466,13 @@
         WHERE m.status='SENT' AND m.sent_at IS NOT NULL
         <include refid="mailDepartmentScope"/>
     </sql>
+    <!-- 对通知记录叠加批次、版本和通知类型筛选。 -->
     <sql id="sentMailSelection">
         <if test="batchId != null">AND b.id=#{batchId}</if>
         <if test="versionId != null">AND m.version_id=#{versionId}</if>
         <if test="notificationType != null">AND m.notification_type=#{notificationType}</if>
     </sql>
+    <!-- 按筛选条件分页读取已发送通知。 -->
     <select id="sentMailPage" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SentMailRow">
         SELECT m.id,b.name AS batch_name,v.version_no,v.file_name,m.department,m.subject,m.to_users,m.cc_users,
                m.sent_at,m.notification_type
@@ -433,9 +480,11 @@
         <include refid="sentMailSelection"/>
         ORDER BY m.sent_at DESC,m.id DESC LIMIT #{size} OFFSET #{offset}
     </select>
+    <!-- 统计满足当前筛选范围的已发送通知。 -->
     <select id="countSentMails" resultType="long">
         SELECT COUNT(*) <include refid="sentMailHistory"/> <include refid="sentMailSelection"/>
     </select>
+    <!-- 读取通知记录筛选器可用的批次与版本。 -->
     <select id="sentMailFilters" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SentMailFilter">
         SELECT b.id AS batch_id,b.name AS batch_name,v.id AS version_id,v.version_no
         FROM digital_qa_ppt_material_version v
@@ -452,6 +501,7 @@
         m.status='SENT' AND m.sent_at IS NOT NULL
         AND m.notification_type IN ('INITIAL_ANALYSIS', 'REANALYSIS', 'COMPLETION_REPORT', 'MANUAL_REPORT')
     </sql>
+    <!-- 读取指定版本可见部门最近一次分析通知的时间。 -->
     <select id="latestAnalysisNotificationAt" resultType="java.time.LocalDateTime">
         SELECT MAX(m.sent_at) FROM digital_qa_ppt_mail_record m
         WHERE m.version_id=#{versionId} AND <include refid="sentAnalysisNotification"/>
@@ -466,14 +516,17 @@
           <foreach collection="versionIds" item="versionId" open="(" separator="," close=")">#{versionId}</foreach>
         GROUP BY m.version_id,TRIM(m.department)
     </select>
+    <!-- 判断部门是否收过可打开共享反馈页的通知。 -->
     <select id="hasSentDepartmentNotification" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
             WHERE version_id=#{versionId} AND department=#{department}
               AND status='SENT' AND sent_at IS NOT NULL
-              AND COALESCE(notification_type, 'UNKNOWN') &lt;&gt; 'ASSIGNMENT_CHANGE'
+              <!-- 分派与督办邮件只发给指定人员，其送达记录不授予部门链接访问权限。 -->
+              AND COALESCE(notification_type, 'UNKNOWN') NOT IN ('ASSIGNMENT_CHANGE', 'SUPERVISOR_REPORT')
         )
     </select>
+    <!-- 读取版本的邮件历史，排除仍在队列中的报告。 -->
     <select id="feedbackMailRecords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackMailRecord">
         SELECT id,version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at
         FROM digital_qa_ppt_mail_record m WHERE m.version_id=#{versionId}
@@ -481,6 +534,7 @@
         <include refid="mailDepartmentScope"/>
         ORDER BY sent_at DESC,id DESC
     </select>
+    <!-- 按版本和部门登记待发送的反馈完成报告。 -->
     <insert id="enqueueCompletionReport">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status,notification_type)
         SELECT #{versionId},#{department},'例会材料完成报告','报告待生成','SYSTEM_REPORT','PENDING_REPORT','COMPLETION_REPORT'
@@ -489,24 +543,40 @@
             WHERE version_id=#{versionId} AND department=#{department} AND sent_by='SYSTEM_REPORT'
         )
     </insert>
-    <select id="pendingCompletionReports" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CompletionReport">
-        SELECT m.id,m.version_id,m.department FROM digital_qa_ppt_mail_record m
+    <!-- 版本锁内按部门登记组织督办报告，避免重复排队。 -->
+    <insert id="enqueueSupervisorReport">
+        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status,notification_type)
+        SELECT #{versionId},#{department},'组织督办通知','报告待生成','SYSTEM','PENDING_REPORT','SUPERVISOR_REPORT'
+        WHERE NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_mail_record
+            WHERE version_id=#{versionId} AND department=#{department} AND notification_type='SUPERVISOR_REPORT'
+        )
+    </insert>
+    <!-- 读取待发送的组织督办报告和已启用通知的完成报告。 -->
+    <select id="pendingReports" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$PendingReport">
+        SELECT m.id,m.version_id,m.department,m.notification_type FROM digital_qa_ppt_mail_record m
         JOIN digital_qa_ppt_material_version v ON v.id=m.version_id
         <include refid="feedbackReminderSettingsJoin"/>
-        WHERE m.status='PENDING_REPORT' AND <include refid="notificationEnabled"/>
+        WHERE m.status='PENDING_REPORT'
+          AND (m.notification_type='SUPERVISOR_REPORT'
+               OR (m.notification_type='COMPLETION_REPORT' AND <include refid="notificationEnabled"/>))
         ORDER BY m.id
     </select>
-    <select id="completionReportPending" resultType="boolean">
+    <!-- 版本锁内复查报告是否仍处于待发送状态。 -->
+    <select id="reportPending" resultType="boolean">
         SELECT EXISTS (SELECT 1 FROM digital_qa_ppt_mail_record WHERE id=#{id} AND status='PENDING_REPORT')
     </select>
-    <delete id="cancelCompletionReport">
+    <!-- 取消尚未发送且已失去发送条件的报告。 -->
+    <delete id="cancelReport">
         DELETE FROM digital_qa_ppt_mail_record WHERE id=#{id} AND status='PENDING_REPORT'
     </delete>
-    <update id="markCompletionReportSent">
+    <!-- 将待发送报告更新为已送达并保存最终正文和收件人。 -->
+    <update id="markReportSent">
         UPDATE digital_qa_ppt_mail_record SET subject=#{subject},body=#{body},to_users=#{toUsers},cc_users=#{ccUsers},
             status='SENT',sent_at=#{sentAt}
         WHERE id=#{id} AND status='PENDING_REPORT'
     </update>
+    <!-- 保存已送达邮件的正文、收件人、类型和时间。 -->
     <insert id="recordFeedbackMail">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,to_users,cc_users,sent_by,status,sent_at,
             notification_type)
@@ -588,36 +658,45 @@
         LEFT JOIN digital_qa_ppt_material_version v ON v.batch_id = b.id AND v.version_no = summary.latest
         ORDER BY v.uploaded_at DESC NULLS LAST, b.id DESC
     </select>
+    <!-- 查询材料批次当前使用的类型名称。 -->
     <select id="batchMaterialType" resultType="string">
         SELECT material_type FROM digital_qa_ppt_material_batch WHERE id=#{id}
     </select>
+    <!-- 读取指定材料类型下维护的忽略规则。 -->
     <select id="materialIgnoreRules" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$MaterialIgnoreRule">
         SELECT id, material_type, rule_type, rule_value, rule_scope, enabled
         FROM digital_qa_ppt_material_ignore_rule WHERE material_type=#{materialType} ORDER BY id
     </select>
+    <!-- 保存一条材料类型级的忽略条件。 -->
     <insert id="insertMaterialIgnoreRule">
         INSERT INTO digital_qa_ppt_material_ignore_rule(material_type,rule_type,rule_value,rule_scope,enabled,updated_at)
         VALUES(#{rule.materialType},#{rule.ruleType},#{rule.ruleValue},#{rule.ruleScope},#{rule.enabled},CURRENT_TIMESTAMP)
     </insert>
+    <!-- 清空指定材料类型的忽略规则。 -->
     <delete id="deleteMaterialIgnoreRules">
         DELETE FROM digital_qa_ppt_material_ignore_rule WHERE material_type=#{materialType}
     </delete>
+    <!-- 材料类型改名时迁移对应的忽略规则。 -->
     <update id="renameMaterialIgnoreRules">
         UPDATE digital_qa_ppt_material_ignore_rule SET material_type=#{name}, updated_at=CURRENT_TIMESTAMP
         WHERE material_type=#{previousName}
     </update>
+    <!-- 批量读取指定部门保存的自定义忽略规则。 -->
     <select id="departmentIgnoreRules" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentIgnoreRule">
         SELECT department,rule_type,rule_value,rule_scope,enabled
         FROM digital_qa_ppt_material_ignore_rule WHERE department IN
         <foreach collection="departments" item="department" open="(" separator="," close=")">#{department}</foreach>
         ORDER BY id
     </select>
+    <!-- 查询哪些部门覆盖了材料类型的忽略规则。 -->
     <select id="departmentIgnoreRuleOverrides" resultType="string">
         SELECT DISTINCT department FROM digital_qa_ppt_material_ignore_rule WHERE department IS NOT NULL
     </select>
+    <!-- 读取已启用关键字经办人的部门。 -->
     <select id="keywordHandlerDepartments" resultType="string">
         SELECT name FROM digital_qa_ppt_keyword_config WHERE kind='department-keyword-handlers'
     </select>
+    <!-- 登记部门使用关键字经办人的开关。 -->
     <insert id="enableDepartmentKeywordHandlers">
         INSERT INTO digital_qa_ppt_keyword_config(kind,name,target,updated_at)
         SELECT 'department-keyword-handlers',#{department},#{department},CURRENT_TIMESTAMP
@@ -625,13 +704,16 @@
             SELECT 1 FROM digital_qa_ppt_keyword_config WHERE kind='department-keyword-handlers' AND name=#{department}
         )
     </insert>
+    <!-- 移除该部门的关键字经办人启用配置。 -->
     <delete id="disableDepartmentKeywordHandlers">
         DELETE FROM digital_qa_ppt_keyword_config WHERE kind='department-keyword-handlers' AND name=#{department}
     </delete>
+    <!-- 为部门保存一条自定义忽略条件。 -->
     <insert id="insertDepartmentIgnoreRule">
         INSERT INTO digital_qa_ppt_material_ignore_rule(department,rule_type,rule_value,rule_scope,enabled)
         VALUES(#{rule.department},#{rule.ruleType},#{rule.ruleValue},#{rule.ruleScope},#{rule.enabled})
     </insert>
+    <!-- 清空部门的自定义忽略规则。 -->
     <delete id="deleteDepartmentIgnoreRules">
         DELETE FROM digital_qa_ppt_material_ignore_rule WHERE department=#{department}
     </delete>
@@ -645,9 +727,11 @@
         <if test="target != ''">AND target=#{target}</if>
     </sql>
 
+    <!-- 锁定批次表，串行执行批次名称校验与创建。 -->
     <update id="lockBatchCreation">
         LOCK TABLE digital_qa_ppt_material_batch IN SHARE ROW EXCLUSIVE MODE
     </update>
+    <!-- 检查批次名称是否占用。 -->
     <select id="batchNameExists" resultType="boolean">
         SELECT EXISTS (SELECT 1 FROM digital_qa_ppt_material_batch WHERE TRIM(name) = #{name})
     </select>
@@ -656,7 +740,39 @@
     <insert id="createBatch" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO digital_qa_ppt_material_batch(name,created_by,material_type) VALUES (#{name},#{user},#{materialType})
     </insert>
+    <!-- 记录批次当前使用的材料类型。 -->
     <update id="updateBatchMaterialType">UPDATE digital_qa_ppt_material_batch SET material_type=#{materialType} WHERE id=#{id}</update>
+    <!-- 读取上传时生效的材料类型 ID 和通知选项。 -->
+    <select id="materialNotificationConfig" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$MaterialNotificationConfig">
+        SELECT t.id, t.notification_fields AS fields
+        FROM digital_qa_ppt_material_batch b
+        JOIN digital_qa_ppt_keyword_config t ON t.kind='material-type' AND t.name=b.material_type
+        WHERE b.id=#{batchId}
+    </select>
+    <!-- 按上传时保存的材料类型配置关联通知选项，兼容早期版本。 -->
+    <sql id="versionNotificationSettingsJoin">
+        FROM digital_qa_ppt_material_version v
+        JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        LEFT JOIN digital_qa_ppt_keyword_config t ON t.kind='material-type' AND (
+            t.id=v.notification_material_type_id OR (v.notification_material_type_id IS NULL AND t.name=b.material_type))
+    </sql>
+    <!-- 汇总版本附加信息和收件部门的云文档反馈地址。 -->
+    <select id="versionNotificationContent" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$VersionNotificationContent">
+        SELECT COALESCE(t.notification_fields,0) AS fields, v.notification_news_url AS news_url,
+            v.notification_detail_url AS detail_url, v.notification_contact_image AS contact_image_data_url,
+            d.feedback_url, v.notification_cloud_doc_feedback AS cloud_doc_feedback
+        <include refid="versionNotificationSettingsJoin"/>
+        LEFT JOIN digital_qa_ppt_department_settings d ON d.material_type_id=t.id AND d.department=#{department}
+        WHERE v.id=#{versionId}
+    </select>
+    <!-- 在通知总开关与督办选项启用时读取该部门的督办人和反馈地址。 -->
+    <select id="supervisorReportSettings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SupervisorReportSettings">
+        SELECT d.supervisor_ids, d.feedback_url
+        <include refid="versionNotificationSettingsJoin"/>
+        JOIN digital_qa_ppt_department_settings d ON d.material_type_id=t.id AND d.department=#{department}
+        WHERE v.id=#{versionId} AND COALESCE(t.notification_enabled,TRUE)=TRUE
+          AND (t.notification_fields &amp; 16) = 16
+    </select>
 
     <!-- 查询材料批次列表。 -->
     <select id="batches" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$Batch">
@@ -668,45 +784,56 @@
         SELECT id FROM digital_qa_ppt_material_batch WHERE id=#{id} FOR UPDATE
     </select>
 
+    <!-- 按固定顺序锁定待处理批次的全部材料版本。 -->
     <select id="lockBatchVersions" resultType="long">
         SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id} ORDER BY id FOR UPDATE
     </select>
+    <!-- 按固定顺序锁定待处理批次的全部事项。 -->
     <select id="lockBatchFindings" resultType="long">
         SELECT id FROM digital_qa_ppt_finding WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
         ORDER BY id FOR UPDATE
     </select>
+    <!-- 删除批次内版本的待反馈通知记录。 -->
     <delete id="deleteBatchFeedbackNotices">
         DELETE FROM digital_qa_ppt_feedback_notice
         WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
     </delete>
+    <!-- 删除批次内所有事项的反馈数据。 -->
     <delete id="deleteBatchFindingFeedback">
         DELETE FROM digital_qa_ppt_finding_feedback
         WHERE finding_id IN (SELECT id FROM digital_qa_ppt_finding WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id}))
     </delete>
+    <!-- 删除批次内事项的分派变更记录。 -->
     <delete id="deleteBatchAssignmentChanges">
         DELETE FROM digital_qa_ppt_assignment_change
         WHERE finding_id IN (SELECT id FROM digital_qa_ppt_finding WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id}))
     </delete>
+    <!-- 删除批次内所有版本的材料事项。 -->
     <delete id="deleteBatchFindings">
         DELETE FROM digital_qa_ppt_finding
         WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
     </delete>
+    <!-- 删除批次内所有版本的页面记录。 -->
     <delete id="deleteBatchSlides">
         DELETE FROM digital_qa_ppt_slide
         WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
     </delete>
+    <!-- 删除批次内版本的邮件记录和待发送报告。 -->
     <delete id="deleteBatchMailRecords">
         DELETE FROM digital_qa_ppt_mail_record
         WHERE version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
     </delete>
+    <!-- 删除指向该批次版本的反馈详情链接。 -->
     <delete id="deleteBatchDetailLinks">
         DELETE FROM digital_qa_ppt_detail_link
         WHERE batch_id=#{id}
     </delete>
+    <!-- 在子记录清理完成后删除该批次的材料版本。 -->
     <delete id="deleteBatchVersions">
         DELETE FROM digital_qa_ppt_material_version
         WHERE batch_id=#{id}
     </delete>
+    <!-- 删除已完成子记录清理的材料批次。 -->
     <delete id="deleteBatch">
         DELETE FROM digital_qa_ppt_material_batch
         WHERE id=#{id}
@@ -719,8 +846,12 @@
 
     <!-- 保存材料版本元数据及原件相对存储路径，并回填版本主键。 -->
     <insert id="createVersion" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
-        INSERT INTO digital_qa_ppt_material_version(batch_id,version_no,version_name,file_name,file_path,file_sha256,uploaded_by,uploaded_at)
-        VALUES (#{batch},#{number},#{name},#{file},#{path},#{hash},#{user},#{uploadedAt})
+        INSERT INTO digital_qa_ppt_material_version(batch_id,version_no,version_name,file_name,file_path,file_sha256,uploaded_by,uploaded_at,
+            notification_material_type_id,notification_news_url,notification_detail_url,notification_contact_image,
+            notification_cloud_doc_feedback)
+        VALUES (#{batch},#{number},#{name},#{file},#{path},#{hash},#{user},#{uploadedAt},#{notificationTypeId,jdbcType=BIGINT},
+            #{newsUrl,jdbcType=VARCHAR},#{detailUrl,jdbcType=VARCHAR},#{contactImageDataUrl,jdbcType=VARCHAR},
+            #{cloudDocFeedback,jdbcType=BOOLEAN})
     </insert>
 
     <!-- 按版本号倒序查询批次中的材料版本。 -->
@@ -970,6 +1101,7 @@
         AND c.previous_department=c.department
     </sql>
 
+    <!-- 读取可供新版继承的旧版经办人和分派来源。 -->
     <select id="handlerCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$HandlerCarrySource">
         <include refid="inheritFindingPairs"/>
         SELECT f.id AS finding_id,p.id AS source_finding_id,
@@ -1006,6 +1138,7 @@
         ORDER BY c.id LIMIT 1
     </select>
 
+    <!-- 保存该事项人工调整后的经办人覆盖。 -->
     <update id="saveHandlerOverride">
         UPDATE digital_qa_ppt_finding SET handler_override=#{state,jdbcType=VARCHAR} WHERE id=#{id}
     </update>
@@ -1033,6 +1166,7 @@
         WHERE f.id=#{id} AND f.status &lt;&gt; 'DELETED' ORDER BY r.id DESC LIMIT 1
     </select>
 
+    <!-- 读取结果报告需要的事项反馈内容。 -->
     <select id="resultFeedback" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ResultFeedback">
         SELECT f.id AS finding_id,r.judgement,r.explanation,r.handler_feedback
         FROM digital_qa_ppt_finding f
@@ -1071,6 +1205,7 @@
         UPDATE digital_qa_ppt_finding_feedback SET handler_feedback=#{layout} WHERE id=#{id}
     </update>
 
+    <!-- 读取指定反馈位置的全部历史修订。 -->
     <select id="feedbackRevisions" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackRevision">
         SELECT r.id,r.assignment_revision,r.judgement,r.explanation,r.user_id,r.created_at,
                change.previous_department AS department,
@@ -1091,6 +1226,7 @@
         WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id=#{version} FOR UPDATE OF f
     </select>
 
+    <!-- 按配置顺序读取事项经办人。 -->
     <select id="assignmentHandlers" resultType="string">
         SELECT user_id FROM digital_qa_ppt_finding_recipient WHERE finding_id=#{id} ORDER BY user_id
     </select>
@@ -1120,6 +1256,7 @@
         <foreach collection="handlers" item="handler" open="(" close=")" separator=",">#{handler}</foreach>
     </delete>
 
+    <!-- 清空旧经办人，为写入新的分派名单做准备。 -->
     <delete id="deleteAssignmentHandlers">
         DELETE FROM digital_qa_ppt_finding_handler WHERE finding_id=#{id}
     </delete>
@@ -1131,6 +1268,7 @@
         WHERE id=#{id}
     </update>
 
+    <!-- 更新事项的责任部门和归属状态。 -->
     <update id="updateFindingAssignment">
         UPDATE digital_qa_ppt_finding
         SET feedback_department=#{department},auto_departments=#{departments},assignment_revision=#{revision},
@@ -1138,12 +1276,14 @@
         WHERE id=#{id}
     </update>
 
+    <!-- 记录调整事项归属和经办人的历史。 -->
     <insert id="recordAssignmentChange">
         INSERT INTO digital_qa_ppt_assignment_change
             (finding_id,assignment_revision,previous_department,department,previous_handlers,handlers,changed_by)
         VALUES (#{id},#{revision},#{previousDepartment,jdbcType=VARCHAR},#{department},#{previousHandlers},#{handlers},#{user})
     </insert>
 
+    <!-- 检查同版本、同页的指定部门是否已存在其他有效事项。 -->
     <select id="assignmentExists" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
@@ -1200,6 +1340,7 @@
         SELECT batch_id FROM digital_qa_ppt_material_version WHERE id=#{id}
     </select>
 
+    <!-- 读取版本内各事项的经办人，用于汇总和报告。 -->
     <select id="resultHandlers" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ResultHandler">
         SELECT r.finding_id, r.user_id
         FROM digital_qa_ppt_finding_recipient r
@@ -1227,14 +1368,17 @@
         WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
     </sql>
 
+    <!-- 按识别顺序读取版本中有效的材料事项。 -->
     <select id="findings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingRow">
         <include refid="versionFindings"/> ORDER BY f.sequence_no
     </select>
 
+    <!-- 限定到指定页面后读取有效的材料事项。 -->
     <select id="findingsOnPage" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingRow">
         <include refid="versionFindings"/> AND s.page_no=#{page}
     </select>
 
+    <!-- 读取有效事项的部门和反馈状态，用于按部门汇总。 -->
     <select id="findingDepartmentStatuses" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FindingDepartmentStatus">
         SELECT auto_departments AS departments, status FROM digital_qa_ppt_finding
         WHERE version_id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
@@ -1245,6 +1389,7 @@
         SELECT id,page_no,title,image_path,render_status,recognition_type FROM digital_qa_ppt_slide WHERE version_id=#{id} AND page_no=#{page}
     </select>
 
+    <!-- 从事项主键定位所属的材料版本。 -->
     <select id="findingVersionId" resultType="long">
         SELECT version_id FROM digital_qa_ppt_finding WHERE id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
     </select>
@@ -1275,13 +1420,17 @@
         SELECT id,name,target,upper_limit_ratio,first_row,last_row,created_at,updated_at FROM digital_qa_ppt_keyword_config WHERE kind='scope' AND material_type_id=#{typeId}
     </select>
 
+    <!-- 读取指定标题下的匹配与扫描规则。 -->
     <select id="scanRules" resultType="com.agentscopea2a.v2.pptanomaly.PptScanRule">
         SELECT title,name,keywords,mode,upper_limit_ratio,first_row,last_row FROM digital_qa_ppt_scan_rule WHERE material_type_id=#{typeId} ORDER BY title,name
     </select>
+    <!-- 删除指定标题的旧扫描规则。 -->
     <delete id="deleteScanRules">DELETE FROM digital_qa_ppt_scan_rule WHERE material_type_id=#{typeId} AND title=#{title}</delete>
+    <!-- 保存指定标题下的一条扫描规则。 -->
     <insert id="insertScanRule">
         INSERT INTO digital_qa_ppt_scan_rule(material_type_id,title,name,keywords,mode,upper_limit_ratio,first_row,last_row) VALUES (#{typeId},#{rule.title},#{rule.name},#{rule.keywords},#{rule.mode},#{rule.upperLimitRatio},#{rule.firstRow},#{rule.lastRow})
     </insert>
+    <!-- 标题改名时同步移动匹配扫描规则。 -->
     <update id="renameScanRules">UPDATE digital_qa_ppt_scan_rule SET title=#{title} WHERE material_type_id=#{typeId} AND title=#{original}</update>
 
     <!-- 保存解析页面，兼容更新历史跳过页面的提取结果。 -->
@@ -1304,6 +1453,7 @@
     <select id="lockVersion" resultType="string">
         SELECT status FROM digital_qa_ppt_material_version WHERE id=#{id} FOR UPDATE
     </select>
+    <!-- 读取版本当前的上传、确认或识别状态。 -->
     <select id="versionStatus" resultType="string">
         SELECT status FROM digital_qa_ppt_material_version WHERE id=#{id}
     </select>
@@ -1319,12 +1469,12 @@
 
     <!-- 重识别沿用原版本已确定的扫描范围和页面提取文本。 -->
     <select id="reRecognitionSlides" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisSlide">
-        SELECT s.id,s.title,s.extracted_json,s.assigned_section AS section,CAST(NULL AS VARCHAR) AS default_owner,s.page_no
+        SELECT s.id,s.title,s.extracted_json,s.assigned_section AS section,CAST(NULL AS VARCHAR) AS default_owner,s.page_no,s.chapter_number
         FROM digital_qa_ppt_slide s
         WHERE s.version_id=#{id} AND NOT s.assignment_skipped
           AND COALESCE(s.recognition_type,'FULL') NOT IN ('SKIP','OUT_OF_SCOPE','NO_SCAN','RULE_CONFLICT')
           <!-- 旧页面缺少板块时可借原自动事项确认扫描范围，人工补录不扩大范围。 -->
-          AND (s.assigned_section IS NOT NULL OR EXISTS (
+          AND (s.department_routed OR s.assigned_section IS NOT NULL OR EXISTS (
               SELECT 1 FROM digital_qa_ppt_finding f WHERE f.slide_id=s.id AND f.content_fingerprint NOT LIKE 'manual:%'
           ))
         ORDER BY s.page_no
@@ -1347,7 +1497,7 @@
                f.recognition_revision,
                <!-- 初始分派无来源部门且修订号为零，兼容缺少人工指纹的历史新增事项。 -->
                <include refid="manualFindingCreation"/> AS manual_creation,
-               f.recognized_keywords,f.handler_override
+               f.recognized_keywords,f.handler_override,f.chapter AS section
         FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
         WHERE f.version_id=#{id}
         ORDER BY s.page_no,f.id
@@ -1379,6 +1529,11 @@
         WHERE id=#{id}
     </update>
 
+    <!-- 写入重新识别后的事项板块。 -->
+    <update id="updateRecognizedFindingSection">
+        UPDATE digital_qa_ppt_finding SET chapter=#{section,jdbcType=VARCHAR} WHERE id=#{id}
+    </update>
+
     <!-- 统计指定版本的识别事项数量。 -->
     <select id="findingCount" resultType="int">
         SELECT COUNT(*) FROM digital_qa_ppt_finding WHERE version_id=#{id} AND status NOT IN ('DELETED','NOT_MATCHED')
@@ -1392,14 +1547,15 @@
     <!-- 读取参与识别的页面文本、板块和默认联系人。 -->
     <sql id="slideInRecognitionScope">
         COALESCE(s.recognition_type,'FULL') NOT IN ('SKIP','OUT_OF_SCOPE','NO_SCAN','RULE_CONFLICT')
-        AND (s.assigned_section IS NOT NULL
+        AND (s.department_routed OR s.assigned_section IS NOT NULL
              OR EXISTS (SELECT 1 FROM digital_qa_ppt_keyword_config c WHERE c.kind='scope'
                         AND c.material_type_id=<include refid="versionTypeId"><property name="version" value="s.version_id"/></include>
                         AND c.name IN (s.title, trim(regexp_replace(s.title, <include refid="titlePrefix"/>, '')))))
     </sql>
 
+    <!-- 读取参与材料分析的页面正文、板块及归属信息。 -->
     <select id="analysisSlides" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisSlide">
-        SELECT s.id,s.title,s.extracted_json,s.assigned_section AS section,contact.target AS default_owner,s.page_no
+        SELECT s.id,s.title,s.extracted_json,s.assigned_section AS section,contact.target AS default_owner,s.page_no,s.chapter_number
         FROM digital_qa_ppt_slide s
         LEFT JOIN digital_qa_ppt_keyword_config contact ON contact.kind='contact' AND contact.name=s.assigned_section
             AND contact.material_type_id=<include refid="versionTypeId"><property name="version" value="s.version_id"/></include>
@@ -1411,11 +1567,19 @@
     <select id="pageAssignments" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$PageAssignment">
         SELECT s.page_no AS page,s.title,s.assigned_section AS section,
                (s.assignment_skipped OR NOT (<include refid="slideInRecognitionScope"/>)) AS skipped,
-               COALESCE(s.recognition_type,'FULL') AS mode, s.assignment_skipped AS excluded
+               COALESCE(s.recognition_type,'FULL') AS mode, s.assignment_skipped AS excluded, s.department_routed
         FROM digital_qa_ppt_slide s
         WHERE s.version_id=#{id} ORDER BY s.page_no
     </select>
 
+    <!-- 写入页面的章节编号和是否已按部门归属的标记。 -->
+    <update id="saveSlideRouting">
+        UPDATE digital_qa_ppt_slide
+        SET chapter_number=#{chapter,jdbcType=INTEGER}, department_routed=#{routed}
+        WHERE version_id=#{id} AND page_no=#{page}
+    </update>
+
+    <!-- 保存页面采用的识别方式和对应规则参数。 -->
     <update id="updatePageRecognition">
         UPDATE digital_qa_ppt_slide SET title=#{title}, extracted_json=#{texts}, recognition_type=#{mode}
         WHERE version_id=#{id} AND page_no=#{page}
@@ -1497,6 +1661,68 @@
         SELECT name,target AS owner FROM digital_qa_ppt_keyword_config WHERE kind='contact' AND material_type_id=#{typeId}
     </select>
 
+    <!-- 读取板块的章节序号映射，章节归属模式按 sort_no 归属页面板块。 -->
+    <select id="boardSections" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$BoardSection">
+        SELECT name,sort_no FROM digital_qa_ppt_keyword_config
+        WHERE kind='board' AND material_type_id=#{typeId} ORDER BY id
+    </select>
+
+    <!-- 锁定材料类型下全部板块行，保证章节序号唯一性校验与写入串行执行。 -->
+    <select id="lockBoardSections" resultType="long">
+        SELECT id FROM digital_qa_ppt_keyword_config
+        WHERE kind='board' AND material_type_id=#{typeId} ORDER BY id FOR UPDATE
+    </select>
+
+    <!-- 按章节序号取板块名，未配置序号或序号超出板块总数时返回空。 -->
+    <select id="boardSectionBySortNo" resultType="string">
+        SELECT name FROM digital_qa_ppt_keyword_config
+        WHERE kind='board' AND material_type_id=#{typeId} AND sort_no=#{sortNo}
+        ORDER BY id LIMIT 1
+    </select>
+
+    <!-- 读取全部材料类型的板块归属模式，NULL 视为标题预设。 -->
+    <select id="materialTypeSectionModes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$MaterialTypeMode">
+        SELECT id,name,section_mode,notification_fields FROM digital_qa_ppt_keyword_config
+        WHERE kind='material-type' ORDER BY id
+    </select>
+
+    <!-- 读取材料类型的通知选项位掩码。 -->
+    <select id="materialTypeNotificationFields" resultType="int">
+        SELECT notification_fields FROM digital_qa_ppt_keyword_config WHERE kind='material-type' AND id=#{id}
+    </select>
+
+    <!-- 保存材料类型的通知选项位掩码。 -->
+    <update id="updateMaterialTypeNotificationFields">
+        UPDATE digital_qa_ppt_keyword_config SET notification_fields=#{fields}
+        WHERE kind='material-type' AND id=#{id}
+    </update>
+
+    <!-- 读取材料类型的默认板块归属方式。 -->
+    <select id="materialTypeSectionMode" resultType="string">
+        SELECT section_mode FROM digital_qa_ppt_keyword_config
+        WHERE kind='material-type' AND id=#{typeId}
+    </select>
+
+    <!-- 保存材料类型的板块归属模式，标题预设固定写回 NULL，存量类型零回填。 -->
+    <update id="updateMaterialTypeSectionMode">
+        UPDATE digital_qa_ppt_keyword_config
+        SET section_mode=#{sectionMode},updated_at=CURRENT_TIMESTAMP
+        WHERE kind='material-type' AND id=#{id}
+    </update>
+
+    <!-- 保存板块的章节序号，标题预设模式下清空，避免模式切换后遗留旧序号。 -->
+    <update id="updateBoardSortNo">
+        UPDATE digital_qa_ppt_keyword_config
+        SET sort_no=#{sortNo},updated_at=CURRENT_TIMESTAMP
+        WHERE kind='board' AND material_type_id=#{typeId} AND name=#{name}
+    </update>
+
+    <!-- 固化单页解析得到的章节归属板块。 -->
+    <update id="updateSlideSection">
+        UPDATE digital_qa_ppt_slide SET assigned_section=#{section}
+        WHERE version_id=#{id} AND page_no=#{page}
+    </update>
+
     <!-- 按板块和联系人统计当前版本的导入分派结果。 -->
     <select id="importOwners" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$SectionWork">
         SELECT assigned_section AS section,assigned_owner AS owner_user_id,COUNT(*) AS total
@@ -1509,6 +1735,7 @@
         SELECT name,target FROM digital_qa_ppt_keyword_config WHERE kind='department' ORDER BY id
     </select>
 
+    <!-- 列出指定材料类型下配置过关键字的部门。 -->
     <select id="keywordDepartmentsForMaterialType" resultType="string">
         SELECT DISTINCT c.target
         FROM digital_qa_ppt_department_keyword_handler r
@@ -1517,6 +1744,7 @@
         WHERE t.name = #{materialType}
     </select>
 
+    <!-- 读取材料分析所需的部门关键字配置。 -->
     <select id="analysisDepartmentKeywords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentKeywordHandler">
         SELECT c.id AS config_id, c.name AS keyword, c.target AS department, h.user_id
         FROM digital_qa_ppt_material_version v
@@ -1536,6 +1764,42 @@
         ORDER BY c.id, h.user_id
     </select>
 
+    <!-- 读取可用于部门自动归属的关键字。 -->
+    <select id="routingKeywords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentMapping">
+        SELECT DISTINCT c.name AS keyword,c.target AS department
+        FROM digital_qa_ppt_keyword_config c
+        JOIN digital_qa_ppt_department_keyword_handler r ON r.config_id=c.id AND r.material_type_id=#{typeId}
+        WHERE c.kind='department'
+    </select>
+
+    <!-- 读取指定材料类型与部门的归属覆盖规则。 -->
+    <select id="departmentRouting" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentRoutingRow">
+        SELECT department,section_mode,handler_source,preset_handlers,board_handlers
+        FROM digital_qa_ppt_department_routing WHERE material_type_id=#{typeId}
+    </select>
+
+    <!-- 列出参与部门归属设置的正式板块。 -->
+    <select id="routingBoards" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$RoutingBoard">
+        SELECT id,name,sort_no FROM digital_qa_ppt_keyword_config
+        WHERE kind='board' AND material_type_id=#{typeId}
+        ORDER BY name
+    </select>
+
+    <!-- 新增或更新部门对材料归属与经办分派的覆盖设置。 -->
+    <insert id="saveDepartmentRouting">
+        INSERT INTO digital_qa_ppt_department_routing
+            (material_type_id,department,section_mode,handler_source,preset_handlers,board_handlers)
+        VALUES (#{typeId},#{rule.department},#{rule.sectionMode},#{rule.handlerSource},#{rule.presetHandlers},#{rule.boardHandlers})
+        ON DUPLICATE KEY UPDATE section_mode=#{rule.sectionMode},handler_source=#{rule.handlerSource},
+            preset_handlers=#{rule.presetHandlers},board_handlers=#{rule.boardHandlers}
+    </insert>
+
+    <!-- 删除部门归属覆盖，恢复材料类型的默认规则。 -->
+    <delete id="deleteDepartmentRouting">
+        DELETE FROM digital_qa_ppt_department_routing WHERE material_type_id=#{typeId} AND department=#{department}
+    </delete>
+
+    <!-- 读取部门关键字关联的材料类型。 -->
     <select id="departmentKeywordMaterialTypes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentKeywordMaterialType">
         SELECT r.config_id, t.name
         FROM digital_qa_ppt_department_keyword_handler r
@@ -1545,10 +1809,12 @@
         ORDER BY r.config_id, t.name
     </select>
 
+    <!-- 解除部门关键字已有的材料类型关联。 -->
     <delete id="deleteDepartmentKeywordMaterialTypes">
         DELETE FROM digital_qa_ppt_department_keyword_handler WHERE config_id = #{id} AND material_type_id IS NOT NULL
     </delete>
 
+    <!-- 保存部门关键字与材料类型的关联。 -->
     <insert id="insertDepartmentKeywordMaterialTypes">
         INSERT INTO digital_qa_ppt_department_keyword_handler(config_id, material_type_id)
         SELECT #{configId}, t.id
@@ -1557,11 +1823,13 @@
         ) AS t(id)
     </insert>
 
+    <!-- 创建部门关键字配置并回填主键。 -->
     <insert id="createDepartmentKeyword" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
         INSERT INTO digital_qa_ppt_keyword_config(kind,name,target,updated_at,material_type_id)
         VALUES ('department',#{name},#{target},CURRENT_TIMESTAMP,NULL)
     </insert>
 
+    <!-- 检查同部门关键字在目标材料类型间是否冲突。 -->
     <select id="hasOverlappingDepartmentKeyword" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_keyword_config c
@@ -1573,12 +1841,14 @@
         )
     </select>
 
+    <!-- 判断材料类型是否仍被部门关键字引用。 -->
     <select id="hasDepartmentKeywordsForMaterialType" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_department_keyword_handler WHERE material_type_id = #{id}
         )
     </select>
 
+    <!-- 按配置顺序读取关键字经办人。 -->
     <select id="departmentKeywordHandlers" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DepartmentKeywordHandler">
         SELECT c.id AS config_id, c.name AS keyword, c.target AS department, h.user_id
         FROM digital_qa_ppt_department_keyword_handler h
@@ -1591,10 +1861,12 @@
         ORDER BY c.id, h.user_id
     </select>
 
+    <!-- 清除部门关键字关联的经办人。 -->
     <delete id="deleteDepartmentKeywordHandlers">
         DELETE FROM digital_qa_ppt_department_keyword_handler WHERE config_id = #{id} AND user_id IS NOT NULL
     </delete>
 
+    <!-- 按选中的顺序批量写入关键字经办人。 -->
     <insert id="insertDepartmentKeywordHandlers">
         INSERT INTO digital_qa_ppt_department_keyword_handler(config_id, user_id)
         SELECT #{configId}, people.user_id
@@ -1665,7 +1937,7 @@
     <!-- 按识别出的部门创建事项并记录内容指纹及反馈状态。 -->
     <insert id="createDepartmentFinding">
         INSERT INTO digital_qa_ppt_finding(version_id,slide_id,sequence_no,title,chapter,source_text,anomaly_keyword,recognized_keywords,auto_departments,status,content_fingerprint,feedback_department)
-        VALUES (#{version},#{slide},#{sequence},#{title},#{section},
+        VALUES (#{version},#{slide},#{sequence},#{title},#{section,jdbcType=VARCHAR},
             CASE WHEN LENGTH(#{text,jdbcType=VARCHAR}) > 0 THEN #{text,jdbcType=VARCHAR} ELSE ' ' END,
             #{keyword},#{keywords},#{departments},#{status},#{fingerprint},#{department})
     </insert>
@@ -1727,6 +1999,7 @@
     <update id="markImportConfirmed">
         UPDATE digital_qa_ppt_material_version SET status='IMPORT_CONFIRMED' WHERE id=#{id}
     </update>
+    <!-- 发布材料版本并记录识别完成时间。 -->
     <update id="markAnalyzed">
         UPDATE digital_qa_ppt_material_version SET status='ANALYZED' WHERE id=#{id}
     </update>
@@ -1766,6 +2039,7 @@
         SELECT id,name,target,upper_limit_ratio,first_row,last_row,created_at,updated_at <include refid="configFilter"/> ORDER BY updated_at DESC NULLS LAST,id DESC LIMIT #{size} OFFSET #{offset}
     </select>
 
+    <!-- 按选中的材料类型筛选与该类型有关联的部门关键字。 -->
     <sql id="departmentConfigMaterialType">
         <if test="materialType != null and materialType.length() > 0">
             AND EXISTS (
@@ -1776,10 +2050,12 @@
         </if>
     </sql>
 
+    <!-- 统计当前筛选条件下的配置记录。 -->
     <select id="filteredConfigCount" resultType="long">
         SELECT COUNT(*) <include refid="configFilter"/> <include refid="departmentConfigMaterialType"/>
     </select>
 
+    <!-- 按类别、筛选条件和分页参数读取配置。 -->
     <select id="filteredConfigs" resultType="com.agentscopea2a.v2.pptanomaly.PptKeywordConfigController$Entry">
         SELECT id,name,target,upper_limit_ratio,first_row,last_row,created_at,updated_at
         <include refid="configFilter"/> <include refid="departmentConfigMaterialType"/>
@@ -1792,10 +2068,12 @@
         FROM digital_qa_ppt_keyword_config WHERE kind=#{kind} AND material_type_id=#{typeId}
         ORDER BY id
     </select>
+    <!-- 在材料类型作用域内新增配置项。 -->
     <insert id="createScopedConfig">
         INSERT INTO digital_qa_ppt_keyword_config(kind,name,target,upper_limit_ratio,first_row,last_row,material_type_id)
         VALUES (#{kind},#{entry.name},#{entry.target},#{entry.upperLimitRatio},#{entry.firstRow},#{entry.lastRow},#{typeId})
     </insert>
+    <!-- 解析版本所在批次的材料类型 ID，兼容未分类批次。 -->
     <sql id="versionTypeId">
         COALESCE((
             SELECT t.id FROM digital_qa_ppt_material_version v
@@ -1804,31 +2082,41 @@
             WHERE v.id=${version}
         ),0)
     </sql>
+    <!-- 读取各材料类型与部门组合的独立配置。 -->
     <select id="scopedDepartmentSettings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ScopedDepartmentSettings">
-        SELECT t.name AS material_type,d.department,d.supervisor_ids,d.custom_rules,d.ignore_rules,d.keyword_handlers
+        SELECT t.name AS material_type,d.department,d.supervisor_ids,d.custom_rules,d.ignore_rules,d.keyword_handlers,
+            d.feedback_url
         FROM digital_qa_ppt_department_settings d
         JOIN digital_qa_ppt_keyword_config t ON t.id=d.material_type_id
         <if test="typeId != null">WHERE d.material_type_id=#{typeId}</if>
         ORDER BY t.name,d.department
     </select>
+    <!-- 按版本对应的材料类型读取该部门的组织督办人。 -->
     <select id="scopedSupervisorIds" resultType="string">
         SELECT supervisor_ids FROM digital_qa_ppt_department_settings
         WHERE department=#{department}
           AND material_type_id=<include refid="versionTypeId"><property name="version" value="#{versionId}"/></include>
     </select>
+    <!-- 保存部门的督办人、忽略规则和可选反馈地址。 -->
     <insert id="saveScopedDepartmentSettings">
         INSERT INTO digital_qa_ppt_department_settings
-            (material_type_id,department,supervisor_ids,custom_rules,ignore_rules,keyword_handlers)
-        VALUES (#{typeId},#{settings.department},#{settings.supervisorIds},#{settings.customRules},#{settings.ignoreRules},#{settings.keywordHandlers})
-        ON DUPLICATE KEY UPDATE supervisor_ids=#{settings.supervisorIds},custom_rules=#{settings.customRules},ignore_rules=#{settings.ignoreRules}
+            (material_type_id,department,supervisor_ids,custom_rules,ignore_rules,keyword_handlers,feedback_url)
+        VALUES (#{typeId},#{settings.department},#{settings.supervisorIds},#{settings.customRules},#{settings.ignoreRules},
+            #{settings.keywordHandlers},#{settings.feedbackUrl,jdbcType=VARCHAR})
+        ON DUPLICATE KEY UPDATE supervisor_ids=#{settings.supervisorIds},custom_rules=#{settings.customRules},
+            ignore_rules=#{settings.ignoreRules}
+        <if test="updateFeedbackUrl">, feedback_url=#{settings.feedbackUrl,jdbcType=VARCHAR}</if>
     </insert>
+    <!-- 更新指定材料类型与部门的关键字经办人开关。 -->
     <update id="switchScopedDepartmentKeywordHandlers">
         UPDATE digital_qa_ppt_department_settings SET keyword_handlers=#{enabled}
         WHERE material_type_id=#{typeId} AND department=#{department}
     </update>
+    <!-- 删除指定材料类型与部门的独立配置。 -->
     <delete id="deleteScopedDepartmentSettings">
         DELETE FROM digital_qa_ppt_department_settings WHERE material_type_id=#{typeId} AND department=#{department}
     </delete>
+    <!-- 检查材料类型是否仍有关联的部门配置。 -->
     <select id="hasScopedMaterialSettings" resultType="boolean">
         SELECT EXISTS (SELECT 1 FROM digital_qa_ppt_keyword_config WHERE material_type_id=#{id})
             OR EXISTS (SELECT 1 FROM digital_qa_ppt_report_notification WHERE material_type_id=#{id})
@@ -1837,6 +2125,7 @@
             OR EXISTS (SELECT 1 FROM digital_qa_ppt_title_handler WHERE material_type_id=#{id})
             OR EXISTS (SELECT 1 FROM digital_qa_ppt_title_detail_link WHERE material_type_id=#{id})
     </select>
+    <!-- 检查是否仍存在尚未分类的历史批次。 -->
     <select id="hasUntypedMaterialBatches" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_batch b
@@ -1845,10 +2134,12 @@
             )
         )
     </select>
+    <!-- 读取指定版本所属材料类型的配置 ID。 -->
     <select id="versionMaterialTypeId" resultType="long">
         SELECT <include refid="versionTypeId"><property name="version" value="#{id}"/></include>
     </select>
 
+    <!-- 列出指定材料类型范围内已配置的板块名称。 -->
     <select id="sections" resultType="string">
         SELECT target FROM digital_qa_ppt_keyword_config WHERE material_type_id=#{typeId} AND kind='section'
         UNION
@@ -1919,6 +2210,7 @@
           AND material_type_id = <include refid="versionTypeId"><property name="version" value="#{versionId,jdbcType=BIGINT}"/></include>
     </select>
 
+    <!-- 删除指定作用域下的报告收件人配置。 -->
     <delete id="deleteReportRecipients">
         DELETE FROM digital_qa_ppt_report_notification WHERE department=#{department} AND material_type_id=#{materialTypeId}
     </delete>

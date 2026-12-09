@@ -67,6 +67,7 @@ final class PptHandlerInheritance {
         }
     }
 
+    /** 确定事项从预设分派或上一版本继承的经办人。 */
     private Map<Long, List<String>> handlers(long versionId, Set<Long> findingIds) {
         var handlers = new HashMap<Long, List<String>>();
         for (var row : persistence.visibleFindingHandlers(versionId, findingIds)) {
@@ -94,6 +95,7 @@ final class PptHandlerInheritance {
         }
     }
 
+    /** 解析事项的人工经办人覆盖配置。 */
     private HandlerOverride readOverride(String value) {
         if (value == null) return null;
         try {
@@ -103,6 +105,7 @@ final class PptHandlerInheritance {
         }
     }
 
+    /** 解析持久化的经办人认证号列表。 */
     private List<String> readList(String value) {
         if (value == null) return List.of();
         try {
@@ -112,6 +115,7 @@ final class PptHandlerInheritance {
         }
     }
 
+    /** 将分派快照编码为数据库可保存的格式。 */
     private String encode(HandlerOverride value) {
         try {
             return mapper.writeValueAsString(value);

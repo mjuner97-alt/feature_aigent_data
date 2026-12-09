@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 维护各部门的报告通知主送与抄送设置。 */
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { deletePptReportRecipients, listPptReportConfigurations, listPptReportDepartments, pptConfigErrorMessage, savePptReportRecipients, searchPptReportPeople,
@@ -32,10 +33,12 @@ const saving = ref(false);
 const error = ref('');
 const saveError = ref('');
 const groups = { to: '默认收件人', cc: '默认抄送人' } as const;
+/** 将报告收件人认证号与显示名称对应起来。 */
 function recipientPeople(row: PptReportConfiguration, group: keyof typeof groups) {
   return row.recipients[group].map(userId => ({ userId, name: row.recipients.names[userId] || userId }));
 }
 
+/** 读取当前筛选条件下的列表数据。 */
 async function load() {
   loading.value = true;
   error.value = '';
@@ -52,6 +55,7 @@ async function load() {
   }
 }
 
+/** 载入选中记录后打开编辑弹窗。 */
 function edit(row: PptReportConfiguration) {
   editingRow.value = row;
   editedTypes.value = [...configuredTypes(row)];
@@ -59,12 +63,14 @@ function edit(row: PptReportConfiguration) {
   editing.value = true;
 }
 
+/** 初始化新增报告通知配置表单。 */
 function add() {
   newTypes.value = materialType.value ? [materialType.value] : [];
   newDepartment.value = departments.value.some(row => row.editable && row.name === department.value) ? department.value : '';
   adding.value = true;
 }
 
+/** 为指定的材料类型与部门创建新的维护草稿。 */
 function editNew() {
   if (!newTypes.value.length || !departments.value.some(row => row.editable && row.name === newDepartment.value)) return;
   const existing = rows.value.find(row => row.department === newDepartment.value
@@ -81,6 +87,7 @@ function editNew() {
   });
 }
 
+/** 提交表单内容并在成功后通知父页面。 */
 async function save(value: PptReportRecipients) {
   const row = editingRow.value;
   if (!row?.editable || saving.value) return;
@@ -102,6 +109,7 @@ async function save(value: PptReportRecipients) {
   }
 }
 
+/** 确认后删除选中的配置。 */
 async function remove(row: PptReportConfiguration) {
   if (!row.materialType || !row.editable) return;
   try {
@@ -117,6 +125,7 @@ async function remove(row: PptReportConfiguration) {
   }
 }
 
+/** 按输入查询可选人员并更新选择列表。 */
 function searchPeople(keyword: string) {
   return editingRow.value ? searchPptReportPeople(editingRow.value.department, keyword) : Promise.resolve([]);
 }
