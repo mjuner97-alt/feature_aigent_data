@@ -29,9 +29,10 @@ final class PptImportSnapshotWriter {
     int save(long versionId, Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
              Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
              Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
-             Map<String, List<String>> sectionContacts, PptDepartmentRouting routing) {
+             Map<String, List<String>> sectionContacts, PptDepartmentRouting routing,
+             Map<String, Map<String, List<String>>> versionBoardHandlers) {
         var findings = recognize(persistence.analysisSlides(versionId), confirmedHandlers, keywordHandlers,
-                ignoredPagesByDepartment, chapterSectionMode, sectionContacts, routing);
+                ignoredPagesByDepartment, chapterSectionMode, sectionContacts, routing, versionBoardHandlers);
         persistence.deleteFindings(versionId);
         int sequence = 0;
         for (var finding : findings) insert(versionId, ++sequence, finding);
@@ -55,6 +56,16 @@ final class PptImportSnapshotWriter {
              Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
              Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
              Map<String, List<String>> sectionContacts, PptDepartmentRouting routing) {
+        return recognize(slides, confirmedHandlers, keywordHandlers, ignoredPagesByDepartment, chapterSectionMode,
+                sectionContacts, routing, Map.of());
+    }
+
+    List<RecognizedFinding> recognize(List<PptAnomalyMapper.AnalysisSlide> slides,
+             Map<String, List<PptAnomalyService.DirectoryPerson>> confirmedHandlers,
+             Map<PptAnomalyMapper.DepartmentMapping, List<String>> keywordHandlers,
+             Map<String, Set<Integer>> ignoredPagesByDepartment, boolean chapterSectionMode,
+             Map<String, List<String>> sectionContacts, PptDepartmentRouting routing,
+             Map<String, Map<String, List<String>>> versionBoardHandlers) {
         var departmentMappings = keywordHandlers.keySet().stream()
                 .filter(mapping -> mapping.keyword() != null && !mapping.keyword().isBlank())
                 .sorted(Comparator.comparingInt((PptAnomalyMapper.DepartmentMapping mapping) -> mapping.keyword().length())
@@ -84,8 +95,9 @@ final class PptImportSnapshotWriter {
             for (var entry : matchesByDepartment.entrySet()) {
                 String department = entry.getKey();
                 var policy = routing.policy(department);
-                String section = policy == null ? (slide.section() == null ? slide.title() : slide.section())
-                        : routing.section(policy, slide);
+                String section = policy == null ? (chapterSectionMode || slide.section() != null ? slide.section() : slide.title())
+                        : chapterSectionMode && slide.section() != null && "CHAPTER".equals(policy.sectionMode())
+                            ? slide.section() : routing.section(policy, slide);
                 Match match = entry.getValue();
                 var handlers = match.keywords().stream()
                         .map(keyword -> new PptAnomalyMapper.DepartmentMapping(keyword, department))
@@ -95,8 +107,8 @@ final class PptImportSnapshotWriter {
                     String source = policy == null ? (chapterSectionMode ? "BOARD" : "TITLE") : policy.handlerSource();
                     handlers = switch (source) {
                         case "PRESET" -> policy.presetHandlers();
-                        case "BOARD" -> section == null ? List.of() : (policy == null ? sectionContacts : policy.boardHandlers())
-                                .getOrDefault(section, List.of());
+                        case "BOARD" -> section == null ? List.of()
+                                : boardHandlers(department, section, policy, sectionContacts, versionBoardHandlers);
                         default -> titleHandlers.stream().filter(handler -> handler.depts().contains(department))
                                 .map(PptAnomalyService.DirectoryPerson::userId).distinct().toList();
                     };
@@ -110,6 +122,17 @@ final class PptImportSnapshotWriter {
             }
         }
         return findings;
+    }
+
+    private List<String> boardHandlers(String department, String section, PptDepartmentRouting.Policy policy,
+            Map<String, List<String>> sectionContacts, Map<String, Map<String, List<String>>> versionBoardHandlers) {
+        var added = versionBoardHandlers.getOrDefault(section, Map.of()).getOrDefault(department, List.of());
+        if (policy == null) return added.isEmpty() ? sectionContacts.getOrDefault(section, List.of()) : added;
+        var configured = policy.boardHandlers().getOrDefault(section, List.of());
+        if (added.isEmpty()) return configured;
+        var combined = new LinkedHashSet<>(configured);
+        combined.addAll(added);
+        return List.copyOf(combined);
     }
 
     /** 只有每个命中事项都可按部门配置自动确定归属时，才允许跳过页面级板块确认。 */

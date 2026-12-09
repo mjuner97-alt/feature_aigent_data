@@ -426,7 +426,8 @@ public class PptKeywordConfigController {
     public record DepartmentRoutingEdit(String sectionMode, String handlerSource, List<String> presetHandlers,
                                         Map<String, List<String>> boardHandlers) {}
 
-    public record BoardHandlerPerson(String userId, String name, String department, List<String> personDepartments) {}
+    public record BoardHandlerPerson(String userId, String name, String department, List<String> personDepartments,
+                                     boolean active) {}
     public record BoardHandlerList(String handlerSource, boolean switchesSource, List<BoardHandlerPerson> handlers) {}
     public record BoardHandlerGroup(String department, BoardHandlerList list) {}
     public record BoardHandlerEdit(String userId, boolean add, String handlerSource, boolean switchSource,
@@ -558,7 +559,7 @@ public class PptKeywordConfigController {
         var handlers = context.handlerIds().stream().map(id -> {
             var person = directory.get(id);
             return new BoardHandlerPerson(id, person == null ? id : person.name(), department,
-                    person == null ? List.of() : person.depts());
+                    person == null ? List.of() : person.depts(), person != null);
         }).toList();
         return new BoardHandlerList(context.source(), context.switchesSource(), handlers);
     }

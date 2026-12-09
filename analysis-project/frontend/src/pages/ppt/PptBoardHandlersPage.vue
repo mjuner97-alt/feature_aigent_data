@@ -4,9 +4,10 @@ import { RouterLink, useRoute, useRouter, type HistoryState } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Plus } from '@element-plus/icons-vue';
 import PptPeoplePreview from '../../components/ppt/PptPeoplePreview.vue';
+import PptBoardHandlerReuseDialog from '../../components/ppt/PptBoardHandlerReuseDialog.vue';
 import {
-  listPptBoardHandlerGroups, pptConfigErrorMessage, searchPptPeople, updatePptBoardHandler,
-  type PptBoardHandlerGroup, type PptPerson,
+  listPptBoardHandlerGroups, listPptRoutingBoards, pptConfigErrorMessage, searchPptPeople, updatePptBoardHandler,
+  type PptBoardHandlerGroup, type PptBoardHandlerPeople, type PptPerson,
 } from '../../api/pptAnomaly';
 
 const route = useRoute();
@@ -29,6 +30,10 @@ const searching = ref(false);
 const searchError = ref('');
 const saveError = ref('');
 const selectedPeople = ref<PptPerson[]>([]);
+const reuseOpen = ref(false);
+const reuseDepartment = ref('');
+const reuseBoards = ref<string[]>([]);
+const reuseError = ref('');
 let loadId = 0;
 let searchId = 0;
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -42,6 +47,7 @@ const selectedIds = computed(() => new Set(selectedPeople.value.map(person => pe
 async function loadHandlers() {
   const id = ++loadId;
   addOpen.value = false;
+  reuseOpen.value = false;
   managedDepartment.value = '';
   groups.value = [];
   error.value = '';
@@ -100,6 +106,44 @@ function confirmAdd() {
   return updateHandlers({ userIds: [...selectedIds.value], add: true }, department.value);
 }
 
+async function openReuse(departmentName: string) {
+  if (saving.value || lists.value.get(departmentName)?.handlerSource !== 'BOARD') return;
+  const id = loadId;
+  saving.value = true;
+  try {
+    const boards = await listPptRoutingBoards(materialType.value);
+    if (id !== loadId) return;
+    reuseBoards.value = boards.map(entry => entry.name).filter(name => name !== board.value);
+    if (!reuseBoards.value.length) {
+      ElMessage.info('当前材料类型暂无其他板块');
+      return;
+    }
+    reuseDepartment.value = departmentName;
+    reuseError.value = '';
+    managedDepartment.value = '';
+    reuseOpen.value = true;
+  } catch (cause) {
+    if (id === loadId) ElMessage.error(pptConfigErrorMessage(cause, '板块加载失败'));
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function loadReusePeople(source: string): Promise<PptBoardHandlerPeople> {
+  const targetDepartment = reuseDepartment.value;
+  const sourceGroups = await listPptBoardHandlerGroups(materialType.value, source);
+  const group = sourceGroups.find(item => item.department === targetDepartment && item.list.handlerSource === 'BOARD');
+  const people = group?.list.handlers.filter(person => person.active) ?? [];
+  return people.length ? { [targetDepartment]: people } : {};
+}
+
+async function applyReuse(groups: PptBoardHandlerPeople) {
+  const targetDepartment = reuseDepartment.value;
+  const userIds = (groups[targetDepartment] ?? []).map(person => person.userId);
+  if (!userIds.length) return;
+  if (await updateHandlers({ userIds, add: true }, targetDepartment)) reuseOpen.value = false;
+}
+
 function scheduleSearch() {
   clearSearch();
   if (!keyword.value.trim() || !current.value || !addOpen.value) return;
@@ -138,7 +182,7 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
   if (!list || saving.value) return;
   const id = loadId;
   const scope = { materialType: materialType.value, board: board.value, department: departmentName };
-  const message = change.add ? saveError : error;
+  const message = reuseOpen.value ? reuseError : change.add ? saveError : error;
   saving.value = true;
   message.value = '';
   try {
@@ -158,6 +202,7 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
     if (change.add) addOpen.value = false;
     if (!updated.handlers.length && managedDepartment.value === departmentName) managedDepartment.value = '';
     ElMessage.success(change.add ? '已添加经办人' : '已移除经办人');
+    return true;
   } catch (cause) {
     if (id === loadId) {
       message.value = pptConfigErrorMessage(cause, change.add ? '添加经办人失败' : '移除经办人失败');
@@ -206,6 +251,8 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
               </el-table-column>
             </template>
             <template #detail-actions>
+              <el-button v-if="row.list.handlerSource === 'BOARD'" :disabled="saving"
+                @click="openReuse(row.department)">复用其他板块经办人</el-button>
               <el-button type="primary" :disabled="saving" @click="openAdd(row.department)">添加人员</el-button>
             </template>
           </PptPeoplePreview>
@@ -219,6 +266,9 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
       </el-table-column>
     </el-table>
     <el-empty v-else description="请从板块配置选择一个板块" />
+    <PptBoardHandlerReuseDialog v-if="reuseOpen" v-model="reuseOpen" :boards="reuseBoards" :load-people="loadReusePeople"
+      :existing="{ [reuseDepartment]: lists.get(reuseDepartment)?.handlers ?? [] }" :saving="saving" :error="reuseError"
+      note="所选经办人追加到此板块的默认名单，供后续导入使用。" @apply="applyReuse" />
     <el-dialog v-model="addOpen" title="新增经办人" width="min(600px, 94vw)" destroy-on-close
       :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving">
       <el-form-item label="规则部门">
@@ -228,6 +278,8 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
       </el-form-item>
       <el-alert v-if="current?.handlerSource === 'PRESET'" title="添加到该部门在当前材料类型下的预设经办人名单。"
         type="info" :closable="false" />
+      <el-button v-if="current?.handlerSource === 'BOARD'" link type="primary" :disabled="saving"
+        @click="openReuse(department)">复用其他板块经办人</el-button>
       <form class="person-search" @submit.prevent="search">
         <el-input v-model="keyword" clearable placeholder="输入姓名或 userID，可跨部门搜索" aria-label="搜索经办人"
           :disabled="saving || !current" />
@@ -252,7 +304,7 @@ async function updateHandlers(change: { userIds: string[]; add: true } | { userI
           <template #default="{ row }">
             <span v-if="handlerIds.has(row.userId)">已添加</span>
             <el-checkbox v-else :model-value="selectedIds.has(row.userId)" :aria-label="`选择${row.name}`"
-              :disabled="saving" @change="checked => selectPerson(row, checked === true)" />
+            :disabled="saving" @change="(checked: unknown) => selectPerson(row, checked === true)" />
           </template>
         </el-table-column>
       </el-table>

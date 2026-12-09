@@ -314,6 +314,14 @@ public class PptAnomalyController {
 
     public record FindingHandlersRequest(String expectedDepartment, List<String> expectedHandlers, List<String> handlers) {}
 
+    @GetMapping("/versions/{versionId}/findings/{findingId}/board-handler-sources")
+    public Map<String, List<PptAnomalyService.BoardHandlerSourcePerson>> findingBoardHandlerSources(
+            @PathVariable long versionId, @PathVariable long findingId, @RequestParam String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.findingBoardHandlerSources(versionId, findingId, department, userId);
+    }
+
     /** 仅更新事项经办人，并触发调整通知处理。 */
     @PutMapping("/versions/{versionId}/findings/{findingId}/handlers")
     public Map<String, String> adjustFindingHandlers(@PathVariable long versionId, @PathVariable long findingId,

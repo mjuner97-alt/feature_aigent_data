@@ -2,7 +2,7 @@
 /** 展示板块联系人并处理联系人名单的排版。 */
 import { computed } from 'vue';
 
-const props = defineProps<{ userIds: string; names?: string | null }>();
+const props = withDefaults(defineProps<{ userIds: string; names?: string | null; label?: string }>(), { label: '板块联系人' });
 const contacts = computed(() => {
   const names = props.names?.split('、') ?? [];
   return props.userIds.split(',').map((id, index) => ({
@@ -13,7 +13,7 @@ const contacts = computed(() => {
 </script>
 
 <template>
-  <ul class="board-contact-list" aria-label="板块联系人">
+  <ul class="board-contact-list" :aria-label="label">
     <li v-for="contact in contacts" :key="contact.id" class="board-contact-entry">
       <strong>{{ contact.name || contact.id }}</strong>
       <span v-if="contact.name && contact.name !== contact.id" class="board-contact-id">{{ contact.id }}</span>

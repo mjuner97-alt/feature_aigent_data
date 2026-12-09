@@ -259,12 +259,21 @@ export interface PptDepartmentRoutingSettings {
 export interface PptBoardHandlerList {
   handlerSource: PptDepartmentRoutingSettings['handlerSource'];
   switchesSource: boolean;
-  handlers: (PptPerson & { personDepartments: string[] })[];
+  handlers: (PptPerson & { personDepartments: string[]; active: boolean })[];
 }
 
 export interface PptBoardHandlerGroup {
   department: string;
   list: PptBoardHandlerList;
+}
+
+export type PptBoardHandlerPeople = Record<string, PptPerson[]>;
+
+export async function findingBoardHandlerSources(versionId: number, findingId: number, department: string) {
+  const query = new URLSearchParams({ department });
+  return parse<Record<string, PptPerson[]>>(await fetch(
+    `${base}/versions/${versionId}/findings/${findingId}/board-handler-sources?${query}`,
+    { headers: headers(), cache: 'no-store' }), '板块经办人加载失败');
 }
 
 const boardHandlersPath = (materialType: string, board: string, department?: string) =>
@@ -828,6 +837,20 @@ export interface PptImportAssignment {
   useDefaultRecognition?: boolean;
   refreshRecognition?: boolean;
   handlers?: string[];
+  boardHandlers?: PptImportBoardHandlerSelection[];
+}
+
+export interface PptImportBoardHandlerSelection {
+  department: string;
+  userIds: string[];
+  remember: boolean;
+}
+
+export interface PptImportBoardHandlerOptions {
+  departments: string[];
+  contactFallbackDepartments: string[];
+  defaultBoardDepartments: string[];
+  boards: Record<string, Record<string, PptTitleHandlerPerson[]>>;
 }
 /** 材料导入预览的页面、板块及联系人数据。 */
 type PptImportReview = {
@@ -836,6 +859,7 @@ type PptImportReview = {
   contacts: Record<string, string>;
   contactNames?: Record<string, string>;
   titleHandlers: Record<string, PptTitleHandlerPerson[]>;
+  boardHandlerOptions?: PptImportBoardHandlerOptions | null;
   thumbnails: Record<number, string>;
   titleMatches?: Record<number, PptImportTitleMatch>;
   recognitionByPage?: Record<number, PptImportRecognition>;

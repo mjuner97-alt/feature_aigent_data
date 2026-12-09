@@ -588,6 +588,12 @@ public interface PptAnomalyMapper {
     int createSlide(@Param("id") long id, @Param("page") int page, @Param("title") String title, @Param("texts") String texts, @Param("render") String render, @Param("mode") String mode);
     /** 锁定材料版本并读取状态，协调识别、分派和通知操作。 */
     String lockVersion(@Param("id") long id);
+
+    String importBoardHandlers(@Param("id") long id);
+
+    Long importMaterialTypeId(@Param("id") long id);
+
+    int saveImportBoardHandlers(@Param("id") long id, @Param("handlers") String handlers);
     /** 读取版本当前的上传、确认或识别状态。 */
     String versionStatus(@Param("id") long id);
     /** 统计指定版本的识别事项数量。 */

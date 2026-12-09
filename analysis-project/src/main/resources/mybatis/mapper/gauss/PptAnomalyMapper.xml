@@ -1480,6 +1480,18 @@
         ORDER BY s.page_no
     </select>
 
+    <select id="importBoardHandlers" resultType="string">
+        SELECT CAST(import_board_handlers AS VARCHAR) FROM digital_qa_ppt_material_version WHERE id=#{id}
+    </select>
+
+    <select id="importMaterialTypeId" resultType="long">
+        SELECT notification_material_type_id FROM digital_qa_ppt_material_version WHERE id=#{id}
+    </select>
+
+    <update id="saveImportBoardHandlers">
+        UPDATE digital_qa_ppt_material_version SET import_board_handlers=CAST(#{handlers} AS JSONB) WHERE id=#{id}
+    </update>
+
     <!-- 读取完整事项快照。已移出事项用于恢复匹配，人工删除及转派记录用于核对。 -->
     <select id="reRecognitionFindings" resultType="com.agentscopea2a.v2.pptanomaly.PptReRecognition$Existing">
         SELECT f.id,s.page_no,f.title,

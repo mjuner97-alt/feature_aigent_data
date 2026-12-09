@@ -3,9 +3,11 @@
 import { computed, onMounted, ref } from 'vue';
 import { OfficeBuilding } from '@element-plus/icons-vue';
 import {
-  assignmentOptions, PptApiError, searchPptPeople, saveFindingAssignment, saveFindingHandlers, type PptPerson,
+  assignmentOptions, findingBoardHandlerSources, PptApiError, searchPptPeople, saveFindingAssignment, saveFindingHandlers,
+  type PptBoardHandlerPeople, type PptPerson,
 } from '../../api/pptAnomaly';
 import type { PptFinding } from '../../types/pptAnomaly';
+import PptBoardHandlerReuseDialog from './PptBoardHandlerReuseDialog.vue';
 
 const props = defineProps<{
   versionId: number;
@@ -37,6 +39,10 @@ const searching = ref(false);
 const error = ref('');
 const conflict = ref(false);
 const searchError = ref('');
+const boardReuseOpen = ref(false);
+const boardSources = ref<Record<string, PptPerson[]>>({});
+const boardReuseError = ref('');
+const boardNames = computed(() => Object.keys(boardSources.value).filter(board => board !== props.finding?.chapter));
 let searchId = 0;
 const departments = computed(() => props.availableDepartments ?? options.value?.departments ?? []);
 
@@ -58,6 +64,11 @@ function personLabel(person: PptPerson) {
 }
 
 onMounted(async () => {
+  if (props.fixedDepartment && props.finding) {
+    void findingBoardHandlerSources(props.versionId, props.finding.id, props.fixedDepartment)
+      .then(sources => { boardSources.value = sources; })
+      .catch(() => { boardReuseError.value = '暂时无法读取可复用的板块经办人。'; });
+  }
   try {
     if (loadingOptions.value) {
       // 产品部读取全部部门；普通成员用初始所属部门获取页面，选择范围由人员权限给出。
@@ -72,6 +83,13 @@ onMounted(async () => {
     loadingOptions.value = false;
   }
 });
+
+function applyReusedBoardHandlers(groups: PptBoardHandlerPeople) {
+  const added = groups[department.value] ?? [];
+  for (const person of added) remembered.value.set(person.userId, personLabel(person));
+  handlers.value = [...new Set([...handlers.value, ...added.map(person => person.userId)])];
+  boardReuseOpen.value = false;
+}
 
 /** 切换责任部门并清理依赖该部门的分派选择。 */
 function changeDepartment() {
@@ -162,6 +180,8 @@ async function save() {
         </el-select>
         <span v-if="searchError">{{ searchError }}</span>
         <span v-else-if="newFinding" class="finding-field-hint">留空可稍后分派。</span>
+        <el-button v-if="boardNames.length" link type="primary" :disabled="busy" @click="boardReuseOpen = true">复用其他板块经办人</el-button>
+        <small v-else-if="boardReuseError">{{ boardReuseError }}</small>
       </el-form-item>
       <p v-if="!fixedDepartment && finding && department && department !== originalDepartment">
         转给新部门后，原反馈保留在原部门的历史记录里，新部门需重新填写。
@@ -174,6 +194,10 @@ async function save() {
         @click="save">{{ newFinding ? '新增事项' : '保存' }}</el-button>
     </template>
   </el-dialog>
+  <PptBoardHandlerReuseDialog v-if="boardReuseOpen" v-model="boardReuseOpen" :boards="boardNames"
+    :load-people="board => ({ [department]: boardSources[board] ?? [] })"
+    :existing="{ [department]: handlers.map(userId => ({ userId, name: remembered.get(userId) ?? userId, department })) }"
+    note="所选经办人追加到当前事项，保存后生效。" @apply="applyReusedBoardHandlers" />
 </template>
 
 <style scoped>
