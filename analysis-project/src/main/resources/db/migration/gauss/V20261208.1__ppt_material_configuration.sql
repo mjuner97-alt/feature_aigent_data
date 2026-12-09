@@ -1,3 +1,6 @@
+-- 合并例会材料配置、反馈地址、云文档反馈开关及版本板块经办人的高斯迁移。
+
+-- V20261208.1__ppt_material_configuration.sql
 -- 例会材料“章节归属”板块模式：材料类型行记录板块归属模式，板块行记录章节映射序号。
 -- section_mode：NULL / 'TITLE' = 标题预设；'CHAPTER' = 章节归属；'NONE' = 无板块。
 ALTER TABLE digital_qa_ppt_keyword_config ADD COLUMN section_mode VARCHAR(16);
@@ -59,3 +62,16 @@ ALTER TABLE digital_qa_ppt_slide ADD COLUMN department_routed BOOLEAN NOT NULL D
 
 COMMENT ON COLUMN digital_qa_ppt_slide.chapter_number IS '从本页标题解析出的章节序号，用于匹配按章节归属的板块；未解析出章节时为空';
 COMMENT ON COLUMN digital_qa_ppt_slide.department_routed IS '本页是否已按部门规则自动完成归属判定，为真时可跳过页面级板块分派';
+
+-- V20261208.2__ppt_department_feedback_address.sql
+ALTER TABLE digital_qa_ppt_department_settings ADD COLUMN feedback_url VARCHAR(1024);
+COMMENT ON COLUMN digital_qa_ppt_department_settings.feedback_url IS '按材料类型和部门设置的通知反馈地址';
+
+-- V20261208.3__ppt_version_cloud_doc_feedback.sql
+ALTER TABLE digital_qa_ppt_material_version ADD COLUMN notification_cloud_doc_feedback BOOLEAN NOT NULL DEFAULT FALSE;
+COMMENT ON COLUMN digital_qa_ppt_material_version.notification_cloud_doc_feedback IS '上传该版本时是否勾选通过云文档反馈';
+COMMENT ON COLUMN digital_qa_ppt_department_settings.feedback_url IS '按材料类型和部门设置的云文档反馈地址';
+
+-- V20261209.1__ppt_version_board_handlers.sql
+ALTER TABLE digital_qa_ppt_material_version ADD COLUMN import_board_handlers JSONB NOT NULL DEFAULT '{}';
+COMMENT ON COLUMN digital_qa_ppt_material_version.import_board_handlers IS '上传核对补充的经办人，按该版本的板块和责任部门记录';
