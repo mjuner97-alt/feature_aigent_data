@@ -774,7 +774,7 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         page: page.page,
         originalTitle: titleMatch?.originalTitle ?? page.title ?? '',
         title: page.title ?? '',
-        section: ((!page.departmentRouted || chapterMode.value) && !noBoardMode.value && boardOptions.value.includes(page.section ?? ''))
+        section: noBoardMode.value || ((!page.departmentRouted || chapterMode.value) && boardOptions.value.includes(page.section ?? ''))
           ? page.section ?? '' : '',
         departmentRouted: page.departmentRouted,
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
@@ -1069,10 +1069,10 @@ onMounted(async () => {
           </el-checkbox>
         </el-form-item>
         <el-form-item v-if="notificationFields?.newsAddress" label="网讯地址（选填）">
-          <el-input v-model="newsUrl" maxlength="1024" placeholder="http:// 或 https://" />
+          <el-input v-model="newsUrl" maxlength="1024" placeholder="填写网讯地址" />
         </el-form-item>
         <el-form-item v-if="notificationFields?.detailAddress" label="明细地址（选填）">
-          <el-input v-model="detailUrl" maxlength="1024" placeholder="http:// 或 https://" />
+          <el-input v-model="detailUrl" maxlength="1024" placeholder="填写明细地址" />
         </el-form-item>
         <el-form-item v-if="notificationFields?.materialContact" label="材料联系人（选填）" :error="contactImageError">
           <div>
@@ -1237,7 +1237,10 @@ onMounted(async () => {
                       <el-option v-for="section in boardOptions" :key="section" :label="section" :value="section" />
                     </el-select>
                   </div>
-                  <div v-if="selectedReviewRow.section && !selectedReviewRow.skip" :key="selectedReviewRow.section"
+                  <p v-if="noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip" class="review-field-hint">
+                    所属板块：{{ selectedReviewRow.section }}
+                  </p>
+                  <div v-if="!noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip" :key="selectedReviewRow.section"
                     class="review-field review-contact">
                     <label id="ppt-review-contact-label">板块联系人</label>
                     <PptBoardContactList v-if="selectedBoardContacts" :user-ids="selectedBoardContacts"

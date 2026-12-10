@@ -161,6 +161,18 @@ public class PptFeedbackNotifier {
         if (queued) queueReportsAfterCommit();
     }
 
+    /** 版本发布时登记该材料类型配置中没有反馈事项的部门。 */
+    void enqueueNoFeedbackNotices(long versionId) {
+        var configured = persistence.configuredFeedbackDepartments(versionId);
+        if (configured.isEmpty()) return;
+        var involved = persistence.findingDepartmentStatuses(versionId).stream()
+                .flatMap(finding -> findingDepartments(finding.departments()).stream()).collect(Collectors.toSet());
+        var departments = configured.stream().filter(department -> !involved.contains(department)).distinct().toList();
+        if (!departments.isEmpty() && persistence.enqueueNoFeedbackNotices(versionId, departments) > 0) {
+            queueReportsAfterCommit();
+        }
+    }
+
     /** 等待业务事务提交后再唤醒报告发送线程。 */
     private void queueReportsAfterCommit() {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -192,8 +204,50 @@ public class PptFeedbackNotifier {
     /** 取得版本锁并复查队列状态后按报告类型发送。 */
     private void sendReport(PptAnomalyMapper.PendingReport report) {
         if (!"ANALYZED".equals(persistence.lockVersion(report.versionId())) || !persistence.reportPending(report.id())) return;
-        if (report.notificationType() == PptNotificationType.SUPERVISOR_REPORT) sendSupervisorReport(report);
-        else sendCompletionReport(report);
+        switch (report.notificationType()) {
+            case SUPERVISOR_REPORT -> sendSupervisorReport(report);
+            case COMPLETION_REPORT -> sendCompletionReport(report);
+            case NO_FEEDBACK_REQUIRED -> sendNoFeedbackNotice(report);
+            default -> throw new IllegalStateException("未知的报告队列类型：" + report.notificationType());
+        }
+    }
+
+    /** 按报告配置发送零事项邮件。缺少主送名单或原稿时保留任务，避免发送不完整邮件。 */
+    private void sendNoFeedbackNotice(PptAnomalyMapper.PendingReport report) {
+        long version = report.versionId();
+        String department = report.department();
+        if (!automaticNotificationsEnabled(version)) return;
+        // 发布后可能人工新增事项，发送前在版本锁内确认仍为零事项。
+        if (!persistence.configuredFeedbackDepartments(version).contains(department)
+                || persistence.findingDepartmentStatuses(version).stream()
+                        .anyMatch(finding -> belongsToDepartment(finding.departments(), department))) {
+            persistence.cancelReport(report.id());
+            return;
+        }
+        var configured = persistence.reportRecipients(department, version);
+        var to = configured == null ? List.<String>of() : configuredRecipients(configured.toJson());
+        if (to.isEmpty()) return;
+        var cc = configuredRecipients(configured.ccJson()).stream().filter(id -> !to.contains(id)).toList();
+        var material = persistence.noticeMaterial(version);
+        String subject = initialNoticeSubject(material, department, 0);
+        String body = noFeedbackNoticeBody(material, persistence.versionNotificationContent(version, department));
+        var original = reportMailFiles.getObject().requireOriginal(version);
+        var payload = new NotificationPayload("HTML", body, null, null, null, null, subject,
+                null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
+        sender.sendWithFiles(payload, List.of(original), LOCAL_HTML_DIRECTORY);
+        persistence.markReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc), LocalDateTime.now(CHINA));
+    }
+
+    /** 生成零事项邮件正文，按已启用字段附上本次上传的链接。 */
+    static String noFeedbackNoticeBody(PptAnomalyMapper.NoticeMaterial material,
+                                       PptAnomalyMapper.VersionNotificationContent content) {
+        String body = "<p>各位好：</p><p style=\"text-indent:2em;\">《"
+                + HtmlUtils.htmlEscape(PptAnalysisNaming.materialName(material.fileName()))
+                + "》材料分析如下，本期材料暂无涉及到部门关注事项。</p>";
+        if (content == null) return body;
+        var fields = PptNotificationExtras.Fields.fromMask(content.fields());
+        return body + new PptNotificationExtras(content.newsUrl(), content.detailUrl(), null)
+                .html(new PptNotificationExtras.Fields(false, fields.newsAddress(), fields.detailAddress(), false));
     }
 
     /** 校验部门事项都已反馈后发送完成报告。 */
@@ -413,13 +467,14 @@ public class PptFeedbackNotifier {
                 if (current.isEmpty()) return;
                 var material = persistence.noticeMaterial(first.versionId());
                 boolean firstVersion = material.versionNo() == 1;
-                String subject = initialNoticeSubject(material);
                 String department = departmentOf(first);
+                var analysis = departmentAnalysis(first.versionId(), department, false);
+                String subject = initialNoticeSubject(material, department, analysis.findingCount());
                 String url = link(first.versionId(), department, notificationBaseUrl);
                 var sentAt = LocalDateTime.now(CHINA);
                 String deadline = feedbackDeadline(sentAt, 2).format(firstVersion
                         ? FEEDBACK_DEADLINE_FORMAT : DateTimeFormatter.ofPattern("HH:mm"));
-                String body = analysisNoticeBody(first.versionId(), department, url, deadline, firstVersion);
+                String body = analysisNoticeBody(first.versionId(), department, url, deadline, firstVersion, analysis);
                 List<PptAnomalyMapper.FeedbackNotice> firstTime = new ArrayList<>();
                 for (var notice : current) {
                     if (persistence.recordSimulatedNotice(notice, subject, body, null) > 0) {
@@ -442,8 +497,8 @@ public class PptFeedbackNotifier {
     }
 
     /** 生成分析待反馈通知，按上传选项拼接部门云文档链接。 */
-    String analysisNoticeBody(long versionId, String department, String url, String deadline, boolean firstVersion) {
-        var analysis = departmentAnalysis(versionId, department, false);
+    private String analysisNoticeBody(long versionId, String department, String url, String deadline, boolean firstVersion,
+                                      DepartmentAnalysis analysis) {
         var content = persistence.versionNotificationContent(versionId, department);
         String cloudDocUrl = content != null && content.cloudDocFeedback()
                 && PptNotificationExtras.Fields.fromMask(content.fields()).feedbackAddress() ? content.feedbackUrl() : null;
@@ -540,15 +595,13 @@ public class PptFeedbackNotifier {
         return (time.getDayOfWeek().getValue() - 1) * 1440 + time.getHour() * 60 + time.getMinute();
     }
 
-    /** 结合稿件阶段和是否已有同阶段版本生成待反馈主题。 */
-    static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material) {
-        String subject = automaticSubject(material);
-        String stage = material.versionName();
-        if ("初稿".equals(stage) || "终稿".equals(stage)) {
-            String action = material.hasEarlierSameStage() ? "更新" : "分析";
-            return "【" + stage + "材料" + action + "】" + subject;
-        }
-        return subject;
+    /** 按部门事项总数与稿件阶段生成上传后的邮件主题。 */
+    static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material, String department, int count) {
+        String prefix = count == 0 ? "【暂不涉及我部内容】" : "【涉及我部内容" + count + "个】";
+        String stage = PptAnalysisNaming.stage(material.versionName(), material.versionNo());
+        String action = material.hasEarlierSameStage() ? "更新" : "分析";
+        return prefix + "（" + stage + "材料" + action + "）"
+                + PptAnalysisNaming.materialName(material.fileName()) + "--" + department;
     }
 
     /** 生成自动分析通知使用的材料和版本主题。 */

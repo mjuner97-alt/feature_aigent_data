@@ -499,7 +499,7 @@
     <!-- 列表和详情共用分析结果通知口径，仅统计成功发出的邮件。 -->
     <sql id="sentAnalysisNotification">
         m.status='SENT' AND m.sent_at IS NOT NULL
-        AND m.notification_type IN ('INITIAL_ANALYSIS', 'REANALYSIS', 'COMPLETION_REPORT', 'MANUAL_REPORT')
+        AND m.notification_type IN ('INITIAL_ANALYSIS', 'REANALYSIS', 'NO_FEEDBACK_REQUIRED', 'COMPLETION_REPORT', 'MANUAL_REPORT')
     </sql>
     <!-- 读取指定版本可见部门最近一次分析通知的时间。 -->
     <select id="latestAnalysisNotificationAt" resultType="java.time.LocalDateTime">
@@ -509,7 +509,8 @@
     </select>
     <!-- 按可见版本批量查询，避免反馈列表逐部门查询。 -->
     <select id="analysisNotificationTimes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisNotificationTime">
-        SELECT m.version_id,TRIM(m.department) AS department,MAX(m.sent_at) AS sent_at
+        SELECT m.version_id,TRIM(m.department) AS department,MAX(m.sent_at) AS sent_at,
+               MAX(CASE WHEN m.notification_type='NO_FEEDBACK_REQUIRED' THEN m.sent_at END) AS no_feedback_sent_at
         FROM digital_qa_ppt_mail_record m
         WHERE <include refid="sentAnalysisNotification"/> AND length(TRIM(m.department)) &gt; 0
           AND m.version_id IN
@@ -523,7 +524,7 @@
             WHERE version_id=#{versionId} AND department=#{department}
               AND status='SENT' AND sent_at IS NOT NULL
               <!-- 分派与督办邮件只发给指定人员，其送达记录不授予部门链接访问权限。 -->
-              AND COALESCE(notification_type, 'UNKNOWN') NOT IN ('ASSIGNMENT_CHANGE', 'SUPERVISOR_REPORT')
+              AND COALESCE(notification_type, 'UNKNOWN') NOT IN ('ASSIGNMENT_CHANGE', 'SUPERVISOR_REPORT', 'NO_FEEDBACK_REQUIRED')
         )
     </select>
     <!-- 读取版本的邮件历史，排除仍在队列中的报告。 -->
@@ -552,14 +553,42 @@
             WHERE version_id=#{versionId} AND department=#{department} AND notification_type='SUPERVISOR_REPORT'
         )
     </insert>
-    <!-- 读取待发送的组织督办报告和已启用通知的完成报告。 -->
+    <!-- 按当前版本的材料类型读取部门配置，同一部门只登记一次。 -->
+    <select id="configuredFeedbackDepartments" resultType="string">
+        SELECT DISTINCT trim(department) FROM digital_qa_ppt_department_settings
+        WHERE material_type_id=<include refid="versionTypeId"><property name="version" value="#{versionId}"/></include>
+          AND length(trim(department)) &gt; 0
+        ORDER BY 1
+    </select>
+    <!-- 发布事务内批量登记零事项通知，版本锁防止同一部门重复入队。 -->
+    <insert id="enqueueNoFeedbackNotices">
+        INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status,notification_type)
+        SELECT #{versionId},d.department,'无需反馈通知','报告待生成','SYSTEM','PENDING_REPORT','NO_FEEDBACK_REQUIRED'
+        FROM (VALUES
+            <foreach collection="departments" item="department" separator=",">(CAST(#{department} AS VARCHAR))</foreach>
+        ) AS d(department)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_mail_record m
+            WHERE m.version_id=#{versionId} AND m.department=d.department AND m.notification_type='NO_FEEDBACK_REQUIRED'
+        )
+    </insert>
+    <!-- 读取待发送报告。未配置主送的零事项通知保留在队列，补齐后再发送。 -->
     <select id="pendingReports" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$PendingReport">
         SELECT m.id,m.version_id,m.department,m.notification_type FROM digital_qa_ppt_mail_record m
         JOIN digital_qa_ppt_material_version v ON v.id=m.version_id
         <include refid="feedbackReminderSettingsJoin"/>
         WHERE m.status='PENDING_REPORT'
           AND (m.notification_type='SUPERVISOR_REPORT'
-               OR (m.notification_type='COMPLETION_REPORT' AND <include refid="notificationEnabled"/>))
+               OR (m.notification_type='COMPLETION_REPORT' AND <include refid="notificationEnabled"/>)
+               OR (m.notification_type='NO_FEEDBACK_REQUIRED' AND <include refid="notificationEnabled"/>
+                   AND EXISTS (
+                       SELECT 1 FROM digital_qa_ppt_report_notification r
+                       WHERE r.material_type_id=c.id AND r.department=m.department AND length(trim(r.recipients_to)) &gt; 2
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM digital_qa_ppt_material_version newer
+                       WHERE newer.batch_id=v.batch_id AND newer.version_no &gt; v.version_no AND newer.status='ANALYZED'
+                   )))
         ORDER BY m.id
     </select>
     <!-- 版本锁内复查报告是否仍处于待发送状态。 -->
@@ -588,7 +617,7 @@
         SELECT lower(column_name) FROM information_schema.columns
         WHERE lower(table_name)='digital_qa_ppt_feedback_notice' AND table_schema=CURRENT_SCHEMA
     </select>
-    <!-- 查询反馈记录和通知时间；重识别退出的事项保留在历史记录中。 -->
+    <!-- 查询反馈事项和通知时间，并补齐最新已识别版本的配置部门。 -->
     <select id="feedbackRecords" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackRecordRow">
         WITH recipients AS (
             SELECT f.version_id, f.id AS finding_id, handler.user_id AS recipient
@@ -604,7 +633,7 @@
                 )
             </if>
 
-        )
+        ), feedback_rows AS (
         SELECT b.id AS batch_id, b.name AS batch_name, v.id AS version_id, v.version_no, v.file_name,
                r.recipient, f.id AS finding_id, s.page_no, f.title, f.chapter AS section, f.auto_departments AS finding_departments,
                <!-- 保存或继承说明后，反馈进度仍按事项实际状态统计。 -->
@@ -623,11 +652,6 @@
                ) END AS feedback_at
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
-        JOIN (
-            SELECT batch_id, MAX(uploaded_at) AS uploaded_at
-            FROM digital_qa_ppt_material_version
-            GROUP BY batch_id
-        ) latest_upload ON latest_upload.batch_id=b.id
         JOIN recipients r ON r.version_id=v.id
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
         LEFT JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
@@ -645,7 +669,38 @@
               WHERE newer.batch_id=v.batch_id AND newer.status='ANALYZED' AND newer.version_no &gt; v.version_no
           ))
         <if test="!admin">AND r.recipient=#{user}</if>
-        ORDER BY latest_upload.uploaded_at DESC NULLS LAST, b.id DESC, v.version_no DESC, r.recipient, s.page_no
+        <if test="admin">
+            UNION ALL
+            <!-- 部门行独立于识别事项，生成空结果的版本也能出现在反馈记录中。 -->
+            SELECT b.id, b.name, v.id, v.version_no, v.file_name,
+                   CAST(NULL AS VARCHAR), CAST(NULL AS BIGINT), CAST(NULL AS INTEGER),
+                   CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR),
+                   CAST(json_build_array(d.department) AS TEXT),
+                   CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR), CAST(NULL AS TIMESTAMP), CAST(NULL AS TIMESTAMP)
+            FROM digital_qa_ppt_material_version v
+            JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+            JOIN digital_qa_ppt_keyword_config t ON t.kind='material-type' AND t.name=b.material_type
+            JOIN (
+                SELECT DISTINCT material_type_id, TRIM(department) AS department
+                FROM digital_qa_ppt_department_settings
+                WHERE length(TRIM(department)) &gt; 0
+            ) d ON d.material_type_id=t.id
+            WHERE v.status='ANALYZED' AND NOT EXISTS (
+                SELECT 1 FROM digital_qa_ppt_material_version newer
+                WHERE newer.batch_id=v.batch_id AND newer.status='ANALYZED' AND newer.version_no &gt; v.version_no
+            )
+        </if>
+        )
+        SELECT r.batch_id, r.batch_name, r.version_id, r.version_no, r.file_name, r.recipient, r.finding_id,
+               r.page_no, r.title, r.section, r.finding_departments, r.status, r.notice_kind, r.notified_at, r.feedback_at
+        FROM feedback_rows r
+        JOIN (
+            SELECT batch_id, MAX(uploaded_at) AS uploaded_at
+            FROM digital_qa_ppt_material_version
+            GROUP BY batch_id
+        ) latest_upload ON latest_upload.batch_id=r.batch_id
+        ORDER BY latest_upload.uploaded_at DESC NULLS LAST, r.batch_id DESC, r.version_no DESC, r.recipient, r.page_no,
+                 r.finding_departments
     </select>
     <!-- 汇总各批次最新版本、文件名称及识别状态。 -->
     <select id="batchSummaries" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$BatchSummary">

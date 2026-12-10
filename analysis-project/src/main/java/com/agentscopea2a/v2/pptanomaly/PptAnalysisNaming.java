@@ -17,14 +17,18 @@ final class PptAnalysisNaming {
     }
 
     /** 优先使用上传时选择的稿件阶段，旧版本按版本号推定。 */
-    private static String stage(String versionName, int versionNo) {
+    static String stage(String versionName, int versionNo) {
         return "初稿".equals(versionName) || "终稿".equals(versionName)
                 ? versionName : versionNo == 1 ? "初稿" : "终稿";
     }
 
     /** 移除原稿扩展名和重复的稿件阶段后缀，保留材料名称及版本号。 */
     private static String titleWithVersion(String fileName, int versionNo) {
-        String title = fileName.replaceFirst("(?i)\\.pptx$", "").replaceFirst("[-－](初稿|终稿)$", "");
-        return "《" + title + "》V" + versionNo;
+        return "《" + materialName(fileName) + "》V" + versionNo;
+    }
+
+    /** 提取邮件和附件中显示的材料名。 */
+    static String materialName(String fileName) {
+        return fileName.replaceFirst("(?i)\\.pptx$", "").replaceFirst("[-－](初稿|终稿)$", "");
     }
 }

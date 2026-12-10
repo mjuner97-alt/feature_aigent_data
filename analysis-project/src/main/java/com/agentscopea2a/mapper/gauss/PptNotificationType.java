@@ -4,6 +4,7 @@ package com.agentscopea2a.mapper.gauss;
 public enum PptNotificationType {
     INITIAL_ANALYSIS,
     REANALYSIS,
+    NO_FEEDBACK_REQUIRED,
     ASSIGNMENT_CHANGE,
     OVERDUE_REMINDER,
     COMPLETION_REPORT,

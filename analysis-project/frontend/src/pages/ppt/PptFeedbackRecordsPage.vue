@@ -24,7 +24,8 @@ function feedbackStatusRank(page: Page) {
 /** 按版本和责任部门聚合，人员只作为通知对象，不拆分反馈任务。 */
 type Recipient = {
   key: string; batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
-  departments: string[]; pages: Page[]; analysisNotificationAt: string | null;
+  departments: string[]; pages: Page[]; analysisNotificationAt: string | null; configuredDepartment: boolean;
+  noFeedbackNotifiedAt: string | null;
 };
 
 const router = useRouter();
@@ -80,7 +81,8 @@ const departments = computed(() => [...new Set(records.value.flatMap(record => r
 
 const recipients = computed(() => {
   const groups = new Map<string, Recipient>();
-  for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes } of records.value) {
+  for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes,
+    noFeedbackNotifiedAt } of records.value) {
     const page = { ...recordPage, configurableTitle,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
@@ -92,14 +94,17 @@ const recipients = computed(() => {
       const analysisNotificationAt = typeof sentAt === 'string' ? sentAt : null;
       const group = groups.get(key);
       if (group) {
-        group.pages.push(page);
+        if (page.findingId !== null) group.pages.push(page);
+        else group.configuredDepartment = true;
         group.analysisNotificationAt = latest([group.analysisNotificationAt, analysisNotificationAt]);
+        group.noFeedbackNotifiedAt = latest([group.noFeedbackNotifiedAt, noFeedbackNotifiedAt ?? null]);
       }
       else groups.set(key, {
         key, batchId: page.batchId, batchName: page.batchName, versionId: page.versionId, versionNo: page.versionNo,
         fileName: page.fileName, departments: departmentName ? [departmentName] : [],
         pages: page.findingId === null ? [] : [page],
-        analysisNotificationAt,
+        analysisNotificationAt, configuredDepartment: page.findingId === null,
+        noFeedbackNotifiedAt: noFeedbackNotifiedAt ?? null,
       });
     }
   }
@@ -127,28 +132,36 @@ const recipients = computed(() => {
     const completed = currentPages.filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     return {
       ...group, pages: [...pages.values()], detailPages, total: currentPages.length, completed,
+      noFeedback: group.configuredDepartment && currentPages.length === 0,
       archived: detailPages.length - currentPages.length,
       hasNotice: group.pages.some(page => page.noticeKind),
       unassigned: currentPages.some(page => page.recipient === null),
       unassignedTitles: [...new Set(group.pages
         .filter(page => !removedFromRecognition(page) && page.recipient === null && page.configurableTitle)
         .map(page => page.configurableTitle!))],
-      notifiedAt: latest(group.pages.map(page => page.notifiedAt)),
+      notifiedAt: currentPages.length === 0 && group.configuredDepartment
+        ? group.noFeedbackNotifiedAt : latest(group.pages.map(page => page.notifiedAt)),
     };
   });
 });
 const filtered = computed(() => recipients.value.filter(row =>
-  row.total > 0
+  (row.total > 0 || row.noFeedback)
   && (!batch.value || row.batchId === batch.value) && (!version.value || row.versionId === version.value)
   && (!department.value || row.departments.includes(department.value))
   && (!progress.value
     || (progress.value === 'unassigned' && row.unassigned)
-    || (progress.value === 'archived' && row.archived > 0)
-    || (progress.value === 'done' && row.completed === row.total)
+    || (progress.value === 'archived' && !row.noFeedback && row.archived > 0)
+    || (progress.value === 'done' && row.total > 0 && row.completed === row.total)
+    || (progress.value === 'none' && row.noFeedback)
     || (progress.value === 'pending' && row.completed < row.total)),
 ));
 const visible = computed(() => filtered.value.slice((pageNumber.value - 1) * pageSize, pageNumber.value * pageSize));
 watch(filtered, () => { pageNumber.value = 1; });
+
+/** 配置部门没有当前事项时，隐藏展开入口。 */
+function feedbackRowClass({ row }: { row: { noFeedback: boolean } }) {
+  return row.noFeedback ? 'feedback-row-without-items' : '';
+}
 
 /** 从多个通知或反馈时间中选取最新时间。 */
 function latest(values: Array<string | null>) {
@@ -266,6 +279,7 @@ onMounted(load);
         <el-option label="未完成" value="pending" />
         <el-option label="已完成" value="done" />
         <el-option label="待分派" value="unassigned" />
+        <el-option label="无需反馈" value="none" />
         <el-option label="已移出" value="archived" />
       </el-select>
     </PptListFilterBar>
@@ -273,10 +287,11 @@ onMounted(load);
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
     <el-table v-loading="loading" :data="visible" row-key="key" empty-text="暂无匹配的反馈记录"
+      :row-class-name="feedbackRowClass"
       @expand-change="loadOriginalTitles">
       <el-table-column type="expand">
         <template #default="{ row }">
-          <el-table class="page-details" :data="row.detailPages" row-key="findingId" size="small" empty-text="暂无反馈任务">
+          <el-table v-if="!row.noFeedback" class="page-details" :data="row.detailPages" row-key="findingId" size="small" empty-text="暂无反馈任务">
             <el-table-column label="页面" min-width="180">
               <template #default="{ row: item }">
                 P{{ item.pageNo }} · {{ feedbackPageTitle(originalTitles.get(row.versionId)?.[item.pageNo], item.title) }}
@@ -320,7 +335,7 @@ onMounted(load);
       </el-table-column>
       <el-table-column label="反馈进度" width="92" align="center">
         <template #default="{ row }">
-          {{ row.completed }}/{{ row.total }}
+          {{ row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
         </template>
       </el-table-column>
       <el-table-column label="分析结果通知时间" width="172" align="center">
@@ -333,7 +348,7 @@ onMounted(load);
       </el-table-column>
       <el-table-column label="操作" width="84" align="center" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" @click="openDetail(row)">详情</el-button>
+          <el-button v-if="!row.noFeedback" link type="primary" @click="openDetail(row)">详情</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -373,6 +388,7 @@ h2 { margin: 0; color: #142441; font-size: 24px; }
 .records-filters { --ppt-filter-width: 156px; margin-bottom: 12px; }
 .analysis-notification-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .page-details { padding-inline: 12px; box-sizing: border-box; }
+.records-page :deep(.feedback-row-without-items .el-table__expand-icon) { display: none; }
 .archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }
 .archived-feedback :deep(img) { display: block; max-width: 100%; height: auto; margin: 8px 0; }
 .el-pagination { margin-top: 12px; justify-content: flex-end; }

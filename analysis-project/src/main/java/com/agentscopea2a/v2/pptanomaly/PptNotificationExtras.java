@@ -7,6 +7,7 @@ import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.util.Base64;
 import java.util.Locale;
 
@@ -43,18 +44,20 @@ public record PptNotificationExtras(String newsUrl, String detailUrl, String con
         }
     }
 
-    /** 按材料类型开关校验上传的链接和联系人图片。 */
+    /** 按材料类型开关接收上传的地址文本和联系人图片。 */
     static PptNotificationExtras fromUpload(Fields fields, String newsUrl, String detailUrl, MultipartFile contactImage) {
-        String news = uploadLink(fields.newsAddress(), newsUrl, "网讯地址");
-        String details = uploadLink(fields.detailAddress(), detailUrl, "明细地址");
+        String news = uploadAddress(fields.newsAddress(), newsUrl, "网讯地址");
+        String details = uploadAddress(fields.detailAddress(), detailUrl, "明细地址");
         return new PptNotificationExtras(news, details, uploadImage(fields.materialContact(), contactImage));
     }
 
-    /** 验证上传链接已启用且使用支持的协议。 */
-    private static String uploadLink(boolean enabled, String value, String label) {
+    /** 接收地址原文，只检查配置开关和数据库字段长度。 */
+    private static String uploadAddress(boolean enabled, String value, String label) {
         if (value == null || value.isBlank()) return null;
         if (!enabled) throw new IllegalArgumentException("当前材料类型未启用" + label);
-        return PptMaterialDetailUrls.normalize(value, label);
+        String address = value.strip();
+        if (address.length() > 1024) throw new IllegalArgumentException(label + "长度不能超过 1024 个字符");
+        return address;
     }
 
     /** 校验图片格式、字节数和像素数后生成内嵌数据。 */
@@ -101,11 +104,27 @@ public record PptNotificationExtras(String newsUrl, String detailUrl, String con
         return html.toString();
     }
 
-    /** 对可选链接执行 HTML 转义后加入邮件正文。 */
+    /** 地址按原文展示，只将可用的 HTTP(S) 地址渲染为邮件链接。 */
     private static void appendLink(StringBuilder html, String label, String url) {
         if (url == null || url.isBlank()) return;
         String escaped = HtmlUtils.htmlEscape(url);
-        html.append("<p>").append(label).append("：<a href=\"").append(escaped).append("\">")
-                .append(escaped).append("</a></p>");
+        html.append("<p>").append(label).append("：");
+        if (isHttpLink(url)) {
+            html.append("<a href=\"").append(escaped).append("\">").append(escaped).append("</a>");
+        } else {
+            html.append(escaped);
+        }
+        html.append("</p>");
+    }
+
+    /** 非 HTTP(S) 或无法解析的地址仍可作为纯文本显示。 */
+    private static boolean isHttpLink(String value) {
+        try {
+            URI uri = URI.create(value);
+            return uri.getHost() != null
+                    && ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 }

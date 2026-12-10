@@ -5,6 +5,7 @@ const base='/api/ppt-anomaly';
 export const pptNotificationTypeLabels = {
   INITIAL_ANALYSIS: '首次分析通知',
   REANALYSIS: '重新分析通知',
+  NO_FEEDBACK_REQUIRED: '无需反馈通知',
   ASSIGNMENT_CHANGE: '经办人调整',
   OVERDUE_REMINDER: '逾期催复',
   COMPLETION_REPORT: '自动完成报告',
@@ -112,6 +113,7 @@ export interface PptFeedbackRecord {
   departments: string[];
   configurableTitle: string | null;
   analysisNotificationTimes?: Record<string, string>;
+  noFeedbackNotifiedAt?: string | null;
   page: {
     batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
     recipient: string | null; findingId: number | null; pageNo: number | null; title: string | null; section: string | null;
@@ -991,15 +993,22 @@ export async function completePptFeedback(id: number, baseRevision: string) {
 export async function saveFindingFeedback(id: number, drafts: {
   handler: string; explanation: string | null; baseRevision: string; files: File[];
 }[], complete: boolean) {
-  const body = new FormData();
-  body.append('submission', new Blob([JSON.stringify({
+  const url = `${base}/findings/${id}/feedback-save`;
+  const submission = JSON.stringify({
     complete,
     drafts: drafts.map(({ handler, explanation, baseRevision, files }) => ({
       handler, explanation, baseRevision, attachmentCount: files.length,
     })),
-  })], { type: 'application/json' }));
+  });
+  if (drafts.every(draft => draft.files.length === 0)) {
+    return parse<{ findingStatus: PptFinding['status']; completedHandlers: string[] }>(await fetch(url, {
+      method: 'PUT', headers: jsonHeaders(), body: submission,
+    }));
+  }
+  const body = new FormData();
+  body.append('submission', new Blob([submission], { type: 'application/json' }));
   for (const draft of drafts) for (const file of draft.files) body.append('attachments', file);
-  return parse<{ findingStatus: PptFinding['status']; completedHandlers: string[] }>(await fetch(`${base}/findings/${id}/feedback-save`, {
+  return parse<{ findingStatus: PptFinding['status']; completedHandlers: string[] }>(await fetch(url, {
     method: 'PUT', headers: headers(), body,
   }));
 }

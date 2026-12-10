@@ -192,7 +192,9 @@ public interface PptAnomalyMapper {
     /** 读取指定版本可见部门最近一次分析通知的时间。 */
     java.time.LocalDateTime latestAnalysisNotificationAt(@Param("versionId") long versionId,
                                                          @Param("departments") List<String> departments);
-    record AnalysisNotificationTime(long versionId, String department, java.time.LocalDateTime sentAt) {}
+    /** 部门最近一次分析通知和独立的「无需反馈」通知时间。 */
+    record AnalysisNotificationTime(long versionId, String department, java.time.LocalDateTime sentAt,
+                                    java.time.LocalDateTime noFeedbackSentAt) {}
     /** 按可见版本批量查询，避免反馈列表逐部门查询。 */
     List<AnalysisNotificationTime> analysisNotificationTimes(@Param("versionIds") List<Long> versionIds);
     /** 判断部门是否收过可打开共享反馈页的通知。 */
@@ -201,13 +203,17 @@ public interface PptAnomalyMapper {
     /** 读取版本的邮件历史，排除仍在队列中的报告。 */
     List<FeedbackMailRecord> feedbackMailRecords(@Param("versionId") long versionId,
                                                   @Param("departments") List<String> departments);
-    /** 待发送报告队列项，通知类型决定采用完成报告或督办报告流程。 */
+    /** 待发送报告队列项，用通知类型区分完成报告、督办报告和零事项通知。 */
     record PendingReport(long id, long versionId, String department, PptNotificationType notificationType) {}
     /** 按版本和部门登记待发送的反馈完成报告。 */
     int enqueueCompletionReport(@Param("versionId") long versionId, @Param("department") String department);
     /** 版本锁内按部门登记组织督办报告，避免重复排队。 */
     int enqueueSupervisorReport(@Param("versionId") long versionId, @Param("department") String department);
-    /** 读取待发送的组织督办报告和已启用通知的完成报告。 */
+    /** 查询指定版本材料类型在部门配置中维护的部门，返回去重后的名称。 */
+    List<String> configuredFeedbackDepartments(@Param("versionId") long versionId);
+    /** 将指定版本的无事项部门批量加入通知队列，返回新增任务数。 */
+    int enqueueNoFeedbackNotices(@Param("versionId") long versionId, @Param("departments") List<String> departments);
+    /** 读取已满足发送条件的排队邮件。 */
     List<PendingReport> pendingReports();
     /** 版本锁内复查报告是否仍处于待发送状态。 */
     boolean reportPending(@Param("id") long id);
@@ -228,7 +234,7 @@ public interface PptAnomalyMapper {
                            @Param("ccUsers") String ccUsers, @Param("sender") String sender,
                            @Param("notificationType") PptNotificationType notificationType,
                            @Param("sentAt") java.time.LocalDateTime sentAt);
-    /** 反馈任务、通知及反馈时间关联查询的持久化结果。 */
+    /** 反馈记录的查询结果，事项 ID 为空时表示材料配置的部门占位行。 */
     record FeedbackRecordRow(long batchId, String batchName, long versionId, int versionNo, String fileName,
                              String recipient, Long findingId, Integer pageNo, String title, String section,
                              String findingDepartments,
@@ -236,7 +242,14 @@ public interface PptAnomalyMapper {
                              java.time.LocalDateTime feedbackAt) {}
     /** 读取通知表实际列名，兼容历史表结构中的通知时间字段。 */
     List<String> feedbackNoticeColumns();
-    /** 按当前用户权限查询反馈任务、通知时间和反馈时间。 */
+    /**
+     * 查询反馈事项和部门占位行，供服务层归并并应用部门可见权限。
+     * @param user 仅查看自己经办事项时使用的认证号
+     * @param admin 是否查询完整事项及材料类型的配置部门
+     * @param notices 通知记录表是否可查询
+     * @param hasNoticeTime 通知记录表是否含发送时间
+     * @return 反馈事项及符合查询范围的部门占位行
+     */
     List<FeedbackRecordRow> feedbackRecords(@Param("user") String user, @Param("admin") boolean admin,
                                             @Param("notices") boolean notices, @Param("hasNoticeTime") boolean hasNoticeTime);
 

@@ -654,14 +654,25 @@ public class PptAnomalyController {
         return Map.of("status", "SAVED", "findingStatus", findingStatus);
     }
 
-    /** 一次提交保存事项的各个反馈栏，可在同一事务内确认完成。 */
+    /** 保存指定事项的纯文本或表格反馈，可同时标记完成。 */
+    @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public PptAnomalyService.FeedbackSaveResult saveFindingFeedbackJson(@PathVariable long findingId,
+            @RequestBody byte[] submission,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.saveFindingFeedback(findingId, service.readFindingFeedbackSubmission(submission),
+                List.of(), userId, canViewAllFeedback(userId));
+    }
+
+    /** 保存指定事项的反馈及按栏位顺序提交的附件，可同时标记完成。 */
     @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public PptAnomalyService.FeedbackSaveResult saveFindingFeedback(@PathVariable long findingId,
-            @RequestPart("submission") PptAnomalyModels.SaveFindingFeedbackRequest submission,
+            @RequestPart("submission") byte[] submission,
             @RequestPart(value = "attachments", required = false) List<MultipartFile> attachments,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.saveFindingFeedback(findingId, submission,
+        // 使用应用的 JSON 解析器处理上传字段，兼容已有客户端发送的 JSON 表单部件。
+        return service.saveFindingFeedback(findingId, service.readFindingFeedbackSubmission(submission),
                 attachments == null ? List.of() : attachments, userId, canViewAllFeedback(userId));
     }
 

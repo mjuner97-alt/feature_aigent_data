@@ -27,6 +27,12 @@ public class PptReportMailFiles {
     /** 本次发送的附件列表及 PPT 原稿是否可用。 */
     record PreparedReport(List<MailFile> files, boolean originalAttached) {}
 
+    /** 读取该版本的 PPT 原件作为唯一附件，原件缺失时由后台重试。 */
+    MailFile requireOriginal(long versionId) {
+        var file = materials.originalFile(versionId);
+        return new MailFile(file.name(), file.resource());
+    }
+
     /** 按部门可见事项生成 Word，并在原稿可访问时附上 PPT。 */
     PreparedReport prepare(long versionId, String department, Set<Long> departmentFindings, String operator) {
         if (operator != null && !materials.canDownloadOriginal(versionId, operator)) {
