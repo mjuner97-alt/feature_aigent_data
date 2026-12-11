@@ -48,8 +48,6 @@ const fixedBatch = ref(false);
 const batchId = ref<number>();
 const batchName = ref('');
 const materialTypes = ref<PptMaterialTypeOption[]>([]);
-const titlePresetTypes = computed(() => new Set(materialTypes.value
-  .filter(item => item.sectionMode === 'TITLE').map(item => item.name)));
 const materialType = ref('');
 const notificationFields = computed(() => materialTypes.value.find(item => item.name === materialType.value)?.notificationFields);
 const cloudDocFeedback = ref(false);
@@ -255,7 +253,7 @@ const draftContact = computed(() => configuredContacts.value.get(draftSection.va
 const canApplyBoard = computed(() => (creatingBoard.value
   ? canCreateBoard.value && !!draftSection.value && !duplicateBoard.value
   : boardOptions.value.includes(draftSection.value))
-  && (!!draftContact.value || boardContactIds.value.length > 0));
+  && (!chapterMode.value || !!draftContact.value || boardContactIds.value.length > 0));
 /** 从板块配置获取联系人认证号。 */
 function boardContactId(section: string) {
   return configuredContacts.value.get(section) || ownerChoices.value.get(section);
@@ -358,7 +356,7 @@ function pageStatus(row: ReviewRow) {
   if (usesDepartmentAssignment(row)) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
   if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
-  if (!boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
+  if (chapterMode.value && !boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
   return { key: 'ready', label: '可识别' };
 }
 
@@ -569,7 +567,9 @@ async function saveRecognitionSettings() {
 }
 
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
-const missingContactCount = computed(() => pendingRows.value.filter(row => row.section && !boardContactId(row.section)).length);
+const missingContactCount = computed(() => chapterMode.value
+  ? pendingRows.value.filter(row => row.section && !boardContactId(row.section)).length
+  : 0);
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
 const canConfirm = computed(() => reviewLoaded.value && !pendingRows.value.length);
@@ -664,7 +664,7 @@ function applyBoard() {
   const previousSection = row.section;
   const section = draftSection.value;
   if (creatingBoard.value) newBoards.value.add(section);
-  if (!draftContact.value) ownerChoices.value.set(section, boardContactIds.value.join(','));
+  if (chapterMode.value && !draftContact.value) ownerChoices.value.set(section, boardContactIds.value.join(','));
   const rows = assigningUnassigned.value ? unassignedRows.value : [row];
   for (const item of rows) item.section = section;
   if (previousSection !== section && !newBoards.value.has(previousSection)
@@ -865,7 +865,7 @@ async function confirmReview() {
     const assignments: PptImportAssignment[] = reviewRows.value.map(row => {
       const departmentAssignment = usesDepartmentAssignment(row);
       const section = departmentAssignment ? '' : row.section.trim();
-      const owner = row.skip || departmentAssignment || configuredContacts.value.has(section)
+      const owner = !chapterMode.value || row.skip || departmentAssignment || configuredContacts.value.has(section)
         ? null : ownerChoices.value.get(section) || null;
       // 页面归属随版本保存，只有具备全局维护权限时才维护默认联系人。
       const recognitionMode = row.skip && departmentAssignment ? 'NO_SCAN' : reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined);
@@ -1025,8 +1025,6 @@ onMounted(async () => {
               @click="router.push(`/ppt-anomaly/materials/${row.id}/result`)">生成结果</el-button>
             -->
             <el-button v-if="!row.versionId" link type="primary" :disabled="busy" @click="openUpload(row)">上传材料</el-button>
-            <el-button v-else-if="titlePresetTypes.has(row.materialType)" link type="primary"
-              :disabled="busy" @click="openUpload(row)">新建版本</el-button>
             <el-button link type="danger" :loading="deletingBatchId === row.id"
               :disabled="busy || deletingBatchId !== undefined" @click="confirmDeleteBatch(row)">删除批次</el-button>
           </template>
@@ -1082,8 +1080,7 @@ onMounted(async () => {
       :version-id="assignmentVersion.id" :version-no="assignmentVersion.versionNo"
       @close="assignmentVersion = undefined" />
 
-    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog"
-      :title="fixedBatch && selectedBatch?.versionId ? '新建版本' : '新增材料'"
+    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog" title="新增材料"
       width="min(640px, 94vw)" align-center append-to-body
       destroy-on-close :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy">
       <el-steps :active="0" finish-status="success" simple class="import-steps">
@@ -1304,7 +1301,8 @@ onMounted(async () => {
                   <p v-if="noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip" class="review-field-hint">
                     所属板块：{{ selectedReviewRow.section }}
                   </p>
-                  <div v-if="!noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip" :key="selectedReviewRow.section"
+                  <div v-if="!noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip
+                    && (chapterMode || selectedBoardContacts)" :key="selectedReviewRow.section"
                     class="review-field review-contact">
                     <label id="ppt-review-contact-label">板块联系人</label>
                     <PptBoardContactList v-if="selectedBoardContacts" :user-ids="selectedBoardContacts"
@@ -1459,7 +1457,7 @@ onMounted(async () => {
             <el-option v-for="section in boardOptions" :key="section" :value="section" :label="section" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="draftSection" label="板块联系人" required>
+        <el-form-item v-if="draftSection && (chapterMode || draftContact)" label="板块联系人" :required="chapterMode">
           <PptBoardContactList v-if="draftContact" :user-ids="draftContact" :names="boardContactNames(draftContact)" />
           <el-select v-else v-model="boardContactIds" class="board-contact-picker" multiple
             :reserve-keyword="false"

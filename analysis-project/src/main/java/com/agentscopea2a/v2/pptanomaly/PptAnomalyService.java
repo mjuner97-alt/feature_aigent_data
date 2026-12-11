@@ -2149,6 +2149,10 @@ public class PptAnomalyService {
                     throw new ResponseStatusException(HttpStatus.CONFLICT, "已匹配页面的板块与联系人不能修改，请重新打开配置");
                 }
                 var contact = section == null ? null : contacts.get(section);
+                // 标题预设仍沿用已有联系人，新增联系人统一在参数配置维护。
+                if (!chapterMode && (assignment.rememberOwner() || (contact == null && owner != null))) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请在参数配置中维护板块联系人");
+                }
                 if (contact != null) {
                     if (owner != null && !contact.userId().equals(owner)) {
                         throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已有联系人，请重新打开配置");
@@ -2162,7 +2166,7 @@ public class PptAnomalyService {
             if (!assignment.skip() && (section == null || section.isBlank() || section.length() > 512)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块或填写新板块名称");
             }
-            if (configuredImport && !assignment.skip() && !(chapterMode && page.departmentRouted())
+            if (configuredImport && chapterMode && !assignment.skip() && !page.departmentRouted()
                     && (owner == null || owner.isBlank())) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块联系人：" + section);
             }
@@ -2280,16 +2284,16 @@ public class PptAnomalyService {
                     usedTitles.add(importTitleKey(page.title(), configuredTitles));
                 }
                 var contact = contacts.get(page.section());
-                String owner = owners.getOrDefault(page.section(), contact == null ? "" : contact.userId());
-                if (owner.isBlank()) {
+                String owner = owners.getOrDefault(page.section(), contact == null ? null : contact.userId());
+                if (chapterMode && (owner == null || owner.isBlank())) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块联系人：" + page.section());
                 }
-                owners.putIfAbsent(page.section(), owner);
+                if (owner != null) owners.putIfAbsent(page.section(), owner);
                 persistence.setPageAssignment(versionId, page.page(), page.section(), owner, false);
             }
         }
-        // 自动补全缺失的默认板块联系人也属于全局配置维护。
-        if (configuredImport && maintainDefaults) {
+        // 章节归属仍允许有维护权限的用户在导入时补齐默认联系人。
+        if (configuredImport && chapterMode && maintainDefaults) {
             var configuredOwners = new HashSet<String>();
             for (var boardOwner : boardOwners) {
                 if (contactGroup(boardOwner.owner()) != null) configuredOwners.add(boardOwner.name());
@@ -3560,7 +3564,7 @@ public class PptAnomalyService {
                 page++;
                 var correction = corrections.get(page);
                 if (!corrections.isEmpty() && correction == null) continue;
-                var heading = inferSlideHeading(slide, show.getPageSize().getHeight());
+                var heading = inferSlideHeading(slide, show.getPageSize().getHeight(), !chapterSections.isEmpty());
                 String originalTitle = heading.title();
                 String pageText = pageFeatureText(slide);
                 // 章节归属判定：章节序号命中板块映射时按该板块归属，标题预设模式映射为空不参与。
@@ -3718,7 +3722,8 @@ public class PptAnomalyService {
         return "目录".equals(compact);
     }
 
-    private record SlideHeading(String title, Integer chapter) {}
+    /** 导入时提取的页首标题与章节序号，章节序号无法识别时为空。 */
+    record SlideHeading(String title, Integer chapter) {}
 
     private record TitleCandidate(String text, double x, double y, double fontSize, boolean placeholder) {
         double score(double slideHeight) {
@@ -3728,17 +3733,20 @@ public class PptAnomalyService {
 
     private static final java.util.regex.Pattern NUMBERED_HEADING = java.util.regex.Pattern.compile(
             "^[0-9]+(?:[\\p{javaWhitespace}\\p{Zs}]*[-－–—.．][\\p{javaWhitespace}\\p{Zs}]*[0-9]+)+[\\p{javaWhitespace}\\p{Zs}]*[^\\d\\s].*$");
+    private static final java.util.regex.Pattern DOTTED_CHAPTER_NUMBER = java.util.regex.Pattern.compile(
+            "[0-9０-９]{1,3}(?:[\\p{Zs}\\t]*[.．][\\p{Zs}\\t]*[0-9０-９]+)+");
 
     /** 按视觉位置优先提取页首第一行，同一行内再优先编号标题及标题占位符。 */
     static String inferSlideTitle(XSLFSlide slide, double slideHeight, Set<String> configuredTitles) {
-        return inferSlideHeading(slide, slideHeight).title();
+        return inferSlideHeading(slide, slideHeight, false).title();
     }
 
-    /** 从页内文本候选中推断用于识别的页面标题。 */
-    private static SlideHeading inferSlideHeading(XSLFSlide slide, double slideHeight) {
+    /** 从页内文本候选推断标题及章节号，启用章节归属时接受纯点分编号。 */
+    static SlideHeading inferSlideHeading(XSLFSlide slide, double slideHeight, boolean allowDottedChapter) {
         List<TitleCandidate> candidates = new ArrayList<>();
         List<TitleCandidate> chapterNumbers = new ArrayList<>();
-        collectTitleCandidates(slide.getShapes(), new AffineTransform(), slideHeight, candidates, chapterNumbers);
+        collectTitleCandidates(slide.getShapes(), new AffineTransform(), slideHeight, allowDottedChapter,
+                candidates, chapterNumbers);
         if (candidates.isEmpty()) return new SlideHeading("", null);
         double firstY = candidates.stream().mapToDouble(TitleCandidate::y).min().orElse(0);
         // 编号可能与标题分框，不能让位置更低的大字号正文抢走页首标题。
@@ -3765,7 +3773,8 @@ public class PptAnomalyService {
 
     /** 从可参与识别的页面元素收集标题候选。 */
     private static void collectTitleCandidates(List<XSLFShape> shapes, AffineTransform position,
-                                               double slideHeight, List<TitleCandidate> candidates,
+                                               double slideHeight, boolean allowDottedChapter,
+                                               List<TitleCandidate> candidates,
                                                List<TitleCandidate> chapterNumbers) {
         for (XSLFShape shape : shapes) {
             if (shape instanceof XSLFGroupShape group) {
@@ -3777,7 +3786,8 @@ public class PptAnomalyService {
                 childPosition.scale(inner.getWidth() > 0 ? outer.getWidth() / inner.getWidth() : 1,
                         outer.getHeight() / inner.getHeight());
                 childPosition.translate(-inner.getX(), -inner.getY());
-                collectTitleCandidates(group.getShapes(), childPosition, slideHeight, candidates, chapterNumbers);
+                collectTitleCandidates(group.getShapes(), childPosition, slideHeight, allowDottedChapter,
+                        candidates, chapterNumbers);
             } else if (shape instanceof XSLFTextShape textShape && textShape.getText() != null) {
                 var anchor = textShape.getAnchor();
                 var origin = position.transform(new Point2D.Double(anchor.getX(), anchor.getY()), null);
@@ -3790,9 +3800,12 @@ public class PptAnomalyService {
                     continue;
                 }
                 boolean numbered = NUMBERED_HEADING.matcher(firstLine).matches();
+                // 点分编号有时就是页首标题，也可为同一行右侧的标题补充章节号。
+                boolean dottedChapter = allowDottedChapter && DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches();
+                if (dottedChapter) chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, 0, false));
                 text = firstLine;
                 if (text.isBlank() || (!numbered && text.length() > 160)
-                        || text.matches("[\\d\\s./年月日-]+")) continue;
+                        || (!dottedChapter && text.matches("[\\d\\s./年月日-]+"))) continue;
                 var type = textShape.getTextType();
                 boolean placeholder = type == org.apache.poi.sl.usermodel.Placeholder.TITLE
                         || type == org.apache.poi.sl.usermodel.Placeholder.CENTERED_TITLE;
