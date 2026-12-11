@@ -1770,6 +1770,41 @@ public class DimensionStateManager {
     private static final Set<String> QUANTIFIER_VERSION_ALIASES =
             Set.of("各版本", "每个版本", "各月度版本", "每个月度版本", "各个月度版本");
 
+    // 季度全季口语词（docs/202612/季度全季口语词Q_ALL锚点方案.md §3.2/§3.3）：
+    // 词表配 Q_ALL 锚点，「四个季度/各个季度」命中后经此二护栏处理。
+    /** 「近/最近/过去/前 + 四个季度」是滚动近4季语义，不是全季枚举：命中点紧邻前缀命中即跳过（容忍"的"与空白）。 */
+    private static final Pattern QUARTER_ALL_NEGATION_PREFIX = Pattern.compile("(?:近|过去|前)的?\\s*$");
+    /** Q_ALL 就近年份继承：alias 命中点之前最近的年份 token（"2026年"/"26年"），2位年归一 2000+yy。 */
+    private static final Pattern PRECEDING_YEAR_TOKEN =
+            Pattern.compile("(?<![0-9])(20\\d{2}|\\d{2})年");
+
+    /**
+     * vestQuarter 词表命中值处理：Q_ALL 走否定前缀护栏 + 就近年份继承产 Q_ALL@yyyy
+     * （拍板 A-1）；其他值（标准值/THIS_Q/已带@yyyy 的 Q_ALL）原样返回。
+     * 护栏命中返回 null —— 不产出、不屏蔽（让位后续轨，走既有缺省口径）。
+     */
+    private static String resolveQuarterVocabValue(String value, String q, int hitStart) {
+        if (!value.startsWith("Q_ALL")) {
+            return value;
+        }
+        if (value.contains("@")) {
+            return value; // 管理员显式钉年，不覆盖
+        }
+        String prefix = q.substring(0, hitStart);
+        if (QUARTER_ALL_NEGATION_PREFIX.matcher(prefix).find()) {
+            return null;
+        }
+        Matcher ym = PRECEDING_YEAR_TOKEN.matcher(prefix);
+        String y = null;
+        while (ym.find()) {
+            y = ym.group(1);
+        }
+        if (y == null) {
+            return value; // 无年份 token → 裸 Q_ALL，执行期 anchorYear 落当前年
+        }
+        return value + "@" + (y.length() == 2 ? 2000 + Integer.parseInt(y) : Integer.parseInt(y));
+    }
+
     /**
      * 扫描 dimension_key_config 白名单内置键的词表行：问题 contains alias 即收集 value
      * （与动态键轨同语义）。timeRange L1 绝对区间 span（"10月1日到10月15日"）不参与，
@@ -1831,7 +1866,12 @@ public class DimensionStateManager {
                                     quantifiers.add(value);
                                 }
                             }
-                            case "vestQuarter" -> quarters.add(alias.value());
+                            case "vestQuarter" -> {
+                                String quarterValue = resolveQuarterVocabValue(alias.value(), q, hitStart);
+                                if (quarterValue != null) {
+                                    quarters.add(quarterValue);
+                                }
+                            }
                             case "deptName" -> depts.add(alias.value());
                             default -> { }
                         }

@@ -32,7 +32,7 @@ import java.util.regex.Pattern;
 /**
  * 版本/季度锚点解析（docs/202610/版本季度部门口语值处理方案.md §3.1/§3.3）。
  *
- * <p>提取层产出语义锚点（THIS_V / THIS_Q / YEAR_V / HALF_V:{1|2} / LAST:{n}V / DELAYED），
+ * <p>提取层产出语义锚点（THIS_V / THIS_Q / Q_ALL / YEAR_V / HALF_V:{1|2} / LAST:{n}V / DELAYED），
  * 本类在执行期经火车日历（{@link VersionCalendarRepository}）与在建版本查询
  * （{@link VersionPlanKnowledgeHook}）展开为版本计划值列表 + 聚合时间窗口。
  * 解析结果绝不进指纹/缓存（同 timeRange 拍板②语义）。
@@ -50,7 +50,7 @@ public class VersionPlanAnchorResolver {
      * YEAR_V/HALF_V 允许 @yyyy 年份限定形态（"25年上半年" → HALF_V:1@2025，提取层产出）。
      */
     private static final Pattern ANCHOR_PATTERN = Pattern.compile(
-            "THIS_V|THIS_Q|YEAR_V(?:@\\d{4})?|HALF_V:[12](?:@\\d{4})?|LAST:[1-9][0-9]*V|DELAYED");
+            "THIS_V|THIS_Q|Q_ALL(?:@\\d{4})?|YEAR_V(?:@\\d{4})?|HALF_V:[12](?:@\\d{4})?|LAST:[1-9][0-9]*V|DELAYED");
 
     /** 部门标准枚举（deptName 词表 value 校验，与 normalizeDepartment 目标一致）。 */
     private static final Set<String> DEPT_STANDARD_NAMES = Set.of(
@@ -67,6 +67,8 @@ public class VersionPlanAnchorResolver {
     private static final Pattern QUARTER_STANDARD =
             Pattern.compile("\\d{4}年[1-4]季度");
     private static final Pattern QUARTER_NUM = Pattern.compile("(\\d{4})年([1-4])季度");
+    /** vestQuarter 词表 value 校验形态（季度全季口语词方案）：Q_ALL 可带 @yyyy 年份限定。 */
+    private static final Pattern QUARTER_ALL_ANCHOR = Pattern.compile("Q_ALL(?:@\\d{4})?");
     private static final Pattern ANCHOR_PHRASE_REGEX =
             Pattern.compile("(?:近|最近)\\d{1,3}个(?:版本|月)|\\d{1,2}月份?延后|\\d{4}年度|\\d{2}年度");
 
@@ -90,7 +92,7 @@ public class VersionPlanAnchorResolver {
 
     /**
      * 保存期校验（DimensionKeyController，口语值方案 §3.6）：
-     * versionPlan = 版本标准值 / 延后版标准值 / 版本锚点；vestQuarter = 季度标准值 / THIS_Q；
+     * versionPlan = 版本标准值 / 延后版标准值 / 版本锚点；vestQuarter = 季度标准值 / THIS_Q / Q_ALL(@yyyy)；
      * deptName = 部门标准枚举。其他键不校验（返回 true）。
      */
     public static boolean isValidConfigValue(String key, String value) {
@@ -101,8 +103,9 @@ public class VersionPlanAnchorResolver {
         return switch (key == null ? "" : key) {
             case "versionPlan" -> VERSION_STANDARD.matcher(v).matches()
                     || DELAYED_STANDARD.matcher(v).matches()
-                    || (isAnchor(v) && !"THIS_Q".equals(v));
-            case "vestQuarter" -> QUARTER_STANDARD.matcher(v).matches() || "THIS_Q".equals(v);
+                    || (isAnchor(v) && !"THIS_Q".equals(v) && !QUARTER_ALL_ANCHOR.matcher(v).matches());
+            case "vestQuarter" -> QUARTER_STANDARD.matcher(v).matches()
+                    || "THIS_Q".equals(v) || QUARTER_ALL_ANCHOR.matcher(v).matches();
             case "deptName" -> DEPT_STANDARD_NAMES.contains(v);
             default -> true;
         };
@@ -240,6 +243,17 @@ public class VersionPlanAnchorResolver {
                     List<String> quarters = VersionPlanKnowledgeHook.deriveQuarters(safeCurrentVersions());
                     paramVersions = quarters;
                     windowVersions = quarters.stream()
+                            .flatMap(q -> quarterToMonthVersions(q).stream())
+                            .toList();
+                }
+                // 季度全季口语词（docs/202612/季度全季口语词Q_ALL锚点方案.md）：当年 1~4 季度枚举。
+                // 纯年份推导不依赖日历/在建版本，永不展开为空（不触发缺省反问兜底）；
+                // 日历不可用时窗口降级 null start/end（resolveAnchor 尾部既有行为），paramVersions 照常透传
+                case "Q_ALL" -> {
+                    int y = anchorYear(qualifierYear, today);
+                    paramVersions = List.of(
+                            y + "年1季度", y + "年2季度", y + "年3季度", y + "年4季度");
+                    windowVersions = paramVersions.stream()
                             .flatMap(q -> quarterToMonthVersions(q).stream())
                             .toList();
                 }
