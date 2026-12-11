@@ -1022,7 +1022,7 @@
     <!-- 在同批次上一已识别版本中读取同责任部门的可复用反馈。 -->
     <select id="feedbackReuseCandidates" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackReuseRow">
         WITH target AS (
-            SELECT f.id, f.title, f.version_id,
+            SELECT f.version_id,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
             FROM digital_qa_ppt_finding f
             WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
@@ -1034,7 +1034,7 @@
             WHERE prior.status='ANALYZED'
             ORDER BY prior.version_no DESC LIMIT 1
         )
-        SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.title, p.chapter,
+        SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.chapter,
                t.department_key AS department, r.explanation, r.created_at, r.handler_feedback
         FROM previous_version pv
         JOIN digital_qa_ppt_finding p ON p.version_id=pv.id
@@ -1048,17 +1048,7 @@
         WHERE t.department_key =
             <include refid="feedbackDepartmentKey"><property name="finding" value="p"/></include>
           AND length(r.explanation) &gt; 0
-        <choose>
-            <when test="source != null">AND p.id=#{source}</when>
-            <when test="keyword == null">
-                AND length(<include refid="feedbackTitleKey"><property name="title" value="t.title"/></include>) &gt; 0
-                AND <include refid="feedbackTitleKey"><property name="title" value="p.title"/></include> =
-                    <include refid="feedbackTitleKey"><property name="title" value="t.title"/></include>
-            </when>
-            <when test="keyword.length() &gt; 0">
-                AND POSITION(lower(#{keyword}) IN lower(COALESCE(p.title, ''))) &gt; 0
-            </when>
-        </choose>
+        <if test="source != null">AND p.id=#{source}</if>
         ORDER BY s.page_no, p.id
     </select>
     <!-- 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 -->

@@ -1,11 +1,19 @@
 <script setup lang="ts">
 /** 选择可复用经办人的来源标题。 */
 import { computed, ref, watch } from 'vue';
-import type { Options } from '@popperjs/core';
 import { listPptTitleHandlerSources, listPptTitleHandlers, type PptPerson } from '../../api/pptAnomaly';
 
 const open = defineModel<boolean>({ required: true });
-const props = defineProps<{ title: string; materialType?: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string; noticeType?: 'warning' | 'error' }>();
+const props = defineProps<{
+  title: string;
+  materialType?: string;
+  sourceHandlersByTitle?: ReadonlyMap<string, PptPerson[]>;
+  existingIds: ReadonlySet<string>;
+  note: string;
+  saving?: boolean;
+  error?: string;
+  noticeType?: 'warning' | 'error';
+}>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
 const sources = ref<string[]>([]);
 const sourceTitle = ref('');
@@ -13,36 +21,26 @@ const sourceHandlers = ref<PptPerson[]>([]);
 const loadingSources = ref(false);
 const loadingHandlers = ref(false);
 const loadError = ref('');
-const sourceDropdownOffset = 6;
-const sourceDropdownOptions: Partial<Options> = {
-  modifiers: [{
-    name: 'fitSourceDropdown',
-    enabled: true,
-    phase: 'beforeWrite',
-    fn({ state }) {
-      const bottom = state.elements.reference.getBoundingClientRect().bottom;
-      const availableHeight = document.documentElement.clientHeight - bottom - sourceDropdownOffset - 10;
-      Object.assign(state.styles.popper, {
-        '--source-dropdown-height': `${Math.max(0, Math.floor(availableHeight))}px`,
-      });
-    },
-  }],
-};
 const newHandlers = computed(() => [...new Map(sourceHandlers.value
   .filter(person => !props.existingIds.has(person.userId))
   .map(person => [person.userId, person])).values()]);
 
-watch([open, () => props.title, () => props.materialType], async ([active, target], _, onCleanup) => {
+watch([open, () => props.title, () => props.materialType, () => props.sourceHandlersByTitle], async ([active, target, materialType, importedHandlers], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
   sources.value = [];
   sourceTitle.value = '';
   loadError.value = '';
   // 新增标题尚未有目标名称，也允许先选择来源标题并把人员带回创建表单。
-  loadingSources.value = active;
-  if (!loadingSources.value) return;
+  loadingSources.value = active && !importedHandlers;
+  if (!active) return;
+  // 导入核对已经拿到当前版本有效的标题经办人，使用同一份名单避免按配置页条件再次筛选。
+  if (importedHandlers) {
+    sources.value = [...importedHandlers.keys()].filter(name => name !== target);
+    return;
+  }
   try {
-    const names = await listPptTitleHandlerSources(props.materialType);
+    const names = await listPptTitleHandlerSources(materialType);
     if (current) sources.value = names.filter(name => name !== target);
   } catch {
     if (current) loadError.value = '来源标题加载失败，请重新打开重试。';
@@ -51,16 +49,20 @@ watch([open, () => props.title, () => props.materialType], async ([active, targe
   }
 });
 
-watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
+watch([open, sourceTitle, () => props.materialType, () => props.sourceHandlersByTitle], async ([active, name, materialType, importedHandlers], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
   sourceHandlers.value = [];
-  loadingHandlers.value = active && !!name;
-  if (!loadingHandlers.value) return;
+  loadingHandlers.value = active && !!name && !importedHandlers;
+  if (!active || !name) return;
   loadError.value = '';
   emit('select');
+  if (importedHandlers) {
+    sourceHandlers.value = importedHandlers.get(name) ?? [];
+    return;
+  }
   try {
-    const people = await listPptTitleHandlers(name, props.materialType);
+    const people = await listPptTitleHandlers(name, materialType);
     if (current) sourceHandlers.value = people;
   } catch {
     if (current) loadError.value = '来源经办人加载失败，请重新选择标题。';
@@ -78,10 +80,10 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
       <p class="reuse-note">{{ note }}</p>
       <div class="reuse-source">
         <label for="handler-source-title">来源标题</label>
-        <el-select id="handler-source-title" v-model="sourceTitle" filterable placeholder="搜索并选择来源标题"
-          placement="bottom-start" :fallback-placements="[]" :offset="sourceDropdownOffset"
-          popper-class="ppt-title-handler-source-dropdown" :popper-options="sourceDropdownOptions"
-          :disabled="saving || loadingSources" :loading="loadingSources" no-data-text="暂无其他已配置经办人的标题">
+        <el-select id="handler-source-title" v-model="sourceTitle" filterable clearable placeholder="搜索并选择来源标题"
+          placement="bottom-start" :fallback-placements="['top-start', 'bottom-end', 'top-end']"
+          popper-class="ppt-title-handler-source-dropdown" no-match-text="没有匹配的来源标题"
+          :disabled="saving" :loading="loadingSources" no-data-text="当前材料类型暂无其他已配置经办人的标题">
           <el-option v-for="name in sources" :key="name" :label="name" :value="name" />
         </el-select>
       </div>
@@ -120,7 +122,7 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
 .reuse-source label { color: #243b5d; font-weight: 600; }
 .reuse-source :deep(.el-select__wrapper) { min-height: 40px; }
 :global(.ppt-title-handler-source-dropdown .el-select-dropdown__wrap) {
-  max-height: min(12rem, var(--source-dropdown-height, 12rem));
+  max-height: min(12rem, 35dvh);
 }
 .reuse-preview { min-width: 0; }
 .reuse-preview h3 { margin: 0 0 10px; color: #243b5d; font-size: 14px; font-weight: 600; }

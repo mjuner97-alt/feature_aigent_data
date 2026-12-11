@@ -416,11 +416,17 @@ public interface PptAnomalyMapper {
     /** 查找同标题与部门的历史反馈记录。 */
     FeedbackNote previousFeedback(@Param("id") long id);
 
-    record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String title, String chapter,
+    /** 上一版反馈候选及定位 PPT 原页所需的版本和页码。 */
+    record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String chapter,
                             String department, String explanation, LocalDateTime createdAt, String handlerFeedback) {}
-    /** 在同批次上一已识别版本中读取同责任部门的可复用反馈。 */
-    List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("keyword") String keyword,
-                                                   @Param("source") Long source);
+    /**
+     * 在同批次上一已识别版本中读取同责任部门的可复用反馈。
+     *
+     * @param id 当前编辑的事项 ID
+     * @param source 来源事项 ID，传空时读取所有可复用候选
+     * @return 按 PPT 页码排序的反馈来源
+     */
+    List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("source") Long source);
     /** 读取指定事项最新提交的一次反馈。 */
     FeedbackNote latestFeedback(@Param("id") long id);
 

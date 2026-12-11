@@ -417,8 +417,7 @@ export interface PptFeedbackReuseOption {
   position: number;
   explanation: string;
   source: {
-    findingId: number; versionNo: number | null; pageNo: number; title: string | null;
-    originalTitle?: string | null;
+    findingId: number; versionNo: number | null; pageNo: number; originalTitle: string | null;
     chapter: string | null; department: string | null;
   };
 }
@@ -536,6 +535,7 @@ export interface PptMaterialTypeOption {
   id: number;
   name: string;
   target: string;
+  sectionMode?: PptSectionMode;
   notificationFields?: PptNotificationFields;
 }
 
@@ -543,9 +543,12 @@ export interface PptMaterialTypeOption {
 export async function listPptMaterialTypes() {
   const items: PptMaterialTypeOption[] = [];
   for (let page = 1; ; page++) {
-    const result = await parse<{ items: typeof items; total: number; notificationFields?: Record<number, PptNotificationFields> }>(
+    const result = await parse<{ items: typeof items; total: number; sectionModes?: Record<number, PptSectionMode>;
+      notificationFields?: Record<number, PptNotificationFields> }>(
       await fetch(`${base}/keyword-config/material-type?size=100&page=${page}`, { headers: headers() }));
-    items.push(...result.items.map(item => ({ ...item, notificationFields: result.notificationFields?.[item.id] })));
+    items.push(...result.items.map(item => ({
+      ...item, sectionMode: result.sectionModes?.[item.id], notificationFields: result.notificationFields?.[item.id],
+    })));
     if (!result.items.length || items.length >= result.total) return items;
   }
 }

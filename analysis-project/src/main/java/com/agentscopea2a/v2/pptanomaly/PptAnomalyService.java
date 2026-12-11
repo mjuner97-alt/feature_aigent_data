@@ -1366,17 +1366,26 @@ public class PptAnomalyService {
     public record FeedbackEdit(long id, String changedBy, LocalDateTime changedAt,
                                PptAnomalyMapper.FeedbackNote before, PptAnomalyMapper.FeedbackNote after) {}
 
-    public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String title, String originalTitle,
+    /** 反馈来源的原页标题及预览定位信息。 */
+    public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String originalTitle,
                                       String chapter, String department) {}
 
     public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation) {}
 
-    /** 搜索上一稿同部门的反馈分栏，关键词匹配从原件读取的标题。 */
+    /**
+     * 按上一版 PPT 原页标题搜索同部门的可复用反馈。
+     *
+     * @param findingId 当前编辑的事项 ID
+     * @param keyword 原页标题关键词，留空时列出所有可复用反馈
+     * @param userId 当前用户 ID，用于校验编辑权限
+     * @return 符合查询条件的历史反馈分栏
+     */
     public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
         String query = keyword == null ? "" : keyword.strip().toLowerCase(Locale.ROOT);
-        var rows = persistence.feedbackReuseCandidates(findingId, "", null);
+        var rows = persistence.feedbackReuseCandidates(findingId, null);
         if (rows.isEmpty()) return List.of();
+        // 同一版原件只解析一次，按候选页码提取标题。
         var originalTitles = originalSlideTitlesByPage(rows.get(0).versionId(),
                 rows.stream().map(PptAnomalyMapper.FeedbackReuseRow::pageNo).distinct().toList());
         var options = new ArrayList<FeedbackReuseOption>();
@@ -1386,7 +1395,7 @@ public class PptAnomalyService {
                 continue;
             }
             var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
-                    row.title(), originalTitle, row.chapter(), row.department());
+                    originalTitle, row.chapter(), row.department());
             addFeedbackReuseOptions(options, source, feedbackReuseExplanations(row));
         }
         return options;
@@ -1421,7 +1430,7 @@ public class PptAnomalyService {
     /** 确认所选历史反馈来源可被当前用户复用。 */
     private PptAnomalyMapper.FeedbackReuseRow requireFeedbackReuseSource(long findingId, long sourceId, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
-        return persistence.feedbackReuseCandidates(findingId, null, sourceId).stream().findFirst()
+        return persistence.feedbackReuseCandidates(findingId, sourceId).stream().findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "历史反馈不存在"));
     }
 
@@ -1992,9 +2001,6 @@ public class PptAnomalyService {
     private void confirmImport(long versionId, String userId, List<ImportAssignment> assignments, boolean configuredImport) {
         lockImport(versionId, userId);
         long typeId = versionMaterialScope(versionId);
-        if (assignments.stream().filter(Objects::nonNull).anyMatch(ImportAssignment::createBoard)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请先在参数配置中维护板块，再选择已有板块");
-        }
         boolean syncBoardHandlers = configuredImport && assignments.stream().filter(Objects::nonNull)
                 .filter(assignment -> !assignment.skip() && assignment.boardHandlers() != null)
                 .flatMap(assignment -> assignment.boardHandlers().stream())
@@ -2010,6 +2016,21 @@ public class PptAnomalyService {
         String sectionMode = persistence.materialTypeSectionMode(typeId);
         boolean chapterMode = "CHAPTER".equals(sectionMode);
         boolean noBoardMode = "NONE".equals(sectionMode);
+        var newBoards = new HashSet<String>();
+        for (var assignment : assignments) {
+            if (assignment == null || !assignment.createBoard()) continue;
+            if (!configuredImport || chapterMode || noBoardMode) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "仅标题预设材料可在导入时新建板块");
+            }
+            if (!maintainDefaults) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有权限新建板块");
+            }
+            String name = assignment.section() == null ? "" : assignment.section().trim();
+            if (assignment.skip() || name.isBlank() || name.length() > 512) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请为待识别页面填写有效的板块名称");
+            }
+            newBoards.add(name);
+        }
         if (!maintainDefaults && assignments.stream().filter(Objects::nonNull)
                 .anyMatch(a -> a.remember() || a.rememberOwner())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有权限保存默认板块和标题配置");
@@ -2044,6 +2065,11 @@ public class PptAnomalyService {
         var boards = new HashSet<>(chapterMode
                 ? persistence.boardSections(typeId).stream().map(PptAnomalyMapper.BoardSection::name).toList()
                 : persistence.sections(typeId));
+        // 在材料类型锁内检查重名，并用同一份板块集合校验这批页面。全批校验通过后再写入新板块。
+        if (newBoards.stream().anyMatch(boards::contains)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "板块已存在，请刷新后选择已有板块");
+        }
+        boards.addAll(newBoards);
         var defaultOwners = new java.util.HashSet<String>();
         Map<String, ConfirmedTitleRule> confirmedTitles = new LinkedHashMap<>();
         Set<String> conflictingTitles = new HashSet<>();
@@ -2069,6 +2095,9 @@ public class PptAnomalyService {
                 pending.remove(assignment.page());
             }
             if (page == null) throw new ResponseStatusException(HttpStatus.CONFLICT, "页面归属已变化，请刷新后确认");
+            if (assignment.createBoard() && page.departmentRouted()) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "按部门分派的页面无需新建板块");
+            }
             if (corrected) {
                 if (assignment.title() == null || assignment.title().strip().length() > 512
                         || !CONFIGURABLE_PAGE_MODES.contains(assignment.recognitionMode())) {
@@ -2251,6 +2280,7 @@ public class PptAnomalyService {
                 if (!configuredOwners.contains(section) && owner != null && !owner.isBlank()) defaultOwners.add(section);
             }
         }
+        for (String board : newBoards) persistence.ensureBoard(board, typeId);
         var sharedBoards = maintainDefaults && !defaultOwners.isEmpty()
                 ? persistence.sharedConfigTypes("board") : List.<PptAnomalyMapper.SharedConfigType>of();
         for (String board : defaultOwners) {
