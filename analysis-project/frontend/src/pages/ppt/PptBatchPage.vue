@@ -700,7 +700,7 @@ function boardContactNames(userIds: string) {
 
 const selectedBatch = computed(() => batches.value.find(batch => batch.id === batchId.value));
 /** 选择已有批次时，导入类型必须跟随批次保存的材料类型。 */
-watch([mode, batchId], () => {
+watch([mode, () => selectedBatch.value?.materialType], () => {
   if (mode.value === 'existing') {
     materialType.value = selectedBatch.value?.materialType || '';
   } else {
@@ -715,8 +715,8 @@ function matches(batch: PptBatchSummary, search: string) {
 const matchingBatches = computed(() => batches.value.filter(batch => matches(batch, batchSearch.value)));
 const visible = computed(() => batches.value.filter(batch => matches(batch, query.value)
   && (!materialTypeFilter.value || batch.materialType === materialTypeFilter.value)));
-const canSubmit = computed(() => !!file.value && !!materialType.value && !contactImageError.value
-  && (mode.value === 'new' ? !!batchName.value.trim() : batchId.value !== undefined));
+const canSubmit = computed(() => !!file.value && !contactImageError.value
+  && (mode.value === 'new' ? !!batchName.value.trim() && !!materialType.value : !!selectedBatch.value));
 const batchNameTaken = computed(() => mode.value === 'new' && !!batchName.value.trim()
   && batches.value.some(batch => batch.name.trim() === batchName.value.trim()));
 /** 将材料上传时间格式化为分钟精度，空时间显示占位符。 */
@@ -880,7 +880,9 @@ async function confirmReview() {
       await confirmPptImport(target, assignments);
     } else if (selectedFile && (mode.value === 'new' || selectedBatchId !== undefined)) {
       const batch = mode.value === 'new' ? { batchName: batchName.value.trim() } : { batchId: selectedBatchId! };
-      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value, materialType.value, {
+      // 已有批次由服务端读取其材料类型，避免上传表单覆盖批次配置。
+      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
+        mode.value === 'new' ? materialType.value : undefined, {
         cloudDocFeedback: notificationFields.value?.feedbackAddress && cloudDocFeedback.value,
         newsUrl: notificationFields.value?.newsAddress ? newsUrl.value.trim() : undefined,
         detailUrl: notificationFields.value?.detailAddress ? detailUrl.value.trim() : undefined,
@@ -908,7 +910,8 @@ async function submit() {
   busy.value = true;
   uploadError.value = '';
   try {
-    await loadReview(() => previewPptImport(selectedFile, mode.value === 'existing' ? batchId.value : undefined, previewPdf.value, materialType.value));
+    await loadReview(() => previewPptImport(selectedFile, mode.value === 'existing' ? batchId.value : undefined,
+      previewPdf.value, mode.value === 'new' ? materialType.value : undefined));
     if (!reviewLoaded.value) uploadError.value = reviewError.value;
   } finally {
     busy.value = false;
@@ -1095,9 +1098,8 @@ onMounted(async () => {
             <el-radio-button value="existing" :disabled="!batches.length">加入已有批次</el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="材料类型" required>
-          <el-select v-model="materialType" filterable clearable
-            :disabled="mode === 'existing' && !!selectedBatch?.materialType" placeholder="选择材料类型">
+        <el-form-item v-if="mode === 'new'" label="材料类型" required>
+          <el-select v-model="materialType" filterable clearable placeholder="选择材料类型">
             <el-option v-for="item in materialTypes" :key="item.name" :label="item.name" :value="item.name" />
           </el-select>
         </el-form-item>
@@ -1112,6 +1114,9 @@ onMounted(async () => {
             <el-option v-for="batch in matchingBatches" :key="batch.id" :label="batch.name" :value="batch.id" />
           </el-select>
           <div v-if="selectedBatch?.fileName" class="last-upload">最近上传 {{ selectedBatch.fileName }} · {{ dateText(selectedBatch.uploadedAt) }}</div>
+        </el-form-item>
+        <el-form-item v-if="mode === 'existing' && selectedBatch" label="材料类型">
+          <span>{{ selectedBatch.materialType || '历史默认' }}</span>
         </el-form-item>
         <el-form-item label="稿件类型">
           <el-radio-group v-model="versionName" aria-label="稿件类型">

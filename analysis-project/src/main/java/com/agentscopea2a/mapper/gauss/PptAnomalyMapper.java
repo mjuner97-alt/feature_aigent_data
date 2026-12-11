@@ -713,7 +713,7 @@ public interface PptAnomalyMapper {
     Long previousAnalyzed(@Param("id") long id);
     /** 同一批次新版中能唯一定位页面的人工事项及其最后一次反馈。 */
     record ManualFindingCarrySource(long sourceFindingId, int pageNo, String department, Long targetFindingId,
-                                    Long feedbackId, String handlerFeedback, String explanation) {}
+                                    Long feedbackId, String handlerFeedback, String explanation, String sourceStatus) {}
     /** 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 */
     List<ManualFindingCarrySource> manualFindingCarrySources(@Param("id") long versionId, @Param("previous") long previous);
     /** 新版沿用手工事项及名单。匹配到的自动事项合并在同一行。 */
@@ -721,9 +721,9 @@ public interface PptAnomalyMapper {
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
     /** 记录可以继承的来源事项、版本和反馈分栏。 */
-    record FeedbackCarrySource(long findingId, long sourceFindingId, long sourceVersionId, long feedbackId,
-                               String handlerFeedback, String explanation) {}
-    /** 查询同标题和责任部门可唯一对应的上一已识别版本反馈。 */
+    record FeedbackCarrySource(long findingId, long sourceFindingId, long sourceVersionId, Long feedbackId,
+                               String handlerFeedback, String explanation, String sourceStatus) {}
+    /** 查询同标题和责任部门可唯一对应的上一已识别版本反馈及完成状态。 */
     List<FeedbackCarrySource> feedbackCarrySources(@Param("id") long versionId, @Param("previous") long previous);
 
     /** 新旧版本可唯一对应的事项及历史手动分派依据。 */

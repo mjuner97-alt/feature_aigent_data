@@ -1062,13 +1062,13 @@
                    COUNT(*) OVER (PARTITION BY version_id,title_key) AS title_count
             FROM slide_titles WHERE length(title_key) &gt; 0
         ), source_findings AS (
-            SELECT f.id,f.slide_id,f.assignment_revision,
+            SELECT f.id,f.slide_id,f.assignment_revision,f.status,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department
             FROM digital_qa_ppt_finding f
             WHERE f.version_id=#{previous} AND f.status NOT IN ('DELETED','NOT_MATCHED')
               AND (f.content_fingerprint LIKE 'manual:%' OR <include refid="manualFindingCreation"/>)
         ), candidates AS (
-            SELECT f.id AS source_finding_id,new_page.page_no,f.department,f.assignment_revision,
+            SELECT f.id AS source_finding_id,new_page.page_no,f.department,f.assignment_revision,f.status,
                    target.id AS target_finding_id,
                    COUNT(*) OVER (PARTITION BY new_page.id,f.department) AS candidate_count
             FROM source_findings f
@@ -1081,7 +1081,7 @@
             WHERE length(f.department) &gt; 0
         )
         SELECT c.source_finding_id,c.page_no,c.department,c.target_finding_id,
-               note.id AS feedback_id,note.handler_feedback,note.explanation
+               note.id AS feedback_id,note.handler_feedback,note.explanation,c.status AS source_status
         FROM candidates c
         LEFT JOIN digital_qa_ppt_finding_feedback note ON note.id=(
             SELECT MAX(latest.id) FROM digital_qa_ppt_finding_feedback latest
@@ -1118,16 +1118,16 @@
         )
     </sql>
 
-    <!-- 匹配旧反馈时取归属修订内最后一次提交，保持既有反馈继承规则。 -->
+    <!-- 匹配旧反馈时取归属修订内最后一次提交，也允许继承未填写说明的已完成状态。 -->
     <select id="feedbackCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackCarrySource">
         <include refid="inheritFindingPairs"/>, inherit_notes AS (
             SELECT c.finding_id, c.prior_id AS source_finding_id, prior_finding.version_id AS source_version_id,
-                   r.id AS feedback_id, r.handler_feedback, r.explanation,
+                   r.id AS feedback_id, r.handler_feedback, r.explanation, prior_finding.status AS source_status,
                    ROW_NUMBER() OVER (PARTITION BY c.finding_id ORDER BY r.id DESC) AS priority
             FROM inherit_candidates c
             JOIN inherit_findings prior_finding ON prior_finding.id=c.prior_id
             JOIN inherit_findings current_finding ON current_finding.id=c.finding_id
-            JOIN digital_qa_ppt_finding_feedback r ON r.finding_id=c.prior_id
+            LEFT JOIN digital_qa_ppt_finding_feedback r ON r.finding_id=c.prior_id
                 AND r.assignment_revision=prior_finding.assignment_revision
             <!-- 双向唯一才允许继承，已有反馈的目标事项保持原记录。 -->
             WHERE c.candidate_count=1 AND c.destination_count=1
@@ -1135,8 +1135,10 @@
               AND current_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND current_finding.assignment_revision=0
               AND NOT EXISTS (SELECT 1 FROM digital_qa_ppt_finding_feedback own WHERE own.finding_id=c.finding_id)
         )
-        SELECT finding_id,source_finding_id,source_version_id,feedback_id,handler_feedback,explanation
-        FROM inherit_notes WHERE priority=1 AND length(explanation) &gt; 0
+        SELECT finding_id,source_finding_id,source_version_id,feedback_id,handler_feedback,explanation,source_status
+        FROM inherit_notes
+        <!-- 已完成事项可以只确认状态，因此不要求必须有补充说明或反馈记录。 -->
+        WHERE priority=1 AND (length(explanation) &gt; 0 OR source_status IN ('CONFIRMED','ADJUSTED'))
         ORDER BY finding_id
     </select>
 

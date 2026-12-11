@@ -1278,10 +1278,8 @@ public class PptAnomalyService {
             }
             persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
             for (String handler : selected) persistence.addAssignmentHandler(id, handler);
-            if (source.feedbackId() != null && source.explanation() != null && !source.explanation().isEmpty()) {
-                var slots = feedbackLayout.slots(source.handlerFeedback(), source.explanation(), selected);
-                persistence.carryFeedback(id, source.feedbackId(), feedbackLayout.encode(slots));
-            }
+            carryFeedback(id, source.feedbackId(), source.handlerFeedback(), source.explanation(),
+                    source.sourceStatus(), selected, selected);
         }
     }
 
@@ -1298,9 +1296,30 @@ public class PptAnomalyService {
         for (var source : sources) {
             var original = handlers.getOrDefault(source.sourceFindingId(), List.of());
             var current = handlers.getOrDefault(source.findingId(), List.of());
-            var slots = feedbackLayout.slots(source.handlerFeedback(), source.explanation(), original);
+            carryFeedback(source.findingId(), source.feedbackId(), source.handlerFeedback(), source.explanation(),
+                    source.sourceStatus(), original, current);
+        }
+    }
+
+    /** 复制反馈，并在发布事务中恢复沿用经办人的完成标记。 */
+    private void carryFeedback(long findingId, Long feedbackId, String layout, String explanation,
+                               String sourceStatus, List<String> original, List<String> current) {
+        boolean sourceComplete = PptFeedbackMailTable.isAnalyzed(sourceStatus);
+        if (feedbackId != null && (sourceComplete || (explanation != null && !explanation.isEmpty()))) {
+            var slots = feedbackLayout.slots(layout, explanation, original);
             feedbackLayout.append(slots, current);
-            persistence.carryFeedback(source.findingId(), source.feedbackId(), feedbackLayout.encode(slots));
+            persistence.carryFeedback(findingId, feedbackId, feedbackLayout.encode(slots));
+        }
+        if (!sourceComplete) return;
+
+        // 新增经办人需要单独完成，仍在名单中的经办人保留上一稿的完成状态。
+        Set<String> originalHandlers = Set.copyOf(original);
+        for (String handler : current) {
+            if (originalHandlers.contains(handler)) recordHandlerFeedbackCompletion(findingId, handler);
+        }
+        boolean complete = current.isEmpty() ? original.isEmpty() : originalHandlers.containsAll(current);
+        if (complete) {
+            persistence.findingStatus(findingId, sourceStatus);
         }
     }
 
