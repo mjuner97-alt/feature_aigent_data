@@ -859,18 +859,17 @@
          检查 next_run_at 退避到期、租约已过期(或无租约)及报告对象执行状态。
          候选只是"有资格跑",必须经 claimNode 原子抢占成功才真正执行;每轮最多取 100 个防刷库 -->
     <select id="selectRunnableNodes" resultMap="NodeExecutionMap">
-        SELECT n.*
+        SELECT n.id, n.flow_execution_id, n.status, n.attempt_count, n.lease_expires_at
         FROM skill_flow_node_execution n
                  JOIN skill_flow_execution e ON e.id = n.flow_execution_id
                  JOIN skill_flow f ON f.id = e.flow_id
                  LEFT JOIN skill_flow_type t ON t.id = COALESCE(f.legacy_queue_type_id, f.type_id)
         WHERE (n.status IN ('QUEUED', 'RETRY_WAIT') OR
                (n.status = 'RUNNING' AND
-                n.lease_expires_at &lt; #{now} AND
-                n.attempt_count &lt; COALESCE(NULLIF(n.max_attempts, 0), 1)))
+                COALESCE(n.attempt_count, 0) &lt; COALESCE(NULLIF(n.max_attempts, 0), 1)))
           AND (e.batch_id IS NULL OR e.status IN ('QUEUED','RUNNING'))
           AND (n.next_run_at IS NULL OR n.next_run_at &lt;= #{now})
-          AND (n.lease_expires_at IS NULL OR n.lease_expires_at &lt; #{now})
+          AND (n.lease_expires_at IS NULL OR n.lease_expires_at &lt;= #{now})
         <if test="!allowAuto">
           AND (e.script_rerun IS TRUE OR e.trigger_type IS NULL OR e.trigger_type &lt;&gt; 'AUTO_METRIC')
         </if>
@@ -890,19 +889,19 @@
             updated_at=NOW()
         WHERE id = #{id}
           AND (status IN ('QUEUED', 'RETRY_WAIT') OR
-               (status = 'RUNNING' AND lease_expires_at &lt; #{now} AND
-                attempt_count &lt; COALESCE(NULLIF(max_attempts, 0), 1)))
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt; #{now})
+               (status = 'RUNNING' AND
+                COALESCE(attempt_count, 0) &lt; COALESCE(NULLIF(max_attempts, 0), 1)))
+          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
+          AND (next_run_at IS NULL OR next_run_at &lt;= #{now})
     </update>
 
-    <!-- 兜底判死候选:租约过期且尝试次数已用尽仍卡在 RUNNING 的节点
-         (= worker 死了/模型僵死,既不能重试也不能恢复),由扫描判 FAILED 推进流程 -->
+    <!-- 查询缺少有效租约且尝试次数已用尽的 RUNNING 节点，供调度器结束尝试并推进流程 -->
     <select id="selectExpiredExhaustedNodes" resultMap="NodeExecutionMap">
-        SELECT *
+        SELECT id, flow_execution_id, attempt_count, lease_owner, rendered_question, result_json, artifact_path
         FROM skill_flow_node_execution
         WHERE status = 'RUNNING'
-          AND lease_expires_at &lt; #{now}
-          AND attempt_count &gt;= max_attempts
+          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now})
+          AND COALESCE(attempt_count, 0) &gt;= COALESCE(NULLIF(max_attempts, 0), 1)
         <include refid="schedulerNodeTriggerFilter"/>
     </select>
 
@@ -915,8 +914,7 @@
         </if>
     </sql>
 
-    <!-- 服务重启后回收:本进程(新 owner)启动时把其他 owner 遗留的 RUNNING 节点放回重试队列,
-         无需等租约自然过期,避免重启后节点长时间假死 -->
+    <!-- 启动时将遗留节点放回重试队列。团队报告仅回收缺少有效租约且仍可重试的节点。 -->
     <update id="recoverAbandonedRunningNodes">
         UPDATE skill_flow_node_execution
         SET status='RETRY_WAIT',
@@ -928,10 +926,10 @@
             updated_at=NOW()
         WHERE status = 'RUNNING'
           AND (lease_owner IS NULL OR lease_owner &lt;&gt; #{owner})
-          AND (lease_expires_at IS NULL OR lease_expires_at &lt; #{now} OR NOT EXISTS (
+          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= #{now} OR NOT EXISTS (
               SELECT 1 FROM skill_flow_execution object_execution
               WHERE object_execution.id=flow_execution_id AND object_execution.batch_id IS NOT NULL))
-          AND (COALESCE(attempt_count,0) &lt; COALESCE(max_attempts,1) OR NOT EXISTS (
+          AND (COALESCE(attempt_count, 0) &lt; COALESCE(NULLIF(max_attempts, 0), 1) OR NOT EXISTS (
               SELECT 1 FROM skill_flow_execution object_execution
               WHERE object_execution.id=flow_execution_id AND object_execution.batch_id IS NOT NULL))
         <include refid="schedulerNodeTriggerFilter"/>
@@ -985,6 +983,11 @@
             updated_at=NOW()
         WHERE id = #{node.id}
           AND status = 'RUNNING'
+          AND attempt_count = #{expectedAttempt}
+        <choose>
+            <when test="expectedLeaseOwner == null">AND lease_owner IS NULL</when>
+            <otherwise>AND lease_owner = #{expectedLeaseOwner}</otherwise>
+        </choose>
     </update>
 
     <!-- ==================== 节点尝试审计 ==================== -->

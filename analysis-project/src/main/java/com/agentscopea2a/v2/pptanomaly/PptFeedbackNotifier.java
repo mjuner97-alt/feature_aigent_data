@@ -230,7 +230,7 @@ public class PptFeedbackNotifier {
         var cc = configuredRecipients(configured.ccJson()).stream().filter(id -> !to.contains(id)).toList();
         var material = persistence.noticeMaterial(version);
         String subject = initialNoticeSubject(material, department, 0);
-        String body = noFeedbackNoticeBody(material, persistence.versionNotificationContent(version, department));
+        String body = noFeedbackNoticeBody(material, department, persistence.versionNotificationContent(version, department));
         var original = reportMailFiles.getObject().requireOriginal(version);
         var payload = new NotificationPayload("HTML", body, null, null, null, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
@@ -238,12 +238,12 @@ public class PptFeedbackNotifier {
         persistence.markReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc), LocalDateTime.now(CHINA));
     }
 
-    /** 生成零事项邮件正文，按已启用字段附上本次上传的链接。 */
-    static String noFeedbackNoticeBody(PptAnomalyMapper.NoticeMaterial material,
+    /** 生成零事项邮件正文，显示收件部门名称并按已启用字段附上链接。 */
+    static String noFeedbackNoticeBody(PptAnomalyMapper.NoticeMaterial material, String department,
                                        PptAnomalyMapper.VersionNotificationContent content) {
-        String body = "<p>各位好：</p><p style=\"text-indent:2em;\">《"
+        String body = "<p>各位好：</p><p style=\"text-indent:2em;\">本期《"
                 + HtmlUtils.htmlEscape(PptAnalysisNaming.materialName(material.fileName()))
-                + "》材料分析如下，本期材料暂无涉及到部门关注事项。</p>";
+                + "》暂不涉及" + HtmlUtils.htmlEscape(department) + "的关注事项。</p>";
         if (content == null) return body;
         var fields = PptNotificationExtras.Fields.fromMask(content.fields());
         return body + new PptNotificationExtras(content.newsUrl(), content.detailUrl(), null)
@@ -294,23 +294,23 @@ public class PptFeedbackNotifier {
         var material = persistence.noticeMaterial(version);
         String label = PptAnalysisNaming.label(material.fileName(), material.versionName(), material.versionNo());
         String subject = "【组织督办】" + label + "分析稿 · " + department;
-        String body = supervisorReportBody(label, department, analysis.findingCount(), settings.feedbackUrl());
+        String url = link(version, department, baseUrl);
+        String body = supervisorReportBody(label, department, analysis.findingCount(), url, settings.feedbackUrl());
         var files = reportMailFiles.getObject().prepare(version, department, analysis.findingIds(), null);
         // 督办邮件要求两份附件；原稿缺失时保留待发送状态，留待后台重试。
         if (!files.originalAttached()) throw new IllegalStateException("组织督办通知所需的 PPT 原件不可用");
-        var payload = new NotificationPayload("HTML", body, null, null, null, null, subject,
+        var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", List.of());
         sender.sendWithFiles(payload, files.files(), LOCAL_HTML_DIRECTORY);
         persistence.markReportSent(report.id(), subject, body, recipientJson(to), "[]", LocalDateTime.now(CHINA));
     }
 
-    /** 生成督办邮件正文，仅分析段缩进，反馈地址顶格。 */
-    static String supervisorReportBody(String label, String department, long count, String feedbackUrl) {
-        String feedback = feedbackUrl == null || feedbackUrl.isBlank() ? ""
-                : "<p>云文档反馈地址：<a href=\"" + HtmlUtils.htmlEscape(feedbackUrl) + "\">点击查看</a></p>";
+    /** 生成督办邮件正文，附上对应版本的分析入口及部门配置的云文档反馈入口。 */
+    static String supervisorReportBody(String label, String department, long count, String analysisUrl, String feedbackUrl) {
         return "<p>各位好：</p><p style=\"text-indent:2em;\">" + HtmlUtils.htmlEscape(label)
                 + " 已完成材料分解，本次涉及" + HtmlUtils.htmlEscape(department) + "关注事项共 " + count + " 项。</p>"
-                + feedback;
+                + "<p>请<a href=\"" + HtmlUtils.htmlEscape(analysisUrl) + "\">点击链接</a>查看分析结果"
+                + cloudFeedbackEnding(feedbackUrl) + "</p>";
     }
 
     /** 解析已保存的报告收件人认证号。 */
@@ -502,13 +502,17 @@ public class PptFeedbackNotifier {
         var content = persistence.versionNotificationContent(versionId, department);
         String cloudDocUrl = content != null && content.cloudDocFeedback()
                 && PptNotificationExtras.Fields.fromMask(content.fields()).feedbackAddress() ? content.feedbackUrl() : null;
-        String feedbackEnding = cloudDocUrl == null || cloudDocUrl.isBlank() ? "。"
-                : "，或通过云文档反馈（<a href=\"" + HtmlUtils.htmlEscape(cloudDocUrl) + "\">云文档链接</a>）。";
         return "<p>本期材料涉及到" + HtmlUtils.htmlEscape(department)
                 + "关注事项共" + analysis.findingCount() + "项，请于" + deadline
-                + "内<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>反馈分析结果" + feedbackEnding
+                + "内<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>反馈分析结果" + cloudFeedbackEnding(cloudDocUrl)
                 + (firstVersion ? "" : "如已完成分析，请确认本次材料变更是否需要调整反馈内容。")
                 + "</p>" + analysis.attachedTable() + feedbackFooter(versionId, department, content);
+    }
+
+    /** 有云文档地址时追加反馈入口，地址留空时只结束当前句。 */
+    private static String cloudFeedbackEnding(String cloudDocUrl) {
+        return cloudDocUrl == null || cloudDocUrl.isBlank() ? "。"
+                : "，或通过云文档反馈（<a href=\"" + HtmlUtils.htmlEscape(cloudDocUrl) + "\">云文档链接</a>）。";
     }
 
     /** 将收件人列表序列化为邮件历史的存储格式。 */

@@ -250,14 +250,9 @@ const duplicateBoard = computed(() => creatingBoard.value && boardOptions.value.
 const draftContact = computed(() => configuredContacts.value.get(draftSection.value)
   || (reviewRows.value.some(row => row !== editingRow.value && row.section === draftSection.value)
     ? ownerChoices.value.get(draftSection.value) : undefined));
-const canApplyBoard = computed(() => (creatingBoard.value
+const canApplyBoard = computed(() => creatingBoard.value
   ? canCreateBoard.value && !!draftSection.value && !duplicateBoard.value
-  : boardOptions.value.includes(draftSection.value))
-  && (!chapterMode.value || !!draftContact.value || boardContactIds.value.length > 0));
-/** 从板块配置获取联系人认证号。 */
-function boardContactId(section: string) {
-  return configuredContacts.value.get(section) || ownerChoices.value.get(section);
-}
+  : boardOptions.value.includes(draftSection.value));
 
 /** 生成比较导入标题与配置标题所用的匹配键。 */
 function titleKey(title: string) {
@@ -356,7 +351,6 @@ function pageStatus(row: ReviewRow) {
   if (usesDepartmentAssignment(row)) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
   if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
-  if (chapterMode.value && !boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
   return { key: 'ready', label: '可识别' };
 }
 
@@ -567,9 +561,6 @@ async function saveRecognitionSettings() {
 }
 
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
-const missingContactCount = computed(() => chapterMode.value
-  ? pendingRows.value.filter(row => row.section && !boardContactId(row.section)).length
-  : 0);
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
 const canConfirm = computed(() => reviewLoaded.value && !pendingRows.value.length);
@@ -664,7 +655,10 @@ function applyBoard() {
   const previousSection = row.section;
   const section = draftSection.value;
   if (creatingBoard.value) newBoards.value.add(section);
-  if (chapterMode.value && !draftContact.value) ownerChoices.value.set(section, boardContactIds.value.join(','));
+  if (chapterMode.value && !draftContact.value) {
+    if (boardContactIds.value.length) ownerChoices.value.set(section, boardContactIds.value.join(','));
+    else ownerChoices.value.delete(section);
+  }
   const rows = assigningUnassigned.value ? unassignedRows.value : [row];
   for (const item of rows) item.section = section;
   if (previousSection !== section && !newBoards.value.has(previousSection)
@@ -1320,8 +1314,7 @@ onMounted(async () => {
                           :label="boardContactLabel(person.userId)" :value="person.userId" />
                       </el-select>
                       <p v-if="selectedContactIds.length" class="review-field-hint" aria-live="polite">已选择 {{ selectedContactIds.length }} 位联系人</p>
-                      <small v-else-if="selectedReviewRow.departmentRouted">可补充板块联系人。</small>
-                      <small v-else>请至少选择一位板块联系人。</small>
+                      <small v-else>可补充板块联系人。</small>
                     </template>
                   </div>
                   <div v-if="usesTitleHandlers(selectedReviewRow)" :key="`handlers-${selectedHandlerTitle}`"
@@ -1390,7 +1383,6 @@ onMounted(async () => {
         <div class="dialog-actions import-actions">
           <div v-if="reviewLoaded && pendingRows.length" class="review-blockers" role="status">
             <span v-if="unassignedRows.length">{{ unassignedRows.length }} 页待分配板块</span>
-            <span v-if="missingContactCount">{{ missingContactCount }} 页待补联系人</span>
             <span v-if="missingHandlerCount">{{ missingHandlerCount }} 页未配置经办人，可先导入</span>
           </div>
           <el-button v-if="!reviewTarget" :disabled="busy" @click="reviewLoaded = false">上一步</el-button>
@@ -1457,7 +1449,7 @@ onMounted(async () => {
             <el-option v-for="section in boardOptions" :key="section" :value="section" :label="section" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="draftSection && (chapterMode || draftContact)" label="板块联系人" :required="chapterMode">
+        <el-form-item v-if="draftSection && (chapterMode || draftContact)" label="板块联系人">
           <PptBoardContactList v-if="draftContact" :user-ids="draftContact" :names="boardContactNames(draftContact)" />
           <el-select v-else v-model="boardContactIds" class="board-contact-picker" multiple
             :reserve-keyword="false"
@@ -1472,7 +1464,7 @@ onMounted(async () => {
               :label="boardContactLabel(person.userId)" :value="person.userId" />
           </el-select>
           <p v-if="!draftContact" class="board-contact-hint" aria-live="polite">
-            {{ boardContactIds.length ? `已选择 ${boardContactIds.length} 位联系人` : '至少选择一位联系人。' }}
+            {{ boardContactIds.length ? `已选择 ${boardContactIds.length} 位联系人` : '可补充板块联系人。' }}
           </p>
         </el-form-item>
         <div class="dialog-actions">

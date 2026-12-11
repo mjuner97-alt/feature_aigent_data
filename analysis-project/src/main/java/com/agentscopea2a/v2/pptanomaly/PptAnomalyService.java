@@ -2166,10 +2166,6 @@ public class PptAnomalyService {
             if (!assignment.skip() && (section == null || section.isBlank() || section.length() > 512)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块或填写新板块名称");
             }
-            if (configuredImport && chapterMode && !assignment.skip() && !page.departmentRouted()
-                    && (owner == null || owner.isBlank())) {
-                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块联系人：" + section);
-            }
             if (configuredImport && !assignment.skip()) {
                 usedSections.add(section);
                 String pageTitle = corrected ? assignment.title() : page.title();
@@ -2285,9 +2281,6 @@ public class PptAnomalyService {
                 }
                 var contact = contacts.get(page.section());
                 String owner = owners.getOrDefault(page.section(), contact == null ? null : contact.userId());
-                if (chapterMode && (owner == null || owner.isBlank())) {
-                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择板块联系人：" + page.section());
-                }
                 if (owner != null) owners.putIfAbsent(page.section(), owner);
                 persistence.setPageAssignment(versionId, page.page(), page.section(), owner, false);
             }
@@ -3579,7 +3572,10 @@ public class PptAnomalyService {
                         ? containingTitles(originalTitle, titlesForContainment) : List.<String>of();
                 String ruleTitle = matchedTitle != null ? matchedTitle
                         : fuzzyTitles.isEmpty() ? titleText : fuzzyTitles.get(0);
-                String title = importTitleKey(correction == null ? ruleTitle : titleText, titlesForContainment);
+                String normalizedTitle = importTitleKey(correction == null ? ruleTitle : titleText, titlesForContainment);
+                // 自动提取的纯章节编号没有可保留的后缀，归一化后仍用原编号显示。
+                String title = correction == null && !chapterSections.isEmpty() && normalizedTitle.isBlank()
+                        && DOTTED_CHAPTER_NUMBER.matcher(originalTitle).matches() ? originalTitle : normalizedTitle;
                 var resolution = resolvePageRule(dictionary, scanRules, ruleTitle, page, pageText,
                         titlesForContainment.contains(ruleTitle));
                 PageRule rule = resolution.rule();
@@ -3725,7 +3721,9 @@ public class PptAnomalyService {
     /** 导入时提取的页首标题与章节序号，章节序号无法识别时为空。 */
     record SlideHeading(String title, Integer chapter) {}
 
-    private record TitleCandidate(String text, double x, double y, double fontSize, boolean placeholder) {
+    /** 记录标题候选的位置和字形，用于区分同一行中的独立编号与正文标题。 */
+    private record TitleCandidate(String text, double x, double y, double centerY, double fontSize,
+                                  boolean placeholder, boolean numberOnly) {
         double score(double slideHeight) {
             return fontSize - y / slideHeight * 30 + (placeholder ? 30 : 0);
         }
@@ -3748,27 +3746,35 @@ public class PptAnomalyService {
         collectTitleCandidates(slide.getShapes(), new AffineTransform(), slideHeight, allowDottedChapter,
                 candidates, chapterNumbers);
         if (candidates.isEmpty()) return new SlideHeading("", null);
-        double firstY = candidates.stream().mapToDouble(TitleCandidate::y).min().orElse(0);
+        var first = candidates.stream().min(Comparator.comparingDouble(TitleCandidate::y)).orElseThrow();
         // 编号可能与标题分框，不能让位置更低的大字号正文抢走页首标题。
         double rowTolerance = Math.max(3, slideHeight * 0.015);
-        var firstRow = candidates.stream().filter(candidate -> candidate.y() <= firstY + rowTolerance).toList();
+        var firstRow = candidates.stream().filter(candidate -> candidate.y() <= first.y() + rowTolerance
+                || first.numberOnly() && chapterNumberBesideTitle(first, candidate, rowTolerance)).toList();
         var numbered = firstRow.stream()
-                .filter(candidate -> NUMBERED_HEADING.matcher(candidate.text()).matches())
+                .filter(candidate -> !candidate.numberOnly() && NUMBERED_HEADING.matcher(candidate.text()).matches())
                 .min(java.util.Comparator.comparingDouble(TitleCandidate::y));
         var title = numbered.orElseGet(() -> firstRow.stream()
-                .max(java.util.Comparator.comparingDouble((TitleCandidate candidate) -> candidate.score(slideHeight))
+                .max(Comparator.comparing((TitleCandidate candidate) -> !candidate.numberOnly())
+                        .thenComparingDouble(candidate -> candidate.score(slideHeight))
                         .thenComparingDouble(candidate -> -candidate.y()))
                 .orElseThrow());
         Integer chapter = PptMaterialIgnoreRule.chapterNumber(title.text());
         if (chapter == null) {
             // 编号可以是组合图形里独立的艺术字，只从页首标题同一行左侧补读。
             chapter = chapterNumbers.stream()
-                    .filter(number -> number.x() < title.x() && Math.abs(number.y() - title.y()) <= rowTolerance)
+                    .filter(number -> chapterNumberBesideTitle(number, title, rowTolerance))
                     .max(Comparator.comparingDouble(TitleCandidate::x))
                     .map(number -> PptMaterialIgnoreRule.chapterNumber(number.text()))
                     .orElse(null);
         }
         return new SlideHeading(title.text(), chapter);
+    }
+
+    /** 识别标题左侧的独立编号，两框高度不同时允许按纵向中心对齐。 */
+    private static boolean chapterNumberBesideTitle(TitleCandidate number, TitleCandidate title, double tolerance) {
+        return number.x() < title.x() && (Math.abs(number.y() - title.y()) <= tolerance
+                || Math.abs(number.centerY() - title.centerY()) <= tolerance);
     }
 
     /** 从可参与识别的页面元素收集标题候选。 */
@@ -3791,18 +3797,25 @@ public class PptAnomalyService {
             } else if (shape instanceof XSLFTextShape textShape && textShape.getText() != null) {
                 var anchor = textShape.getAnchor();
                 var origin = position.transform(new Point2D.Double(anchor.getX(), anchor.getY()), null);
+                double centerY = position.transform(new Point2D.Double(anchor.getX(), anchor.getCenterY()), null).getY();
                 double y = origin.getY();
                 if (y < 0 || y >= slideHeight / 2) continue;
                 String text = textShape.getText().replaceFirst("^[\\p{javaWhitespace}\\p{Zs}\\ufeff]+", "");
-                String firstLine = text.split("\\R", 2)[0].strip();
+                String[] lines = text.split("\\R", 2);
+                String firstLine = lines[0].strip();
+                // 同一标题框可能先写编号再换行写标题，合并两行以保留编号后的文字。
+                if (lines.length > 1 && DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches()) {
+                    String nextLine = lines[1].stripLeading().split("\\R", 2)[0].strip();
+                    if (!nextLine.isEmpty()) firstLine += " " + nextLine;
+                }
                 if (PptMaterialIgnoreRule.isStandaloneChapterNumber(firstLine)) {
-                    chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, 0, false));
+                    chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, centerY, 0, false, true));
                     continue;
                 }
                 boolean numbered = NUMBERED_HEADING.matcher(firstLine).matches();
                 // 点分编号有时就是页首标题，也可为同一行右侧的标题补充章节号。
                 boolean dottedChapter = allowDottedChapter && DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches();
-                if (dottedChapter) chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, 0, false));
+                if (dottedChapter) chapterNumbers.add(new TitleCandidate(firstLine, origin.getX(), y, centerY, 0, false, true));
                 text = firstLine;
                 if (text.isBlank() || (!numbered && text.length() > 160)
                         || (!dottedChapter && text.matches("[\\d\\s./年月日-]+"))) continue;
@@ -3816,7 +3829,8 @@ public class PptAnomalyService {
                         if (size != null) fontSize = Math.max(fontSize, size * Math.abs(position.getScaleY()));
                     }
                 }
-                candidates.add(new TitleCandidate(text, origin.getX(), y, fontSize == 0 ? 18 : fontSize, placeholder));
+                candidates.add(new TitleCandidate(text, origin.getX(), y, centerY, fontSize == 0 ? 18 : fontSize,
+                        placeholder, dottedChapter));
             }
         }
     }

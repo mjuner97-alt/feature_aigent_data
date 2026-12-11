@@ -212,8 +212,7 @@ public class FlowCoordinator {
     }
 
     /**
-     * 新进程启动时立即回收旧进程遗留的 RUNNING 节点。
-     * 租约仍用于运行期间的故障保护,但重启场景不再被迫等待完整租约周期。
+     * 启动时回收可重试的遗留节点。团队报告保留仍有效的租约，以免接管其他实例的执行。
      */
     @jakarta.annotation.PostConstruct
     void recoverNodesAfterRestart() {
@@ -228,22 +227,9 @@ public class FlowCoordinator {
     }
 
     /**
-     * 定时心跳扫描(每 30 秒一轮,上一轮跑完后间隔 30 秒再跑下一轮),是长任务后台的"总调度循环":
-     * <ol>
-     *   <li>兜底补建自动执行 —— 指标已就绪但外部推送触发丢失的流程,在这里被补建为
-     *       今日 AUTO_METRIC 执行(推模式正常时约 1 秒触发,扫描只是保险丝);</li>
-     *   <li>跨天清理 —— 数据日期已过的等待执行判失败,释放占位;</li>
-     *   <li>超时回收 —— 达到最大重试次数且租约过期的节点判失败,推进流程;</li>
-     *   <li>派发执行 —— 认领可运行节点提交给工作线程池,这一步让上面三步产生的
-     *       可运行节点(新建的 QUEUED/重试的 RETRY_WAIT/租约过期的 RUNNING)立即开跑,
-     *       不用再等下一轮扫描。</li>
-     * </ol>
-     * 顺序有讲究:先清理(2、3 步)再派发(4 步),清理腾出的位置和状态在同一轮就能被派发利用;
-     * 兜底补建(1 步)放最前,让新建执行的事务先提交,其 AFTER_COMMIT 事件会直接触发派发,
-     * 4 步对它只是双保险。
-     * </ol>
-     * 开关:本 Bean 受 harness.a2a.skill-flow.enabled 控制(默认开启),关闭时整个协调器
-     * 不注册,定时扫描自然不会执行。
+     * 定期收尾跨天等待、失联和取消中的执行，再派发可运行节点。
+     * 租约恢复和重试按触发类型检查自动调度开关，因此手动报告也能在关闭自动调度时继续推进。
+     * 最后补建推送触发丢失的自动执行，入队事件会在事务提交后触发派发。
      */
     @Scheduled(fixedDelay = SkillFlowProperties.SCAN_INTERVAL_MS)
     public void scan() {
@@ -252,29 +238,10 @@ public class FlowCoordinator {
         LocalDateTime now = LocalDateTime.now(clock);
         expirePreviousDays(); // 跨天兜底:仍在等指标(WAITING_METRICS)的执行直接判失败
         expireExhaustedNodes(now);
-        for (var cancelled : mapper.selectCancellingObjectExecutions()) advance(cancelled.getId()); // 最终超时兜底:已达最大尝试次数且租约到期的节点直接判失败并推进流程
+        for (var cancelled : mapper.selectCancellingObjectExecutions()) advance(cancelled.getId());
         dispatchRunnableNodes(); // 认领并调度可运行节点
 
-        // 第 1 步:兜底补建自动触发执行。
-        // 查"启用 + 当日全部依赖指标 READY + 当天还没有 AUTO_METRIC 执行"的流程,
-        // 逐个走 createExecution 补建(事务提交后发 FlowQueuedEvent,AFTER_COMMIT 监听器会立刻派发)。
-        // 与外部调 triggerByMetric 的推模式互补:推丢了、异步异常了,最迟 30 秒在这里补偿。
         flowExecutionService.scanAutoTriggerFlows();
-
-        // 第 2 步:跨天兜底。数据日期是昨天或更早、还卡在等指标状态的执行,整体判 METRIC_TIMEOUT 失败,
-        // 不让昨天的僵尸执行永远挂着。
-        expirePreviousDays();
-
-        // 第 3 步:最终超时兜底。节点已到最大尝试次数且租约也过期 = worker 死了或模型调用僵死,
-        // 不再重试,直接判节点失败并推进流程(流程才能走到终态/汇总)。
-        expireExhaustedNodes(now);
-        for (var cancelled : mapper.selectCancellingObjectExecutions()) advance(cancelled.getId());
-
-        // 第 4 步:派发可运行节点。QUEUED(新入队)/RETRY_WAIT(到重试时间)/RUNNING 但租约过期(要恢复)
-        // 的节点,在 worker 许可用量允许的前提下抢占认领并提交线程池执行。
-        // 正常路径下流程事务提交后就有事件监听立即派发,这里主要是兜底:事件丢失、
-        // 上一轮 worker 许可不足、重启恢复等场景靠这 30 秒一扫收敛。
-        dispatchRunnableNodes();
     }
 
     /**
@@ -283,20 +250,8 @@ public class FlowCoordinator {
      * 避免节点和流程永久显示“执行中”。尚未达到最大次数的过期节点由普通扫描逻辑重新认领重试。
      */
     private void expireExhaustedNodes(LocalDateTime now) {
-        // 查询条件(见 selectExpiredExhaustedNodes):status=RUNNING + attempt_count>=max_attempts
-        // + lease_expires_at < now,即"重试预算用完且最后一次尝试也失联"的节点
         for (SkillFlowNodeExecution node : mapper.selectExpiredExhaustedNodes(now, schedulerGuard.isAllowed())) {
-            // 把该节点遗留的 RUNNING 尝试记录(audit 表)统一判失败,保持审计数据一致
-            mapper.failRunningAttemptsForNode(node.getId(), now);
-            // 节点落终态 FAILED,错误码 LEASE_EXPIRED 标明"不是业务失败,是基础设施失联"
-            node.setStatus(FlowNodeExecutionStatus.FAILED);
-            node.setErrorCode("LEASE_EXPIRED");
-            node.setErrorMessage("Worker lease expired before completion");
-            node.setCompletedAt(now);
-            clearLease(node); // 清空租约字段,节点不再被任何 worker 认领
-            mapper.updateNodeExecution(node);
-            // 推进流程:该节点终态后,下一个 PENDING 节点可以放行;若全部节点已终态则触发汇总收尾
-            advance(node.getFlowExecutionId());
+            if (attemptCompletionService.expireExhausted(node, now)) advance(node.getFlowExecutionId());
         }
     }
 
@@ -316,7 +271,7 @@ public class FlowCoordinator {
         // 1) 状态候选：QUEUED / RETRY_WAIT；或「RUNNING 但租约已过期且 attempt_count < max_attempts」
         //    （原执行超时/失联，尝试次数未用尽仍可重试恢复）；
         // 2) 退避到期：next_run_at 为 NULL 或 <= now（失败重试的退避间隔未到不捞）；
-        // 3) 租约空闲：lease_expires_at 为 NULL 或 < now（不捞走仍被其他 worker 持租执行中的节点）；
+        // 3) 租约空闲：lease_expires_at 为 NULL 或 <= now（不捞走仍被其他 worker 持租执行中的节点）；
         // 4) 按类型优先级及执行顺序 LIMIT 100，防止单轮扫描刷库。
         // 注意：返回的只是「有资格跑」的候选，还须经 claimService.claim 原子抢占
         // （条件 UPDATE 切 RUNNING + 写租约，谁先执行谁赢）成功才真正提交执行，
@@ -333,11 +288,9 @@ public class FlowCoordinator {
             // RUNNING 且租约已过期 = 原执行超时/失联;这类恢复尝试走独立线程池,不占普通池许可
             boolean expiredAttempt =
                 node.getStatus() == FlowNodeExecutionStatus.RUNNING &&
-                node.getLeaseExpiresAt() != null &&
-                node.getLeaseExpiresAt().isBefore(now);
-            // 普通路径:池子满了(tryAcquire 失败)就停止本轮认领,剩下的留给下一轮扫描。
-            // 恢复路径(租约过期的 RUNNING)绕过许可检查,保证模型调用僵死时重试仍能立即启动。
-            if (!expiredAttempt && !workerPermits.tryAcquire()) break;
+                (node.getLeaseExpiresAt() == null || !node.getLeaseExpiresAt().isAfter(now));
+            // 普通池满时继续检查本批候选，后面的失联节点仍可由恢复线程池接管。
+            if (!expiredAttempt && !workerPermits.tryAcquire()) continue;
             // 原子抢占:把节点标记为本 worker 认领并写入新租约;失败说明被其他实例/线程抢先,让出许可
             if (claimService.claim(node.getId(), workerId, now.plusSeconds(SkillFlowProperties.LEASE_SECONDS), now)) {
                 // claimNode increments attempt_count in the database. Keep the

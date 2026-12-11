@@ -1252,7 +1252,8 @@ public class PptKeywordConfigController {
         var membership = configMembership("board", original, body.create() ? null : scopeId(body.materialType()),
                 body.materialType(), body.materialTypes());
         boolean hasOwner = body.owner() != null && !body.owner().isBlank();
-        if (!hasOwner && membership.selected().stream().anyMatch(typeId -> !"NONE".equals(persistence.materialTypeSectionMode(typeId)))) {
+        if (!hasOwner && membership.selected().stream().anyMatch(typeId ->
+                "TITLE".equals(displaySectionMode(persistence.materialTypeSectionMode(typeId))))) {
             throw bad("请选择板块联系人");
         }
         String owners = hasOwner ? service.requireContactGroup(body.owner()) : null;

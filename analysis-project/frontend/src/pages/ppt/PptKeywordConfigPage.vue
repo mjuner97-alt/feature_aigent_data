@@ -203,10 +203,11 @@ const boardForm = ref({ originalName: '', name: '', owner: '', materialType: '',
 const boardFieldsVisible = computed(() => !boardForm.value.create || boardForm.value.materialTypes.length > 0);
 const boardForKeywordMatching = computed(() => boardForm.value.materialTypes.length > 0
   && boardForm.value.materialTypes.every(type => keywordSectionModes.value[type] === 'NONE'));
-const showOptionalBoardSortNo = ref(false);
 // 所选材料类型包含章节归属类型时，板块必须维护章节序号。
 const boardSortNoRequired = computed(() => boardForm.value.materialTypes
   .some(type => keywordSectionModes.value[type] === 'CHAPTER'));
+const boardOwnerRequired = computed(() => !boardForm.value.materialTypes.length
+  || boardForm.value.materialTypes.some(type => (keywordSectionModes.value[type] ?? 'TITLE') === 'TITLE'));
 const boardOwnerIds = ref<string[]>([]);
 const sectionsLoading = ref(false);
 const sectionsReady = ref(false);
@@ -691,7 +692,6 @@ function editBoard(row?: BoardRow) {
   editKind.value = 'board';
   const sortNo = row?.sortNo ?? row?.sharedSortNo ?? null;
   boardForm.value = { originalName: row?.name ?? '', name: row?.name ?? '', owner: row?.owner ?? '', materialType: row?.materialType ?? '', materialTypes: initialMaterialTypes(row), create: !row, sortNo };
-  showOptionalBoardSortNo.value = sortNo != null;
   const ids = row?.owner?.split(',') ?? [];
   boardOwnerIds.value = ids;
   const names = row?.ownerName?.split('、') ?? [];
@@ -703,7 +703,6 @@ function editBoard(row?: BoardRow) {
 function changeBoardMaterialType(type?: string) {
   boardForm.value.materialTypes = type ? [type] : [];
   boardForm.value.sortNo = null;
-  showOptionalBoardSortNo.value = false;
 }
 
 /** 打开指定标题的经办人列表，列表页根据权限提供维护操作。 */
@@ -765,7 +764,7 @@ async function save() {
     ElMessage.warning('请选择材料类型');
     return;
   }
-  if (isBoard && !boardForKeywordMatching.value && !boardForm.value.owner?.trim()) {
+  if (isBoard && boardOwnerRequired.value && !boardForm.value.owner?.trim()) {
     ElMessage.warning('请选择板块联系人');
     return;
   }
@@ -1147,8 +1146,7 @@ async function showMaterialTypeInUse(name: string) {
               <el-input v-model="boardForm.name" maxlength="512" />
               <small v-if="boardForKeywordMatching">每种材料类型最多配置一个板块。名称仅用于展示，识别按部门关键字匹配。</small>
             </el-form-item>
-            <el-form-item v-if="!boardForKeywordMatching && (boardSortNoRequired || showOptionalBoardSortNo || boardForm.sortNo != null)"
-              label="章节序号" :required="boardSortNoRequired">
+            <el-form-item v-if="boardSortNoRequired" label="章节序号" required>
               <el-input-number v-model="boardForm.sortNo" :min="1" :max="2147483647" :precision="0"
                 aria-label="板块章节序号" />
               <small>部门按章节归属时，第 N 章归属到章节序号为 N 的板块。</small>
@@ -1157,16 +1155,13 @@ async function showMaterialTypeInUse(name: string) {
                 序号仅应用于支持章节归属的关联材料类型。
               </small>
             </el-form-item>
-            <el-form-item label="板块联系人" :required="!boardForKeywordMatching">
+            <el-form-item label="板块联系人" :required="boardOwnerRequired">
               <el-select :model-value="boardOwnerIds" multiple filterable remote clearable :reserve-keyword="false"
                 :remote-method="searchPeople" :loading="peopleLoading" placeholder="搜索并选择一位或多位联系人"
                 @update:model-value="selectBoardOwners">
                 <el-option v-for="[id, name] in boardOwnerOptions" :key="id" :value="id" :label="contactLabel(id, name)" />
               </el-select>
               <small>材料内容的咨询对象。</small>
-            </el-form-item>
-            <el-form-item v-if="!boardForKeywordMatching && !boardSortNoRequired && !showOptionalBoardSortNo && boardForm.sortNo == null">
-              <el-button link type="primary" @click="showOptionalBoardSortNo = true">设置部门章节序号</el-button>
             </el-form-item>
           </template>
         </template>

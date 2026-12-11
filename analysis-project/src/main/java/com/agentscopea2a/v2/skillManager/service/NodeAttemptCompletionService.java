@@ -42,6 +42,24 @@ public class NodeAttemptCompletionService {
         return complete(node, attempt, leaseOwner, completedAt);
     }
 
+    /**
+     * 结束已失联且重试次数用尽的尝试，在同一事务内更新节点和尝试审计。
+     *
+     * @param node 调度扫描读到的节点快照
+     * @param now 调度扫描时间
+     * @return 本次成功结束节点时返回 true，状态已被其他执行者更新时返回 false
+     */
+    @Transactional("gaussCustomerTransactionManager")
+    public boolean expireExhausted(SkillFlowNodeExecution node, LocalDateTime now) {
+        node.setNextRunAt(null);
+        if (!completeFailure(node, node.getAttemptCount(), node.getLeaseOwner(), false,
+                "LEASE_EXPIRED", "Worker lease expired before completion", now)) {
+            return false;
+        }
+        mapper.failRunningAttemptsForNode(node.getId(), now);
+        return true;
+    }
+
     private boolean complete(SkillFlowNodeExecution node, int attempt, String leaseOwner, LocalDateTime completedAt) {
         var execution = mapper.selectFlowExecutionForUpdate(node.getFlowExecutionId());
         if (execution == null) return false;
