@@ -60,3 +60,4 @@ classpath.txt
 ../tmp_new_api_docker_compose.yml
 
 __pycache__/
+/docs/

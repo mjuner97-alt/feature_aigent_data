@@ -1504,6 +1504,9 @@ public class DimensionStateManager {
         if (vocab != null) {
             versions.addAll(vocab.versionValues());
             quarters.addAll(vocab.quarterValues());
+            // 「今年四个季度」（内网 12/11 bug）：同年 YEAR_V 让位 Q_ALL，否则下方"版本胜"
+            // 败者抑制把季度整轮丢掉（vestQuarter=[] → 落全年 12 版口径）
+            stripYearAnchorsCoveredByQuarterAll(versions, quarters, vocab.quantifierAnchors(), currentYear);
         }
 
         // 季度×版本量词收窄（时间识别批量缺陷修复方案.md §2 拍板②直接修）：
@@ -1770,6 +1773,70 @@ public class DimensionStateManager {
     private static final Set<String> QUANTIFIER_VERSION_ALIASES =
             Set.of("各版本", "每个版本", "各月度版本", "每个月度版本", "各个月度版本");
 
+    // 季度全季口语词（docs/202612/季度全季口语词Q_ALL锚点方案.md §3.2/§3.3）：
+    // 词表配 Q_ALL 锚点，「四个季度/各个季度」命中后经此二护栏处理。
+    /** 「近/最近/过去/前 + 四个季度」是滚动近4季语义，不是全季枚举：命中点紧邻前缀命中即跳过（容忍"的"与空白）。 */
+    private static final Pattern QUARTER_ALL_NEGATION_PREFIX = Pattern.compile("(?:近|过去|前)的?\\s*$");
+    /** Q_ALL 就近年份继承：alias 命中点之前最近的年份 token（"2026年"/"26年"），2位年归一 2000+yy。 */
+    private static final Pattern PRECEDING_YEAR_TOKEN =
+            Pattern.compile("(?<![0-9])(20\\d{2}|\\d{2})年");
+
+    /**
+     * vestQuarter 词表命中值处理：Q_ALL 走否定前缀护栏 + 就近年份继承产 Q_ALL@yyyy
+     * （拍板 A-1）；其他值（标准值/THIS_Q/已带@yyyy 的 Q_ALL）原样返回。
+     * 护栏命中返回 null —— 不产出、不屏蔽（让位后续轨，走既有缺省口径）。
+     */
+    /**
+     * Q_ALL 全季锚点与 YEAR_V 年锚点同年共存时年锚点让位（季度全季口语词方案 A-1 增补，
+     * 内网 12/11 bug）：Q_ALL 语义完全蕴含同年 YEAR_V，若按既有"版本胜"败者抑制，
+     * 「今年四个季度」的季度会被整轮丢掉。仅剥非量词年锚点——"各版本"量词锚点的语义是
+     * 版本粒度（"各季度各版本"），保持既有收窄/让位行为不动。
+     */
+    private static void stripYearAnchorsCoveredByQuarterAll(
+            Set<String> versions, Set<String> quarters, Set<String> quantifierAnchors, String currentYear) {
+        int curYear = Integer.parseInt(currentYear);
+        Set<Integer> qAllYears = new java.util.HashSet<>();
+        for (String qv : quarters) {
+            if (qv != null && qv.startsWith("Q_ALL")) {
+                int at = qv.indexOf('@');
+                qAllYears.add(at >= 0 ? Integer.parseInt(qv.substring(at + 1)) : curYear);
+            }
+        }
+        if (qAllYears.isEmpty()) {
+            return;
+        }
+        versions.removeIf(v -> {
+            if (v == null || !v.startsWith("YEAR_V") || quantifierAnchors.contains(v)) {
+                return false;
+            }
+            int at = v.indexOf('@');
+            int year = at >= 0 ? Integer.parseInt(v.substring(at + 1)) : curYear;
+            return qAllYears.contains(year);
+        });
+    }
+
+    private static String resolveQuarterVocabValue(String value, String q, int hitStart) {
+        if (!value.startsWith("Q_ALL")) {
+            return value;
+        }
+        if (value.contains("@")) {
+            return value; // 管理员显式钉年，不覆盖
+        }
+        String prefix = q.substring(0, hitStart);
+        if (QUARTER_ALL_NEGATION_PREFIX.matcher(prefix).find()) {
+            return null;
+        }
+        Matcher ym = PRECEDING_YEAR_TOKEN.matcher(prefix);
+        String y = null;
+        while (ym.find()) {
+            y = ym.group(1);
+        }
+        if (y == null) {
+            return value; // 无年份 token → 裸 Q_ALL，执行期 anchorYear 落当前年
+        }
+        return value + "@" + (y.length() == 2 ? 2000 + Integer.parseInt(y) : Integer.parseInt(y));
+    }
+
     /**
      * 扫描 dimension_key_config 白名单内置键的词表行：问题 contains alias 即收集 value
      * （与动态键轨同语义）。timeRange L1 绝对区间 span（"10月1日到10月15日"）不参与，
@@ -1831,7 +1898,12 @@ public class DimensionStateManager {
                                     quantifiers.add(value);
                                 }
                             }
-                            case "vestQuarter" -> quarters.add(alias.value());
+                            case "vestQuarter" -> {
+                                String quarterValue = resolveQuarterVocabValue(alias.value(), q, hitStart);
+                                if (quarterValue != null) {
+                                    quarters.add(quarterValue);
+                                }
+                            }
                             case "deptName" -> depts.add(alias.value());
                             default -> { }
                         }

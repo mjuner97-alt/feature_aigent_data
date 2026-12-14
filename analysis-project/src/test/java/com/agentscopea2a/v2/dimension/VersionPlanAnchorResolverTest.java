@@ -208,6 +208,65 @@ class VersionPlanAnchorResolverTest {
         assertEquals("2025-12-22", r.end());
     }
 
+    // ==================== 季度全季口语词 Q_ALL（季度全季口语词Q_ALL锚点方案.md） ====================
+
+    @Test
+    void qAllAnchorWhitelistAndConfigValidation() {
+        assertTrue(VersionPlanAnchorResolver.isAnchor("Q_ALL"));
+        assertTrue(VersionPlanAnchorResolver.isAnchor("Q_ALL@2026"));
+        assertFalse(VersionPlanAnchorResolver.isAnchor("Q_ALL@26"));
+        assertFalse(VersionPlanAnchorResolver.isAnchor("Q_ALLX"));
+        // vestQuarter 放行 Q_ALL / Q_ALL@yyyy；versionPlan 仍拒绝
+        assertTrue(VersionPlanAnchorResolver.isValidConfigValue("vestQuarter", "Q_ALL"));
+        assertTrue(VersionPlanAnchorResolver.isValidConfigValue("vestQuarter", "Q_ALL@2026"));
+        assertFalse(VersionPlanAnchorResolver.isValidConfigValue("vestQuarter", "Q_ALL@26"));
+        assertFalse(VersionPlanAnchorResolver.isValidConfigValue("versionPlan", "Q_ALL"));
+    }
+
+    @Test
+    void qAllExpandsToFourQuartersOfQualifierYear() {
+        VersionPlanAnchorResolver resolver = new VersionPlanAnchorResolver(calendar(), () -> List.of());
+        assertEquals(List.of("2026年1季度", "2026年2季度", "2026年3季度", "2026年4季度"),
+                resolver.expandVersions(List.of("Q_ALL@2026")));
+    }
+
+    @Test
+    void bareQAllFallsToCurrentYear() {
+        VersionPlanAnchorResolver resolver = new VersionPlanAnchorResolver(calendar(), () -> List.of());
+        int y = LocalDate.now(TimeRangeResolver.ZONE).getYear();
+        assertEquals(List.of(y + "年1季度", y + "年2季度", y + "年3季度", y + "年4季度"),
+                resolver.expandVersions(List.of("Q_ALL")));
+    }
+
+    @Test
+    void qAllParamVersionsSurviveCalendarOutageWindowDegrades() {
+        // Q_ALL 纯年份推导不依赖日历：日历不可用 paramVersions 照常透传，窗口 start/end 降级 null
+        VersionPlanAnchorResolver broken = new VersionPlanAnchorResolver(failingCalendar(), () -> List.of());
+        List<String> quarters = broken.expandVersions(List.of("Q_ALL@2026"));
+        assertEquals(4, quarters.size());
+        VersionPlanAnchorResolver.VersionResolution r = broken.resolveFirst(List.of("Q_ALL@2026"));
+        assertEquals(quarters, r.versions());
+        assertNull(r.start());
+        assertNull(r.end());
+    }
+
+    @Test
+    void qAllWindowAggregatesAvailableQuarterMonths() {
+        VersionPlanAnchorResolver resolver = new VersionPlanAnchorResolver(calendar(), () -> List.of());
+        // 测试日历只有 2026年10/11/12月份版本 → Q_ALL@2026 的 12 个月窗口聚合到在册月份的投产段
+        VersionPlanAnchorResolver.VersionResolution r = resolver.resolveFirst(List.of("Q_ALL@2026"));
+        assertEquals("2025-09-22", r.start());
+        assertEquals("2025-12-22", r.end());
+    }
+
+    @Test
+    void qAllMixesWithExplicitQuarterAndDedups() {
+        // 混排去重：显式 1季度 + Q_ALL@2026 → 4 值（1季度不重复）
+        VersionPlanAnchorResolver resolver = new VersionPlanAnchorResolver(calendar(), () -> List.of());
+        assertEquals(List.of("2026年1季度", "2026年2季度", "2026年3季度", "2026年4季度"),
+                resolver.expandVersions(List.of("2026年1季度", "Q_ALL@2026")));
+    }
+
     @Test
     void lastNVersionsFromCalendar() {
         VersionPlanAnchorResolver resolver = new VersionPlanAnchorResolver(calendar(), () -> List.of());

@@ -1975,6 +1975,34 @@ class DirectSkillExecutorTest {
     }
 
     @Test
+    void bothTimeKeysQuarterAllAnchorExpandsFourQuarters() {
+        // 「各个季度/四个季度」→ Q_ALL@2026（季度全季口语词方案）→ 该年 4 个季度值传参（多值 List）,
+        // 季度胜版本不传; .start/.end 取全季聚合窗口（桩日历含 10~12月 → [2025-09-22, 2025-12-22]）
+        stubBothTimeSkill(QUESTION, quarterTime(List.of("Q_ALL@2026")));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithResolver(stubResolver()).plan(QUESTION, "alice", null);
+
+        assertFalse(plan.params().containsKey("version"));
+        assertEquals(List.of("2026年1季度", "2026年2季度", "2026年3季度", "2026年4季度"),
+                plan.params().get("quarter"));
+        assertEquals("2025-09-22", plan.params().get("qStart"));
+        assertEquals("2025-12-22", plan.params().get("qEnd"));
+    }
+
+    @Test
+    void bothTimeKeysQuarterAllMixesWithExplicitQuarterDedup() {
+        // 混排：显式 1季度 + Q_ALL@2026 → 4 值去重（1季度不重复）
+        stubBothTimeSkill(QUESTION, quarterTime(List.of("2026年1季度", "Q_ALL@2026")));
+
+        DirectSkillExecutor.DirectExecutionPlan plan =
+                newExecutorWithResolver(stubResolver()).plan(QUESTION, "alice", null);
+
+        assertEquals(List.of("2026年1季度", "2026年2季度", "2026年3季度", "2026年4季度"),
+                plan.params().get("quarter"));
+    }
+
+    @Test
     void bothTimeKeysAnnualYearAnchorExpandsTwelveVersions() {
         // 「杭二 25年度的完成率」→ YEAR_V@2025 (年度转版本计划锚点方案.md) → 2025 年 12 个月版本,
         // 季度家族整体抑制 (R1 版本胜)

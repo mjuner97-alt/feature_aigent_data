@@ -85,7 +85,7 @@ public class SkillFixedToolGuardHook implements Hook, RuntimeContextAware {
     /** RuntimeContext key under which the active request's fixed tool IDs are published. */
     public static final String FIXED_IDS_CTX_KEY = "skillFixedToolIds";
 
-    private static final Set<String> DISCOVERY_TOOLS = Set.of("tool_index", "toolMetaInfo");
+    private static final Set<String> DISCOVERY_TOOLS = Set.of("tool_index", "toolMetaInfo", "tool_search");
 
     private static final String SKILL_LOADER_TOOL = "load_skill_through_path";
 

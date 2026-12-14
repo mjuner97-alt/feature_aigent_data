@@ -186,14 +186,61 @@ public class ToolIndexTool {
                 + "- 未获得该工具 -> 用 <tool_metric_catalog> 中的主题/指标标签重新查询 tool_index。\n";
     }
 
-    private static String hiddenIdDirective(String id) {
-        return "⛔ " + id + " 是已注册工具的执行 ID（toolId / sqlId / scriptId），不在 tool_index 发现目录中——"
-                + "Skill 指定的固定 ID 工具是隐藏的，本工具查不到，禁止再用 tool_index 查询或验证它。\n"
-                + "- Skill 正文已给出该 ID 和参数 -> 直接调用对应执行器："
-                + "SQL -> sql_registry_exec(sqlId=..., params=...)；"
-                + "SCRIPT -> script_exec(scriptId=..., params=...)；"
-                + "API -> router_tool(paramsJson={\"toolId\":...})。\n"
-                + "- 参数定义未知 -> 用 toolMetaInfo(toolId=\"" + id + "\") 查询。\n";
+    /**
+     * 隐藏 ID 指令（B3 确认卡片增强）：exact ID 命中未路由注册条目时，附上 registry 里的
+     * name/description/params_schema，使"模型已从 Skill 正文/上下文拿到真实 ID"时能自我
+     * 确认参数。语义保持 fail-closed：只有 exact ID 传入才给确认信息（防枚举不放松）。
+     */
+    private String hiddenIdDirective(String id) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("⛔ ").append(id).append(" 是已注册工具的执行 ID（toolId / sqlId / scriptId），不在 tool_index 发现目录中——")
+                .append("Skill 指定的固定 ID 工具是隐藏的，本工具查不到，禁止再用 tool_index 查询或验证它。\n");
+        // B3 确认卡：registry 元数据（截断防膨胀）
+        String name = null;
+        String desc = null;
+        String params = null;
+        try {
+            if (sqlRegistryMapper != null) {
+                var entry = sqlRegistryMapper.selectBySqlId(id);
+                if (entry != null) {
+                    name = entry.getName();
+                    desc = entry.getDescription();
+                    params = entry.getParamsSchema();
+                }
+            }
+        } catch (Exception ignored) {
+            // registry unavailable
+        }
+        try {
+            if (scriptRegistryMapper != null) {
+                var entry = scriptRegistryMapper.selectByScriptId(id);
+                if (entry != null) {
+                    name = entry.getName();
+                    desc = entry.getDescription();
+                    params = entry.getParamsSchema();
+                }
+            }
+        } catch (Exception ignored) {
+            // registry unavailable
+        }
+        if (name != null || desc != null || params != null) {
+            sb.append("- 已确认注册信息: name=").append(name == null ? "(未命名)" : name.trim())
+                    .append("; 说明=").append(desc == null || desc.isBlank() ? "(无描述)" : truncate(desc, 200))
+                    .append('\n');
+            if (params != null && !params.isBlank()) {
+                sb.append("- params_schema: ").append(truncate(params, 600)).append('\n');
+            }
+        }
+        sb.append("- Skill 正文已给出该 ID 和参数 -> 直接调用对应执行器：")
+                .append("SQL -> sql_registry_exec(sqlId=..., params=...)；")
+                .append("SCRIPT -> script_exec(scriptId=..., params=...)；")
+                .append("API -> router_tool(paramsJson={\"toolId\":...})。\n")
+                .append("- 参数定义未知 -> 用 toolMetaInfo(toolId=\"").append(id).append("\") 查询。\n");
+        return sb.toString();
+    }
+
+    private static String truncate(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max) + "...[截断]";
     }
 
     private static List<String> unknownTags(List<String> requested, java.util.Set<String> known) {

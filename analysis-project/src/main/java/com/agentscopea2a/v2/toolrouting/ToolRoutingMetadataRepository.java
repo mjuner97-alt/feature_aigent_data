@@ -23,6 +23,11 @@ public class ToolRoutingMetadataRepository {
     private static final Logger log = LoggerFactory.getLogger(ToolRoutingMetadataRepository.class);
     private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() { };
 
+    /** 统一 SELECT 列清单（metric_caliber/source 为 P0' additive 可空列，存量行 NULL）。 */
+    private static final String SELECT_COLUMNS =
+            "SELECT tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, "
+                    + "priority, enabled, updated_at, metric_caliber, source";
+
     private final DataSource dataSource;
     private final ObjectMapper objectMapper;
     private final ToolRoutingTagDictionary tagDictionary;
@@ -50,8 +55,7 @@ public class ToolRoutingMetadataRepository {
         if (snapshot != null && cacheTtlMillis > 0 && System.currentTimeMillis() - cachedAt < cacheTtlMillis) {
             return snapshot;
         }
-        String sql = "SELECT tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, priority, enabled, updated_at "
-                + "FROM tool_route_metadata WHERE enabled = TRUE ORDER BY priority DESC, tool_id";
+        String sql = SELECT_COLUMNS + " FROM tool_route_metadata WHERE enabled = TRUE ORDER BY priority DESC, tool_id";
         List<ToolRoutingMetadata> result = new ArrayList<>();
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql);
@@ -78,8 +82,7 @@ public class ToolRoutingMetadataRepository {
 
     public List<ToolRoutingMetadata> findAll() {
         ensureTable();
-        String sql = "SELECT tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, priority, enabled, updated_at "
-                + "FROM tool_route_metadata ORDER BY priority DESC, tool_id";
+        String sql = SELECT_COLUMNS + " FROM tool_route_metadata ORDER BY priority DESC, tool_id";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -98,8 +101,7 @@ public class ToolRoutingMetadataRepository {
     private Optional<ToolRoutingMetadata> findByToolId(String toolId, boolean enabledOnly) {
         ensureTable();
         // 同 toolId 可有 (tool_id, tool_type) 多行: 启用行优先 (路由寻址语义), 其次优先级
-        String sql = "SELECT tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, priority, enabled, updated_at "
-                + "FROM tool_route_metadata WHERE tool_id = ?" + (enabledOnly ? " AND enabled = TRUE" : "")
+        String sql = SELECT_COLUMNS + " FROM tool_route_metadata WHERE tool_id = ?" + (enabledOnly ? " AND enabled = TRUE" : "")
                 + " ORDER BY enabled DESC, priority DESC, tool_type";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -150,10 +152,11 @@ public class ToolRoutingMetadataRepository {
         // ON DUPLICATE KEY UPDATE 不能更新主键列 (openGauss 限制): tool_type 已入复合主键,
         // 冲突行即同 (tool_id, tool_type), 无需也无权再更新它
         String sql = "INSERT INTO tool_route_metadata "
-                + "(tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, priority, enabled, updated_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, now()) ON DUPLICATE KEY UPDATE "
+                + "(tool_id, tool_type, description, topic_tags, metric_tags, dimension_tags, priority, enabled, updated_at, metric_caliber, source) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, now(), ?, ?) ON DUPLICATE KEY UPDATE "
                 + "description=VALUES(description), topic_tags=VALUES(topic_tags), metric_tags=VALUES(metric_tags), "
-                + "dimension_tags=VALUES(dimension_tags), priority=VALUES(priority), enabled=VALUES(enabled), updated_at=now()";
+                + "dimension_tags=VALUES(dimension_tags), priority=VALUES(priority), enabled=VALUES(enabled), "
+                + "metric_caliber=VALUES(metric_caliber), source=VALUES(source), updated_at=now()";
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, metadata.toolId());
@@ -164,6 +167,8 @@ public class ToolRoutingMetadataRepository {
             statement.setString(6, json(metadata.dimensionTags()));
             statement.setInt(7, metadata.priority());
             statement.setBoolean(8, metadata.enabled());
+            statement.setString(9, metadata.metricCaliber());
+            statement.setString(10, metadata.source());
             boolean updated = statement.executeUpdate() > 0;
             if (updated) {
                 invalidateCache();
@@ -186,7 +191,8 @@ public class ToolRoutingMetadataRepository {
                 parse(resultSet.getString("topic_tags")), parse(resultSet.getString("metric_tags")),
                 parse(resultSet.getString("dimension_tags")),
                 resultSet.getInt("priority"), resultSet.getBoolean("enabled"),
-                updatedAt == null ? null : updatedAt.toLocalDateTime());
+                updatedAt == null ? null : updatedAt.toLocalDateTime(),
+                resultSet.getString("metric_caliber"), resultSet.getString("source"));
     }
 
     private List<String> parse(String value) {
@@ -221,11 +227,16 @@ public class ToolRoutingMetadataRepository {
                     + "tool_id VARCHAR(128) NOT NULL, tool_type VARCHAR(16) NOT NULL,"
                     + "description VARCHAR(3000) NOT NULL DEFAULT '', topic_tags TEXT NOT NULL DEFAULT '[]', metric_tags TEXT NOT NULL DEFAULT '[]',"
                     + "dimension_tags TEXT NOT NULL DEFAULT '[]', priority INT NOT NULL DEFAULT 0,"
-                    + "enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP NOT NULL DEFAULT now(),"
+                    + "enabled BOOLEAN NOT NULL DEFAULT TRUE, metric_caliber VARCHAR(2000), source VARCHAR(64),"
+                    + "created_at TIMESTAMP NOT NULL DEFAULT now(),"
                     + "updated_at TIMESTAMP NOT NULL DEFAULT now(), PRIMARY KEY (tool_id, tool_type))";
             try (Connection connection = dataSource.getConnection();
                  PreparedStatement statement = connection.prepareStatement(ddl)) {
                 statement.execute();
+                // P0' additive 可空列 (tool_search 口径行 + Tier 打标): 存量行 NULL, 行为字节一致。
+                // openGauss 无 ADD COLUMN IF NOT EXISTS, 照 topic_tags 的重复列吞错模式。
+                ensureAddColumn(connection, "metric_caliber", "VARCHAR(2000)");
+                ensureAddColumn(connection, "source", "VARCHAR(64)");
                 try (PreparedStatement addColumn = connection.prepareStatement(
                         "ALTER TABLE tool_route_metadata ADD COLUMN topic_tags TEXT NOT NULL DEFAULT '[]'")) {
                     try {
@@ -251,6 +262,24 @@ public class ToolRoutingMetadataRepository {
     private static boolean isDuplicateColumn(SQLException error) {
         return "42701".equals(error.getSQLState())
                 || (error.getMessage() != null && error.getMessage().toLowerCase().contains("already exists"));
+    }
+
+    /**
+     * P0' additive 可空列补齐（metric_caliber / source）：存量表缺列时 ALTER，已存在吞错。
+     * 失败静默下次启动重试（与主键迁移同一纪律）。
+     */
+    private void ensureAddColumn(Connection connection, String column, String definition) {
+        String sql = "ALTER TABLE tool_route_metadata ADD COLUMN " + column + " " + definition;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.execute();
+            log.info("tool_route_metadata: added column {} ({})", column, definition);
+        } catch (SQLException e) {
+            if (isDuplicateColumn(e)) {
+                log.debug("tool_route_metadata.{} already exists: {}", column, e.getMessage());
+            } else {
+                log.warn("tool_route_metadata ADD COLUMN {} failed (will retry): {}", column, e.getMessage());
+            }
+        }
     }
 
     /**

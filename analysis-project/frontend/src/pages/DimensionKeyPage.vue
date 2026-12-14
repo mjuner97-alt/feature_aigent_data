@@ -55,7 +55,7 @@ const REGEX_TAG_HINTS: Record<string, string> = {
 /** 白名单键的 value 分型提示 (后端保存期强校验, 此处仅引导) */
 const VALUE_HINTS: Record<string, string> = {
   versionPlan: '版本标准值 (2026年10月份版本 / 2026年10月延后版) 或锚点 (THIS_V / YEAR_V / HALF_V:1|2 / LAST:3V / DELAYED)',
-  vestQuarter: '季度标准值 (2026年4季度) 或锚点 THIS_Q',
+  vestQuarter: '季度标准值 (2026年4季度) 或锚点 THIS_Q / Q_ALL (全季枚举当年1~4季度, 可带年份 Q_ALL@2026)',
   deptName: '部门标准名 (杭州开发一部 / 杭州服务支持部 / 杭州技术部 / 云计算实验室)',
 };
 
@@ -66,7 +66,7 @@ const VALUE_HINTS: Record<string, string> = {
  */
 const RULE_HINTS: Record<string, string> = {
   versionPlan: '标准值 2026年10月份版本、2026年10月延后版；口语 202610版本、十月版、4月、2026年10月；锚点 今年以来/全年/各月(YEAR_V)、上半年/下半年(HALF_V:1|2, 可带年份如 25年上半年→HALF_V:1@2025)、近N个版本/近N个月(LAST:{n}V, 按在建最后一版月序前推)、目前/当前/在建版本(THIS_V)、延后版(DELAYED)',
-  vestQuarter: '标准值 2026年4季度；口语 Q1、一季度；锚点 当季/在建季度(THIS_Q)',
+  vestQuarter: '标准值 2026年4季度；口语 Q1、一季度；锚点 当季/在建季度(THIS_Q)、全季 各个季度/四个季度/各季度(Q_ALL, 执行期展开当年1~4季度; 可带年份如 2026年各个季度→Q_ALL@2026; 「近/过去四个季度」不命中)',
   deptName: '标准枚举 杭州开发一部~五部、杭州服务支持部、杭州技术部、云计算实验室；口语缩写 杭一/杭二部/杭开一 自动归一',
   timeRange: '词表封闭词 (本周/上周/今天/下周/近7天/近30天/交付周到投产 等) + 内置正则 (代码 TimeRangeExtractor, 无需配置): '
     + '近N天(含近58天)、截至X日、X日到X日、M月A日到B日、未来X周/下X周、近X周(反问历史/未来)、T-X、R-X、临近交付X周内; '

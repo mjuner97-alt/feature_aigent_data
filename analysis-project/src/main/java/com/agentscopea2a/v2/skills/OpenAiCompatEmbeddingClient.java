@@ -69,6 +69,11 @@ public class OpenAiCompatEmbeddingClient implements EmbeddingClient {
 
     @Override
     public float[] embed(String text) {
+        return embed(text, 30_000);
+    }
+
+    @Override
+    public float[] embed(String text, int timeoutMillis) {
         if (text == null || text.isBlank()) return null;
         try {
             String body = MAPPER.writeValueAsString(Map.of("model", model, "input", text));
@@ -76,7 +81,8 @@ public class OpenAiCompatEmbeddingClient implements EmbeddingClient {
                     apiKey == null || apiKey.isBlank()
                             ? Map.of()
                             : Map.of("Authorization", "Bearer " + apiKey);
-            String resp = HttpClient.postJson(endpoint, body, headers);
+            String resp = HttpClient.postJson(endpoint, body, headers,
+                    java.time.Duration.ofMillis(Math.max(1, timeoutMillis)));
             if (resp == null || resp.isBlank()) return null;
             JsonNode root = MAPPER.readTree(resp);
             JsonNode vec = root.path("data").path(0).path("embedding");

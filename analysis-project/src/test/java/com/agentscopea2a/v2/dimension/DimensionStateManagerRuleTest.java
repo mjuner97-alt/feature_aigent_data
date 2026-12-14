@@ -274,6 +274,126 @@ class DimensionStateManagerRuleTest {
                 analysis.getExplicitDimensions().getTimeDimension().getValues());
     }
 
+    // ==================== 季度全季口语词 Q_ALL（季度全季口语词Q_ALL锚点方案.md §3.2/§3.3） ====================
+
+    private static final List<DimensionKeyConfig.AliasMapping> Q_ALL_ALIASES = List.of(
+            new DimensionKeyConfig.AliasMapping("各个季度", "Q_ALL"),
+            new DimensionKeyConfig.AliasMapping("各季度", "Q_ALL"),
+            new DimensionKeyConfig.AliasMapping("全年四个季度", "Q_ALL"),
+            new DimensionKeyConfig.AliasMapping("四个季度", "Q_ALL"));
+
+    private DimensionStateManager qAllManager() {
+        return managerWithVocab(new DimensionKeyConfig(3L, "vestQuarter",
+                "季度", true, Q_ALL_ALIASES, true, null));
+    }
+
+    @Test
+    void quarterAllVocabHitsInheritNearestPrecedingYear() {
+        DimensionStateManager manager = qAllManager();
+
+        // 拍板 A-1 就近继承：年份与 alias 之间隔着部门词+空格也继承
+        var analysis = manager.analyzeQuestionRuleBased("杭州一部2026年 四个季度的检出率");
+        var time = analysis.getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("Q_ALL@2026"), time.getValues());
+
+        // 紧邻年份
+        assertEquals(List.of("Q_ALL@2027"),
+                manager.analyzeQuestionRuleBased("2027年各季度的达标率")
+                        .getExplicitDimensions().getTimeDimension().getValues());
+
+        // 2 位年归一 2000+yy（与词表 @yyyy 升级同口径）
+        assertEquals(List.of("Q_ALL@2025"),
+                manager.analyzeQuestionRuleBased("25年各个季度的缺陷数")
+                        .getExplicitDimensions().getTimeDimension().getValues());
+
+        // 无年份 token → 裸锚点，执行期 anchorYear 落当前年
+        assertEquals(List.of("Q_ALL"),
+                manager.analyzeQuestionRuleBased("各个季度的达标率")
+                        .getExplicitDimensions().getTimeDimension().getValues());
+    }
+
+    @Test
+    void quarterAllNegationPrefixGuardSkipsRollingSemantics() {
+        DimensionStateManager manager = qAllManager();
+
+        // 拍板 B-1：「近/最近/过去/前 + 四个季度」是滚动近4季语义，护栏跳过
+        // —— 不产出 Q_ALL、不屏蔽 span，走既有缺省口径（与现状一致）
+        assertNull(manager.analyzeQuestionRuleBased("近四个季度的达标率")
+                .getExplicitDimensions().getTimeDimension());
+        assertNull(manager.analyzeQuestionRuleBased("最近四个季度的研发周期")
+                .getExplicitDimensions().getTimeDimension());
+        assertNull(manager.analyzeQuestionRuleBased("过去四个季度的缺陷密度")
+                .getExplicitDimensions().getTimeDimension());
+        assertNull(manager.analyzeQuestionRuleBased("前四个季度的达标率")
+                .getExplicitDimensions().getTimeDimension());
+    }
+
+    @Test
+    void quarterAllCoexistsWithExplicitQuarterAndDedups() {
+        DimensionStateManager manager = qAllManager();
+
+        // 正则轨显式季度 + 词表轨 Q_ALL 并存（regex 先收、vocab 后并，保序）
+        assertEquals(List.of("2026年1季度", "Q_ALL@2026"),
+                manager.analyzeQuestionRuleBased("2026年1季度和各个季度的对比")
+                        .getExplicitDimensions().getTimeDimension().getValues());
+
+        // 「全年四个季度」长 alias 与裸「四个季度」同值去重
+        assertEquals(List.of("Q_ALL@2026"),
+                manager.analyzeQuestionRuleBased("2026年全年四个季度的检出率")
+                        .getExplicitDimensions().getTimeDimension().getValues());
+    }
+
+    @Test
+    void quarterAllDoesNotTriggerQuantifierNarrowing() {
+        // 季度×版本量词收窄（时间识别批量缺陷修复方案 §2）：Q_ALL 非标准季度形态
+        // quarterToMonthVersions 为空 → 收窄不触发，量词锚点 YEAR_V 不剥；
+        // 版本轨存在时季度按既有败者抑制让位（TimeDimension 落 VERSION）
+        DimensionStateManager manager = managerWithVocab(
+                new DimensionKeyConfig(1L, "versionPlan", "版本计划", true,
+                        List.of(new DimensionKeyConfig.AliasMapping("各版本", "YEAR_V")), true, null),
+                new DimensionKeyConfig(3L, "vestQuarter", "季度", true, Q_ALL_ALIASES, true, null));
+        var time = manager.analyzeQuestionRuleBased("2026年各个季度各版本的达标率")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertEquals(List.of("YEAR_V"), time.getValues());
+    }
+
+    @Test
+    void quarterAllStripsSameYearVersionYearAnchor() {
+        // 内网 12/11 bug：「今年四个季度」的"今年"→YEAR_V 词表锚点与 Q_ALL 同年共存，
+        // 修复前按"版本胜"败者抑制把季度整轮丢掉（vestQuarter=[] → 落全年 12 版口径）；
+        // 修复后同年非量词年锚点让位，季度粒度胜出（裸 Q_ALL 执行期落当前年）
+        DimensionStateManager manager = managerWithVocab(
+                new DimensionKeyConfig(1L, "versionPlan", "版本计划", true,
+                        List.of(new DimensionKeyConfig.AliasMapping("今年", "YEAR_V")), true, null),
+                new DimensionKeyConfig(3L, "vestQuarter", "季度", true, Q_ALL_ALIASES, true, null));
+        var time = manager.analyzeQuestionRuleBased("杭州三部今年四个季度的缺陷密度")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("Q_ALL"), time.getValues());
+    }
+
+    @Test
+    void quarterAllStripsQualifiedYearAnchorOfSameYear() {
+        // 正则轨年锚点（"2026年度"→YEAR_V@2026）与 Q_ALL@2026 同年也让位
+        DimensionStateManager manager = qAllManager();
+        var time = manager.analyzeQuestionRuleBased("2026年度四个季度的达标率")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("Q_ALL@2026"), time.getValues());
+    }
+
+    @Test
+    void quarterAllKeepsCrossYearAnchor() {
+        // 跨年不剥：YEAR_V@2025 与 Q_ALL@2026 并存 → 版本胜败者抑制（既有口径），季度不抢
+        DimensionStateManager manager = qAllManager();
+        var time = manager.analyzeQuestionRuleBased("2025年度2026年四个季度的对比")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertEquals(List.of("YEAR_V@2025"), time.getValues());
+    }
+
     @Test
     void vocabHitInsideDateRangeSpanIsShielded() {
         // "10月1日到10月15日" 是 timeRange 绝对日期区间 span，词表 alias "1月" 不得在区间内误收
