@@ -2815,8 +2815,8 @@ public class PptAnomalyService {
         return renderSlidePreview(versionId, pageNo);
     }
 
-    /** 生成指定页面的可访问预览图片。 */
-    private Resource renderSlidePreview(long versionId, int pageNo) {
+    /** 供已校验页面权限或已锁定并核验分派收件人的调用方读取原页，避免邮件重复查询页面归属。 */
+    Resource renderSlidePreview(long versionId, int pageNo) {
         Path original = originalPptPath(versionId);
         // 预览图片按版本及页码缓存，首次访问时才渲染原始 PPT。
         Path target = storageDir.resolve("previews-v2").resolve(Long.toString(versionId)).resolve(pageNo + ".png");

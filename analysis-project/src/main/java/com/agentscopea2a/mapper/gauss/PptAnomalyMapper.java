@@ -66,7 +66,8 @@ public interface PptAnomalyMapper {
             @Param("sentAt") java.time.LocalDateTime sentAt);
 
     record AssignmentNotice(String eventId, long versionId, long findingId, String recipient,
-                            String department, String previousDepartment, String previousHandlers) {}
+                            String department, String previousDepartment, String previousHandlers,
+                            boolean manualCreation) {}
     /** 登记经办人调整收到的单条待发送通知。 */
     int enqueueAssignmentNotice(@Param("event") String event, @Param("version") long version,
     /** 读取待发送的人工分派通知。 */

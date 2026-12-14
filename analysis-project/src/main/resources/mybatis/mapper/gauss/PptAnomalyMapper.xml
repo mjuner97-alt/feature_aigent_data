@@ -299,10 +299,16 @@
         INSERT INTO digital_qa_ppt_assignment_notice(event_id,version_id,finding_id,recipient,previous_department,previous_handlers)
         VALUES (#{event},#{version},#{finding},#{recipient},#{previousDepartment,jdbcType=VARCHAR},#{previousHandlers})
     </insert>
+    <!-- 人工创建时没有原部门且原名单为空。旧任务缺少快照或后续调整经办人时仍按调整通知处理。 -->
+    <sql id="assignmentNoticeColumns">
+        n.event_id,n.version_id,n.finding_id,n.recipient,f.feedback_department AS department,
+        n.previous_department,n.previous_handlers,
+        CASE WHEN f.content_fingerprint LIKE 'manual:%' AND n.previous_department IS NULL
+                  AND n.previous_handlers='[]' THEN TRUE ELSE FALSE END AS manual_creation
+    </sql>
     <!-- 读取待发送的人工分派通知。 -->
     <select id="pendingAssignmentNotices" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AssignmentNotice">
-        SELECT n.event_id,n.version_id,n.finding_id,n.recipient,f.feedback_department AS department,
-               n.previous_department,n.previous_handlers
+        SELECT <include refid="assignmentNoticeColumns"/>
         FROM digital_qa_ppt_assignment_notice n
         JOIN digital_qa_ppt_finding f ON f.id=n.finding_id
         JOIN digital_qa_ppt_material_version v ON v.id=n.version_id
@@ -314,8 +320,7 @@
     </select>
     <!-- 锁定指定调整事件与收件人的待发送通知。 -->
     <select id="lockAssignmentNotice" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AssignmentNotice">
-        SELECT n.event_id,n.version_id,n.finding_id,n.recipient,f.feedback_department AS department,
-               n.previous_department,n.previous_handlers
+        SELECT <include refid="assignmentNoticeColumns"/>
         FROM digital_qa_ppt_assignment_notice n
         JOIN digital_qa_ppt_finding f ON f.id=n.finding_id
         WHERE n.event_id=#{event} AND n.recipient=#{recipient} AND n.status IN ('PENDING','FAILED')

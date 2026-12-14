@@ -506,7 +506,7 @@ public class PptAnomalyController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "名单中有无法识别的人员");
         }
         try {
-            boolean originalAttached = notifier.sendManual(versionId, service.versionMailLabel(versionId), department, to, cc, userId);
+            boolean originalAttached = notifier.sendManual(versionId, department, to, cc, userId);
             return ResponseEntity.noContent().header("X-Ppt-Original-Attached", Boolean.toString(originalAttached)).build();
         } catch (ResponseStatusException failure) {
             throw failure;

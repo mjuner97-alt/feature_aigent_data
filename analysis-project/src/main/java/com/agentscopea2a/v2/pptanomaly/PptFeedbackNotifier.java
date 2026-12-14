@@ -263,9 +263,10 @@ public class PptFeedbackNotifier {
             return;
         }
         var cc = configuredRecipients(saved.ccJson()).stream().filter(id -> !to.contains(id)).toList();
-        String label = persistence.noticeMaterial(version).mailLabel();
+        var material = persistence.noticeMaterial(version);
+        String label = material.mailLabel();
         String url = link(version, department, baseUrl);
-        String subject = reportSubject(label, department, analysis.pendingCount());
+        String subject = reportSubject(material, department, analysis.findingCount(), analysis.pendingCount());
         if (!automaticNotificationsEnabled(version)) return;
         var reportFiles = reportMailFiles.getObject().prepare(version, department, analysis.findingIds(), null);
         String body = reportBody(version, label, department, url, analysis);
@@ -353,24 +354,13 @@ public class PptFeedbackNotifier {
                     + "&finding=" + notice.findingId() + "&exact=1";
             var material = persistence.noticeMaterial(notice.versionId());
             boolean analyzed = PptFeedbackMailTable.isAnalyzed(finding.status());
-            String subject = "【分析经办人调整】《" + material.mailLabel() + "》"
+            if (!automaticNotificationsEnabled(notice.versionId())) return;
+            String subject = (notice.manualCreation() ? "【新增分析事项】" : "【分析经办人调整】")
+                    + "《" + material.mailLabel() + "》"
                     + (analyzed ? "已反馈事项的通知" : "待分析事项的通知");
             List<String> to = List.of(notice.recipient());
-            List<String> previousHandlers = previousAssignmentHandlers(notice.previousHandlers());
             String department = notice.department() == null ? notice.previousDepartment() : notice.department();
             List<String> cc = List.of();
-            String previousLabel = previousAssignmentLabel(notice.previousDepartment(), previousHandlers);
-            String link = "<a href=\"" + HtmlUtils.htmlEscape(url) + "\">查看事项</a>";
-            String action = analyzed ? "该事项已反馈，您可以" + link + "及反馈结果。"
-                    : "请于1个小时内" + link + "并反馈分析结果。";
-            String body = "<p>您好：</p><p style=\"text-indent:2em;\">您被指定为一条事项的经办人（责任部门："
-                    + HtmlUtils.htmlEscape(department == null ? "未归属" : department)
-                    + "，原经办人：" + HtmlUtils.htmlEscape(previousLabel) + "）。"
-                    + action + "</p>" + feedbackFooter(notice.versionId(), department);
-            var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
-                    null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
-                    to, "METRIC", cc);
-            if (!automaticNotificationsEnabled(notice.versionId())) return;
             // 历史分派可能只有原部门，不能用旧部门生成新经办人的分析稿。
             var currentDepartments = findingDepartments(finding.departments());
             String scope = notice.department() != null && currentDepartments.contains(notice.department()) ? notice.department()
@@ -378,8 +368,16 @@ public class PptFeedbackNotifier {
             var ids = scope == null ? Set.of(notice.findingId()) : persistence.findings(notice.versionId()).stream()
                     .filter(row -> belongsToDepartment(row.departments(), scope))
                     .map(PptAnomalyMapper.FindingRow::id).collect(Collectors.toSet());
-            var files = reportMailFiles.getObject().prepare(notice.versionId(),
+            var attachments = reportMailFiles.getObject();
+            var files = attachments.prepare(notice.versionId(),
                     scope == null ? "当前事项" : scope, ids, null);
+            // Word 生成时已缓存原页，正文只取当前事项对应的一张图。
+            String body = assignmentBody(notice, url, analyzed)
+                    + attachments.inlineSlide(notice.versionId(), finding.page())
+                    + feedbackFooter(notice.versionId(), department);
+            var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
+                    null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
+                    to, "METRIC", cc);
             try {
                 sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
             } catch (RuntimeException e) {
@@ -397,6 +395,22 @@ public class PptFeedbackNotifier {
         });
     }
 
+    /** 区分手动新增和后续调整，已反馈事项只提示查看结果。 */
+    private String assignmentBody(PptAnomalyMapper.AssignmentNotice notice, String url, boolean analyzed) {
+        String intro = "您有一条新增的分析事项";
+        if (!notice.manualCreation()) {
+            intro = "您被指定为一条事项的经办人";
+            var handlers = previousAssignmentHandlers(notice.previousHandlers());
+            if (!handlers.isEmpty()) {
+                intro += "（原经办人：" + HtmlUtils.htmlEscape(previousAssignmentLabel(handlers)) + "）";
+            }
+        }
+        String link = "<a href=\"" + HtmlUtils.htmlEscape(url) + "\">查看事项</a>";
+        String action = analyzed ? "。该事项已反馈，您可以" + link + "及反馈结果。"
+                : "，请于1个小时内" + link + "并反馈分析结果。";
+        return "<p>您好：</p><p style=\"text-indent:2em;\">" + intro + action + "</p>";
+    }
+
     /** 解析调整前的经办人快照。 */
     private List<String> previousAssignmentHandlers(String storedHandlers) {
         if (storedHandlers == null) return List.of();
@@ -407,17 +421,15 @@ public class PptFeedbackNotifier {
         }
     }
 
-    /** 将调整前的部门和经办人组合为邮件展示文字。 */
-    private String previousAssignmentLabel(String department, List<String> handlers) {
-        if (handlers.isEmpty()) return "无";
+    /** 批量读取原经办人姓名，人员台账缺失时显示账号。 */
+    private String previousAssignmentLabel(List<String> handlers) {
         var names = new LinkedHashMap<String, String>();
         for (var person : people.selectByUserIds(handlers)) {
             if (person.getName() != null && !person.getName().isBlank()) {
                 names.putIfAbsent(person.getUserId(), person.getName());
             }
         }
-        String handlerNames = handlers.stream().map(id -> names.getOrDefault(id, id)).collect(Collectors.joining("、"));
-        return department == null || department.isBlank() ? handlerNames : department + " " + handlerNames;
+        return handlers.stream().map(id -> names.getOrDefault(id, id)).collect(Collectors.joining("、"));
     }
 
     /** 优先采用当前请求的浏览器访问来源及上下文路径。 */
@@ -618,16 +630,20 @@ public class PptFeedbackNotifier {
 
     /** 按部门事项总数与稿件阶段生成上传后的邮件主题。 */
     static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material, String department, int count) {
-        String prefix = count == 0 ? "【暂不涉及我部内容】" : "【涉及我部内容" + count + "个】";
-        String stage = PptAnalysisNaming.stage(material.versionName(), material.versionNo());
-        String action = material.hasEarlierSameStage() ? "更新" : "分析";
-        return prefix + "（" + stage + "材料" + action + "）"
-                + PptAnalysisNaming.materialName(material.fileName()) + "--" + department;
+        // 上传通知只列涉及总数，同一阶段再次上传时保留“更新”提示。
+        return analysisPrefix(count, 0) + subjectSuffix(material, department, material.hasEarlierSameStage());
     }
 
-    /** 生成自动分析通知使用的材料和版本主题。 */
-    private static String automaticSubject(PptAnomalyMapper.NoticeMaterial material) {
-        return "《" + material.mailLabel() + "》V" + material.versionNo() + "稿分析事项的通知";
+    /** 统一各材料类型的稿件阶段、原始材料名和收件部门格式。 */
+    private static String subjectSuffix(PptAnomalyMapper.NoticeMaterial material, String department, boolean update) {
+        String stage = PptAnalysisNaming.stage(material.versionName(), material.versionNo());
+        return "（" + stage + (update ? "材料更新）" : "材料分析）")
+                + PptAnalysisNaming.materialName(material.fileName()) + "-" + department;
+    }
+
+    /** 催复仅统计本次截止时间分组内去重后的逾期事项。 */
+    static String reminderSubject(PptAnomalyMapper.NoticeMaterial material, String department, int overdue) {
+        return "【催复，存在" + overdue + "项待分析反馈】" + subjectSuffix(material, department, false);
     }
 
     /** 按北京时间每分钟检查待发送通知和到期提醒。 */
@@ -685,7 +701,7 @@ public class PptFeedbackNotifier {
         var to = group.stream().map(PptAnomalyMapper.FeedbackReminder::recipient).distinct().toList();
         var cc = supervisors(version, department, to);
         String url = link(version, department, baseUrl);
-        String subject = "【催复，存在" + ids.size() + "项待分析反馈】" + automaticSubject(material);
+        String subject = reminderSubject(material, department, ids.size());
         var now = LocalDateTime.now(CHINA);
         String body = reminderBody(version, department, ids.size(), url, group.get(0).deadline(), now, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
@@ -704,16 +720,17 @@ public class PptFeedbackNotifier {
     }
 
     /** 复用部门分析稿与原稿附件发送手动通知。 */
-    boolean sendManual(long versionId, String materialLabel, String department, List<String> to, List<String> cc, String operator) {
+    boolean sendManual(long versionId, String department, List<String> to, List<String> cc, String operator) {
         String url = link(versionId, department, requestBaseUrl());
         return Boolean.TRUE.equals(transaction.execute(status -> {
             if (!"ANALYZED".equals(persistence.lockVersion(versionId))) {
                 throw new IllegalStateException("材料未完成识别");
             }
             var analysis = departmentAnalysis(versionId, department, true);
-            String subject = reportSubject(materialLabel, department, analysis.pendingCount());
+            var material = persistence.noticeMaterial(versionId);
+            String subject = reportSubject(material, department, analysis.findingCount(), analysis.pendingCount());
             var reportFiles = reportMailFiles.getObject().prepare(versionId, department, analysis.findingIds(), operator);
-            String body = reportBody(versionId, materialLabel, department, url, analysis);
+            String body = reportBody(versionId, material.mailLabel(), department, url, analysis);
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
@@ -725,10 +742,15 @@ public class PptFeedbackNotifier {
         }));
     }
 
-    /** 根据待分析事项数量生成结果报告主题。 */
-    private String reportSubject(String materialLabel, String department, long pendingCount) {
-        String prefix = pendingCount == 0 ? "【材料分析】" : "【材料分析，存在" + pendingCount + "项待分析反馈】";
-        return prefix + "《" + materialLabel + "》-" + department;
+    /** 手动通知和自动完成报告使用同一部门进度，不沿用上传时的“更新”提示。 */
+    static String reportSubject(PptAnomalyMapper.NoticeMaterial material, String department, int total, long pending) {
+        return analysisPrefix(total, pending) + subjectSuffix(material, department, false);
+    }
+
+    /** 无事项和已完成时都省略待反馈数量。 */
+    private static String analysisPrefix(int total, long pending) {
+        if (total == 0) return "【暂不涉及我部内容】";
+        return "【涉及我部内容" + total + "个" + (pending > 0 ? "，存在" + pending + "项待分析反馈" : "") + "】";
     }
 
     /** 组装结果报告正文、事项表和必要的附件说明。 */

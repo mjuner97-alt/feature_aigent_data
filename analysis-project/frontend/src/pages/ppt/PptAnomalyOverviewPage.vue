@@ -112,6 +112,19 @@ const notifyError = ref('');
 const notifyLoading = ref(false);
 const notifyDepartmentOpen = ref(false);
 const notifyDepartment = ref('');
+/** 预览按部门全部事项计算，与当前选中的“我的事项”及经办人数无关。 */
+const reportPreview = computed(() => {
+  const department = notifyDepartment.value;
+  const items = departmentFindings.value.filter(item => item.departments.includes(department));
+  const total = items.length;
+  const pending = items.filter(item => !isFeedbackComplete(item)).length;
+  const progress = pending ? `，存在${pending}项待分析反馈` : '';
+  const prefix = total ? `【涉及我部内容${total}个${progress}】` : '【暂不涉及我部内容】';
+  // 服务端 mailLabel 末尾固定为“-初稿”或“-终稿”，材料名本身也可能包含连字符。
+  const label = directory.value?.materialMailLabel ?? '';
+  const title = label.replace(/^(.*)-(初稿|终稿)$/, '（$2材料分析）$1');
+  return { total, subject: `${prefix}${title}-${department}` };
+});
 const notifyDefaults = ref<PptReportRecipients>({ to: [], cc: [], names: {} });
 let notificationRequestId = 0;
 const saveError = ref('');
@@ -814,11 +827,11 @@ onMounted(async () => {
         </header>
         <div class="report-mail-preview__subject">
           <span>标题</span>
-          <strong>【材料分析】《{{ directory.materialMailLabel }}》-{{ notifyDepartment }}</strong>
+          <strong>{{ reportPreview.subject }}</strong>
         </div>
         <div class="report-mail-preview__body">
           <p>各位好：</p>
-          <p class="report-mail-preview__paragraph">《{{ directory.materialMailLabel }}》材料分析如下，本期材料涉及到部门关注事项共{事项数}项，请点击链接参阅。</p>
+          <p class="report-mail-preview__paragraph">《{{ directory.materialMailLabel }}》材料分析如下，本期材料涉及到部门关注事项共{{ reportPreview.total }}项，请点击链接参阅。</p>
         </div>
       </section>
     </MailRecipientDialog>

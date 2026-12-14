@@ -1,6 +1,8 @@
 package com.agentscopea2a.v2.pptanomaly;
 
 import com.agentscopea2a.v2.skillManager.notification.NotificationSender.MailFile;
+import java.io.IOException;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -22,6 +24,21 @@ public class PptReportMailFiles {
         this.materials = materials;
         this.results = results;
         this.writer = writer;
+    }
+
+    /** 分派通知使用详情页的 PNG 预览，优先取配套 PDF，缺少 PDF 时渲染 PPT。 */
+    String inlineSlide(long versionId, int pageNo) {
+        // 收件人已在发送事务内核验，直接内嵌图片字节，避免邮件客户端请求受登录保护的地址。
+        var image = materials.renderSlidePreview(versionId, pageNo);
+        try (var input = image.getInputStream()) {
+            byte[] png = input.readAllBytes();
+            if (png.length == 0) throw new IOException("材料原页图片为空");
+            return "<p><strong>材料原页：</strong></p>"
+                    + "<img alt=\"材料原页\" width=\"900\" style=\"display:block;max-width:100%;height:auto\""
+                    + " src=\"data:image/png;base64," + Base64.getEncoder().encodeToString(png) + "\">";
+        } catch (IOException e) {
+            throw new IllegalStateException("无法读取通知所需的材料原页", e);
+        }
     }
 
     /** 按部门可见事项生成双附件，手动发送还需校验操作人的原件下载权限。 */
