@@ -1690,7 +1690,8 @@ onMounted(async () => {
 .cloud-feedback-option:has(input:focus-visible) { outline: 2px solid #2855c4; outline-offset: 2px; }
 .cloud-feedback-option :deep(.el-checkbox__inner) { width: 18px; height: 18px; border-color: #7895c8; }
 .cloud-feedback-option :deep(.el-checkbox__input.is-checked .el-checkbox__inner) { border-color: #2855c4; background: #2855c4; }
-.cloud-feedback-option :deep(.el-checkbox__inner::after) { top: 3px; left: 6px; }
+/* 沿用 Element Plus 的居中定位和选中动画，仅按 18px 方框放大对勾。 */
+.cloud-feedback-option :deep(.el-checkbox__inner::after) { width: 4px; height: 8px; border-width: 0 2px 2px 0; }
 .cloud-feedback-option :deep(.el-checkbox__label) { display: grid; gap: 3px; padding: 0; line-height: 1.4; }
 .cloud-feedback-title { color: #173b92; font-size: 15px; font-weight: 700; }
 .cloud-feedback-hint { color: #465b7c; font-size: 13px; }

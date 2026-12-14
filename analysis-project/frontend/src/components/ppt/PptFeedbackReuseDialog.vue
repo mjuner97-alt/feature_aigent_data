@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 搜索历史反馈来源并选择可复用的内容。 */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { Document, Loading, Search } from '@element-plus/icons-vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { Document, Loading, Search, View } from '@element-plus/icons-vue';
 import {
   feedbackReuseAttachmentUrl, feedbackReuseOptions, feedbackReusePreviewUrl, PptApiError,
   type PptFeedbackReuseOption,
@@ -15,6 +15,13 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; use: [PptFeedbackReuseOption[]] }>();
 const options = ref<PptFeedbackReuseOption[]>([]);
+const scope = ref<'mine' | 'all'>('mine');
+const mine = computed(() => options.value.filter(option => option.mine));
+const scopes = computed(() => [
+  { value: 'mine', label: `我的 (${mine.value.length})` },
+  { value: 'all', label: `全部 (${options.value.length})` },
+]);
+const visibleOptions = computed(() => scope.value === 'mine' ? mine.value : options.value);
 const selected = ref(new Map<string, PptFeedbackReuseOption>());
 const keyword = ref(props.originalTitle?.trim() ? feedbackPageTitle(props.originalTitle) : '');
 const appliedKeyword = ref('');
@@ -25,7 +32,17 @@ const unavailable = computed(() => failure.value === 'missing' || failure.value 
 const confirming = ref(false);
 let request: AbortController | undefined;
 
-const candidates = computed(() => options.value.map(option => {
+// 切回“我的”时移除不可见的他人反馈，避免确认时一并写入。
+watch(scope, value => {
+  preview.value = undefined;
+  if (value === 'mine') {
+    for (const [key, option] of selected.value) {
+      if (!option.mine) selected.value.delete(key);
+    }
+  }
+});
+
+const candidates = computed(() => visibleOptions.value.map(option => {
   const attachmentUrl = (name: string) => feedbackReuseAttachmentUrl(props.findingId, option.source.findingId, name);
   return { option, attachmentUrl, feedback: unpackFeedback(option.explanation, attachmentUrl) };
 }));
@@ -56,7 +73,8 @@ async function search(value: string) {
     const result = await feedbackReuseOptions(props.findingId, query, controller.signal);
     if (controller.signal.aborted) return;
     options.value = result;
-    if (initial && result.length === 1) selected.value.set(optionKey(result[0]!), result[0]!);
+    const [only] = visibleOptions.value;
+    if (initial && only && visibleOptions.value.length === 1) selected.value.set(optionKey(only), only);
   } catch (error) {
     if (controller.signal.aborted) return;
     options.value = [];
@@ -89,17 +107,18 @@ onBeforeUnmount(() => request?.abort());
 <template>
   <el-dialog :model-value="true" title="复用上一版反馈" class="ppt-feedback-reuse-dialog"
     append-to-body destroy-on-close align-center
-    :width="preview ? 'min(1040px, calc(100vw - 32px))' : 'min(720px, calc(100vw - 32px))'"
+    width="min(960px, calc(100vw - 32px))"
     :close-on-click-modal="false" :close-on-press-escape="!confirming" @close="emit('close')">
     <form v-if="!unavailable" class="reuse-search" role="search" aria-label="搜索上一版反馈"
       @submit.prevent="search(keyword)">
+      <el-segmented v-model="scope" class="reuse-scope" :options="scopes" :disabled="applying" aria-label="反馈人范围" />
       <el-input v-model="keyword" :prefix-icon="Search" placeholder="按 PPT 原页标题搜索" aria-label="搜索上一版反馈标题"
         clearable :disabled="applying" @clear="search('')" />
-      <el-button native-type="submit" :disabled="applying">搜索</el-button>
+      <el-button native-type="submit" type="primary" plain :disabled="applying">搜索</el-button>
     </form>
     <div class="reuse-layout" :class="{ 'with-preview': preview }">
-      <div class="reuse-results" :aria-busy="loading">
-        <div v-if="loading || failure || !options.length" class="reuse-state">
+      <div :key="scope" class="reuse-results" :aria-busy="loading">
+        <div v-if="loading || failure || !visibleOptions.length" class="reuse-state">
           <el-icon v-if="loading" class="reuse-state-icon is-loading" aria-hidden="true"><Loading /></el-icon>
           <el-icon v-else class="reuse-state-icon" aria-hidden="true"><Document /></el-icon>
           <div class="reuse-state-copy" role="status">
@@ -110,6 +129,10 @@ onBeforeUnmount(() => request?.abort());
             </template>
             <strong v-else-if="failure === 'forbidden'">当前账号无权复用该事项的反馈</strong>
             <strong v-else-if="failure === 'retry'">暂时无法加载上一版反馈</strong>
+            <template v-else-if="scope === 'mine' && options.length">
+              <strong>暂无我的反馈</strong>
+              <p>切换到“全部”可查看同部门其他人的反馈。</p>
+            </template>
             <template v-else-if="appliedKeyword">
               <strong>没有匹配的反馈</strong>
               <p>可更换关键词，或查看上一版的全部反馈。</p>
@@ -119,8 +142,10 @@ onBeforeUnmount(() => request?.abort());
           <el-button v-if="!loading && failure === 'retry'" link type="primary" @click="search(appliedKeyword)">
             重试
           </el-button>
+          <el-button v-else-if="!loading && !failure && options.length" link type="primary"
+            @click="scope = 'all'">查看全部反馈</el-button>
           <el-button v-else-if="!loading && !failure && appliedKeyword" link type="primary"
-            @click="keyword = ''; search('')">查看全部反馈</el-button>
+            @click="keyword = ''; search('')">清除搜索条件</el-button>
         </div>
         <template v-else>
           <div v-for="{ option, attachmentUrl, feedback } in candidates" :key="optionKey(option)" class="reuse-row"
@@ -133,12 +158,21 @@ onBeforeUnmount(() => request?.abort());
                   <span class="reuse-page">P{{ option.source.pageNo }}</span>
                   <span>{{ option.source.originalTitle?.trim() ? feedbackPageTitle(option.source.originalTitle) : '原始标题不可用' }}</span>
                 </span>
-                <span v-if="feedback.html" class="reuse-rich" v-html="feedback.html" />
-                <img v-for="name in feedback.files" :key="name" class="reuse-image"
-                  :src="attachmentUrl(name)" alt="反馈截图" loading="lazy" />
+                <span class="reuse-field">
+                  <span class="reuse-label">反馈人：</span>
+                  <span>{{ option.authorName }}<span v-if="option.mine" class="reuse-me">我</span></span>
+                </span>
+                <span class="reuse-field">
+                  <span class="reuse-label">反馈内容：</span>
+                  <span class="reuse-body">
+                    <span v-if="feedback.html" class="reuse-rich" v-html="feedback.html" />
+                    <img v-for="name in feedback.files" :key="name" class="reuse-image"
+                      :src="attachmentUrl(name)" alt="反馈截图" loading="lazy" />
+                  </span>
+                </span>
               </span>
             </button>
-            <el-button class="reuse-preview-link" link type="primary" @click="preview = option.source">
+            <el-button class="reuse-preview-link" :icon="View" link type="primary" @click="preview = option.source">
               查看 PPT 原页
             </el-button>
           </div>
@@ -156,7 +190,7 @@ onBeforeUnmount(() => request?.abort());
     <el-alert v-if="applyError" class="reuse-error" :title="applyError" type="error" :closable="false" />
     <template #footer>
       <div class="reuse-footer">
-        <span v-if="selected.size" role="status">已选 {{ selected.size }} 条</span>
+        <span v-if="!unavailable" role="status">已选 {{ selected.size }} 条</span>
         <div class="reuse-actions">
           <el-button @click="emit('close')">{{ unavailable ? '关闭' : '取消' }}</el-button>
           <el-button v-if="!unavailable" type="primary" :loading="applying" :disabled="!selected.size || loading || !!failure"
@@ -188,13 +222,28 @@ onBeforeUnmount(() => request?.abort());
   padding-top: 16px;
   border-top: 1px solid #e7edf5;
 }
-.reuse-results { display: grid; gap: 8px; max-height: 52vh; overflow: auto; padding: 3px; margin: -3px; }
+.reuse-scope {
+  --el-segmented-bg-color: #edf2fa;
+  --el-segmented-item-selected-bg-color: #275bc5;
+  --el-segmented-color: #475d78;
+  --el-border-radius-base: 8px;
+  height: 36px;
+  font-weight: 500;
+}
+.reuse-scope :deep(.el-segmented__item) { min-width: 94px; }
+/* 切换范围或加载结果时保持弹窗位置稳定，长列表只在内容区滚动。 */
+.reuse-layout {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+  height: min(54dvh, 540px, max(160px, 100dvh - 280px));
+}
+.reuse-results { display: flex; flex-direction: column; gap: 12px; overflow: auto; }
+.reuse-results > * { flex-shrink: 0; }
 .reuse-state {
+  flex-grow: 1;
   display: grid;
   justify-items: center;
   align-content: center;
   gap: 8px;
-  min-height: 166px;
   padding: 16px;
   border: 1px solid #e7edf5;
   border-radius: 8px;
@@ -213,7 +262,7 @@ onBeforeUnmount(() => request?.abort());
 .reuse-state-copy p { margin: 5px 0 0; color: #52627a; line-height: 1.5; }
 .reuse-option {
   display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: start;
-  gap: 10px; width: 100%; min-width: 0; padding: 12px 14px 6px;
+  gap: 12px; width: 100%; min-width: 0; padding: 16px 18px;
   text-align: left; background: transparent; color: #263a54; border: 0;
   border-radius: 8px; cursor: pointer; font: inherit;
 }
@@ -223,9 +272,18 @@ onBeforeUnmount(() => request?.abort());
   border: 1px solid #899bb1; border-radius: 4px; background: white; font-size: 12px; line-height: 1;
 }
 .is-selected .reuse-check { background: #225ac4; border-color: #225ac4; color: white; }
-.reuse-content { display: grid; gap: 8px; min-width: 0; }
-.reuse-source { display: flex; align-items: baseline; gap: 8px; color: #475d78; overflow-wrap: anywhere; }
-.reuse-page { flex: none; color: #2451af; font-weight: 600; }
+.reuse-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.reuse-source {
+  display: flex; align-items: baseline; gap: 10px; color: #172b49; overflow-wrap: anywhere;
+  font-size: 15px; font-weight: 600; line-height: 22px; margin: 0 116px 4px 0;
+}
+.reuse-page { flex: none; color: #2451af; background: #e6efff; padding: 0 8px; border-radius: 5px; font-size: 13px; }
+.reuse-field { display: grid; grid-template-columns: 5em minmax(0, 1fr); line-height: 1.6; overflow-wrap: anywhere; }
+.reuse-label { color: #60728c; }
+.reuse-me { color: #2359b9; background: #e6efff; font-size: 12px; margin-left: 8px; padding: 2px 6px; border-radius: 4px; }
+.reuse-body { min-width: 0; }
+.reuse-rich :deep(> :first-child) { margin-top: 0; }
+.reuse-rich :deep(> :last-child) { margin-bottom: 0; }
 .reuse-rich { display: block; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; line-height: 1.55; }
 .reuse-rich :deep(img), .reuse-image { display: block; max-width: 100%; max-height: 200px; object-fit: contain; }
 .reuse-rich :deep(table) { border-collapse: collapse; }
@@ -235,21 +293,26 @@ onBeforeUnmount(() => request?.abort());
 .reuse-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .reuse-actions > .el-button + .el-button { margin-left: 0; }
 .reuse-error { margin-top: 12px; }
-.reuse-search { display: flex; gap: 8px; margin-bottom: 14px; }
-.reuse-search > .el-input { min-width: 0; }
-.reuse-layout { display: grid; align-items: start; min-width: 0; }
+.reuse-search { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; margin-bottom: 18px; }
+.reuse-search > .el-input { min-width: 0; width: min(100%, 420px); justify-self: end; }
+.reuse-search > .el-button { height: 36px; }
 .reuse-layout.with-preview { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 16px; }
-.reuse-row { display: grid; border: 1px solid #e0e7f0; border-radius: 8px; }
+.reuse-row { position: relative; border: 1px solid #dbe4f0; border-radius: 10px; }
 .reuse-row:hover { border-color: #b5c7df; }
 .reuse-row.is-selected { background: #f0f6ff; border-color: #86a8df; }
-.reuse-preview-link { justify-self: end; margin: 0 14px 10px; }
+.reuse-row .reuse-preview-link { position: absolute; right: 14px; top: 15px; }
 .reuse-preview {
-  display: grid; align-content: start; min-width: 0; gap: 10px; max-height: 52vh; overflow: auto;
+  display: grid; align-content: start; min-width: 0; gap: 10px; overflow: auto;
   padding: 12px; border: 1px solid #e0e7f0; border-radius: 8px; background: #f7f9fc;
 }
 .reuse-preview-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #263a54; }
 @media (max-width: 680px) {
-  .reuse-layout.with-preview { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .with-preview .reuse-results, .reuse-preview { max-height: 29vh; }
+  .reuse-search { grid-template-columns: minmax(0, 1fr) auto; }
+  .reuse-scope { grid-column: 1 / -1; }
+  .reuse-search > .el-input { width: 100%; }
+  .reuse-layout.with-preview { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .reuse-option { padding: 12px; gap: 8px; }
+  .reuse-source { margin-right: 0; }
+  .reuse-row .reuse-preview-link { position: static; display: flex; margin: 0 10px 10px auto; }
 }
 </style>

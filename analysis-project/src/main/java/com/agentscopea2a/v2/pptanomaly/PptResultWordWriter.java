@@ -115,11 +115,10 @@ public class PptResultWordWriter {
         }
         var context = new Images(findingId, userId, files, new HashSet<>());
         var first = document.createParagraph();
-        text(first, "(").setColor(FEEDBACK_BLUE);
         var name = text(first, entry.label());
         name.setColor(FEEDBACK_BLUE);
         name.setBold(true);
-        text(first, "):").setColor(FEEDBACK_BLUE);
+        text(first, "：").setColor(FEEDBACK_BLUE);
         if (value.startsWith(HTML_PREFIX)) {
             var body = Jsoup.parseBodyFragment(value.substring(HTML_PREFIX.length())).body();
             body.select("script,style,iframe,object,svg").remove();

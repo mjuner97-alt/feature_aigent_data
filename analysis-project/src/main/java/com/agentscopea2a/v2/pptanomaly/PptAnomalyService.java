@@ -364,7 +364,8 @@ public class PptAnomalyService {
                 var name = department.strip();
                 var time = available.get(name);
                 if (time != null) {
-                    scopedTimes.put(name, time.sentAt());
+                    // 仅收到无需反馈通知的部门没有分析结果时间，保留其独立的通知时间。
+                    if (time.sentAt() != null) scopedTimes.put(name, time.sentAt());
                     // 配置部门占位行没有事项级送达记录，只采用该部门的无需反馈邮件时间。
                     if (row.findingId() == null) noFeedbackNotifiedAt = time.noFeedbackSentAt();
                 }
@@ -1389,7 +1390,9 @@ public class PptAnomalyService {
     public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String originalTitle,
                                       String chapter, String department) {}
 
-    public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation) {}
+    /** 上一版单条反馈及其署名，按登录账号标识是否属于本人。 */
+    public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation,
+                                      String authorName, boolean mine) {}
 
     /**
      * 按上一版 PPT 原页标题搜索同部门的可复用反馈。
@@ -1407,7 +1410,9 @@ public class PptAnomalyService {
         // 同一版原件只解析一次，按候选页码提取标题。
         var originalTitles = originalSlideTitlesByPage(rows.get(0).versionId(),
                 rows.stream().map(PptAnomalyMapper.FeedbackReuseRow::pageNo).distinct().toList());
-        var options = new ArrayList<FeedbackReuseOption>();
+        // 保留分栏账号，筛选标题后再批量查询姓名，避免逐条查人员台账。
+        record Candidate(FeedbackReuseSource source, int position, String explanation, String author) {}
+        var candidates = new ArrayList<Candidate>();
         for (var row : rows) {
             String originalTitle = originalTitles.get(row.pageNo());
             if (!query.isEmpty() && (originalTitle == null || !originalTitle.toLowerCase(Locale.ROOT).contains(query))) {
@@ -1415,17 +1420,26 @@ public class PptAnomalyService {
             }
             var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
                     originalTitle, row.chapter(), row.department());
-            addFeedbackReuseOptions(options, source, feedbackReuseExplanations(row));
+            var slots = feedbackLayout.slots(row.handlerFeedback(), row.explanation(), List.of());
+            int position = 0;
+            for (var slot : slots.entrySet()) {
+                if (slot.getValue() == null || slot.getValue().isEmpty()) continue;
+                // 多人分栏的最后保存人不代表其他栏的反馈人，只有旧版单条反馈才用提交人兜底。
+                String author = slot.getKey();
+                if (PptFeedbackLayout.SHARED.equals(author) || author.isBlank()) {
+                    author = row.handlerFeedback() == null || slots.size() == 1 ? row.userId() : null;
+                }
+                candidates.add(new Candidate(source, position++, slot.getValue(), author));
+            }
         }
-        return options;
-    }
-
-    /** 将可复用的反馈来源加入候选列表。 */
-    private static void addFeedbackReuseOptions(List<FeedbackReuseOption> options, FeedbackReuseSource source,
-                                                List<String> explanations) {
-        for (int position = 0; position < explanations.size(); position++) {
-            options.add(new FeedbackReuseOption(source, position, explanations.get(position)));
-        }
+        var directory = ledgerPeople(candidates.stream().map(Candidate::author).toList());
+        return candidates.stream().map(candidate -> {
+            String author = candidate.author();
+            var person = directory.get(author);
+            String name = author == null || author.isBlank() ? "未记录" : person == null ? author : person.name();
+            return new FeedbackReuseOption(candidate.source(), candidate.position(), candidate.explanation(),
+                    name, userId.equals(author));
+        }).toList();
     }
 
     /** 整理历史反馈说明及可引用的附件。 */
@@ -1610,7 +1624,7 @@ public class PptAnomalyService {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "原文件不存在"));
     }
 
-    /** 反馈邮件可省略缺失的原件，版本不存在或存储路径无效时仍拒绝请求。 */
+    /** 查找当前或历史目录下的原件，版本不存在或存储路径无效时拒绝请求。 */
     java.util.Optional<OriginalFile> originalFileIfPresent(long versionId) {
         var file = persistence.file(versionId);
         if (file == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");

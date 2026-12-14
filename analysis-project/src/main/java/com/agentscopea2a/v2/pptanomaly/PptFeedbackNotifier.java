@@ -231,10 +231,10 @@ public class PptFeedbackNotifier {
         var material = persistence.noticeMaterial(version);
         String subject = initialNoticeSubject(material, department, 0);
         String body = noFeedbackNoticeBody(material, department, persistence.versionNotificationContent(version, department));
-        var original = reportMailFiles.getObject().requireOriginal(version);
+        var files = reportMailFiles.getObject().prepare(version, department, Set.of(), null);
         var payload = new NotificationPayload("HTML", body, null, null, null, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
-        sender.sendWithFiles(payload, List.of(original), LOCAL_HTML_DIRECTORY);
+        sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
         persistence.markReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc), LocalDateTime.now(CHINA));
     }
 
@@ -268,10 +268,10 @@ public class PptFeedbackNotifier {
         String subject = reportSubject(label, department, analysis.pendingCount());
         if (!automaticNotificationsEnabled(version)) return;
         var reportFiles = reportMailFiles.getObject().prepare(version, department, analysis.findingIds(), null);
-        String body = reportBody(version, label, department, url, analysis, reportFiles.originalAttached());
+        String body = reportBody(version, label, department, url, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
-        sender.sendWithFiles(payload, reportFiles.files(), LOCAL_HTML_DIRECTORY);
+        sender.sendWithFiles(payload, reportFiles, LOCAL_HTML_DIRECTORY);
         var sentAt = LocalDateTime.now(CHINA);
         persistence.markReportSent(report.id(), subject, body, recipientJson(to), recipientJson(cc), sentAt);
     }
@@ -297,11 +297,9 @@ public class PptFeedbackNotifier {
         String url = link(version, department, baseUrl);
         String body = supervisorReportBody(label, department, analysis.findingCount(), url, settings.feedbackUrl());
         var files = reportMailFiles.getObject().prepare(version, department, analysis.findingIds(), null);
-        // 督办邮件要求两份附件；原稿缺失时保留待发送状态，留待后台重试。
-        if (!files.originalAttached()) throw new IllegalStateException("组织督办通知所需的 PPT 原件不可用");
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", List.of());
-        sender.sendWithFiles(payload, files.files(), LOCAL_HTML_DIRECTORY);
+        sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
         persistence.markReportSent(report.id(), subject, body, recipientJson(to), "[]", LocalDateTime.now(CHINA));
     }
 
@@ -326,7 +324,14 @@ public class PptFeedbackNotifier {
     /** 扫描经办调整事件并发送仍适用的通知。 */
     void dispatchAssignmentNotices() {
         try {
-            for (var notice : persistence.pendingAssignmentNotices()) sendAssignmentNotice(notice);
+            for (var notice : persistence.pendingAssignmentNotices()) {
+                // 单个版本缺少原件或生成分析稿失败时，回滚该事件并继续处理其他通知。
+                try {
+                    sendAssignmentNotice(notice);
+                } catch (RuntimeException e) {
+                    log.warn("例会事项分派通知处理失败，事项 {}", notice.findingId(), e);
+                }
+            }
         } catch (RuntimeException e) {
             log.warn("例会事项分派通知扫描失败", e);
         }
@@ -366,8 +371,17 @@ public class PptFeedbackNotifier {
                     null, null, notice.versionId(), "SUCCESS", LocalDateTime.now(CHINA),
                     to, "METRIC", cc);
             if (!automaticNotificationsEnabled(notice.versionId())) return;
+            // 历史分派可能只有原部门，不能用旧部门生成新经办人的分析稿。
+            var currentDepartments = findingDepartments(finding.departments());
+            String scope = notice.department() != null && currentDepartments.contains(notice.department()) ? notice.department()
+                    : currentDepartments.size() == 1 ? currentDepartments.get(0) : null;
+            var ids = scope == null ? Set.of(notice.findingId()) : persistence.findings(notice.versionId()).stream()
+                    .filter(row -> belongsToDepartment(row.departments(), scope))
+                    .map(PptAnomalyMapper.FindingRow::id).collect(Collectors.toSet());
+            var files = reportMailFiles.getObject().prepare(notice.versionId(),
+                    scope == null ? "当前事项" : scope, ids, null);
             try {
-                sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
+                sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
             } catch (RuntimeException e) {
                 persistence.finishAssignmentNotice(notice.eventId(), notice.recipient(), "FAILED");
                 log.warn("例会事项分派通知发送失败，事项 {}", notice.findingId(), e);
@@ -487,7 +501,7 @@ public class PptFeedbackNotifier {
                         return;
                     }
                     var notificationType = firstVersion ? PptNotificationType.INITIAL_ANALYSIS : PptNotificationType.REANALYSIS;
-                    send(firstTime, subject, body, url, sentAt, notificationType);
+                    send(firstTime, subject, body, url, sentAt, notificationType, analysis.findingIds());
                 }
             });
         } catch (RuntimeException e) {
@@ -531,7 +545,7 @@ public class PptFeedbackNotifier {
 
     /** 准备通知请求并调用统一发送器执行发送。 */
     private void send(List<PptAnomalyMapper.FeedbackNotice> group, String subject, String body, String url,
-                      LocalDateTime sentAt, PptNotificationType notificationType) {
+                      LocalDateTime sentAt, PptNotificationType notificationType, Set<Long> departmentIds) {
         group = group.stream().filter(notice -> "PENDING".equals(notice.kind())).toList();
         if (group.isEmpty()) return;
         var first = group.get(0);
@@ -540,8 +554,11 @@ public class PptFeedbackNotifier {
         List<String> cc = supervisors(first.versionId(), departmentOf(first), recipients);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, first.versionId(), "SUCCESS", sentAt, recipients, "METRIC", cc);
-        var request = sender.prepareRendered(payload);
-        sender.sendPrepared(payload, request, LOCAL_HTML_DIRECTORY);
+        // 无明确部门的历史数据只附本次通知涉及的事项。
+        var ids = departmentIds.isEmpty() ? group.stream().map(PptAnomalyMapper.FeedbackNotice::findingId)
+                .collect(Collectors.toSet()) : departmentIds;
+        var files = reportMailFiles.getObject().prepare(first.versionId(), departmentOf(first), ids, null);
+        sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
         var deliveredAt = LocalDateTime.now(CHINA);
         persistence.markFeedbackNotified(group.stream().map(PptAnomalyMapper.FeedbackNotice::findingId).distinct().toList(),
                 deliveredAt, feedbackDeadline(sentAt, 2));
@@ -648,13 +665,20 @@ public class PptFeedbackNotifier {
             var material = persistence.noticeMaterial(scope.versionId());
             var byDeadline = due.stream().collect(Collectors.groupingBy(
                     PptAnomalyMapper.FeedbackReminder::deadline, LinkedHashMap::new, Collectors.toList()));
-            byDeadline.values().forEach(group -> sendReminder(scope.versionId(), material, scope.department(), group));
+            // 同一部门可能有多个截止时间，在版本锁内只生成一次 Word。
+            var analysis = departmentAnalysis(scope.versionId(), scope.department(), false);
+            var ids = analysis.findingIds().isEmpty() ? due.stream().map(PptAnomalyMapper.FeedbackReminder::findingId)
+                    .collect(Collectors.toSet()) : analysis.findingIds();
+            var files = reportMailFiles.getObject().prepare(scope.versionId(), scope.department(), ids, null);
+            byDeadline.values().forEach(group -> sendReminder(scope.versionId(), material, scope.department(),
+                    group, analysis, files));
         });
     }
 
     /** 发送一组部门逾期提醒并记录实际送达结果。 */
-    void sendReminder(long version, PptAnomalyMapper.NoticeMaterial material, String department,
-                              List<PptAnomalyMapper.FeedbackReminder> group) {
+    private void sendReminder(long version, PptAnomalyMapper.NoticeMaterial material, String department,
+                              List<PptAnomalyMapper.FeedbackReminder> group, DepartmentAnalysis analysis,
+                              List<NotificationSender.MailFile> files) {
         var findings = new LinkedHashMap<Long, PptAnomalyMapper.FeedbackReminder>();
         group.forEach(item -> findings.putIfAbsent(item.findingId(), item));
         List<Long> ids = List.copyOf(findings.keySet());
@@ -663,13 +687,13 @@ public class PptFeedbackNotifier {
         String url = link(version, department, baseUrl);
         String subject = "【催复，存在" + ids.size() + "项待分析反馈】" + automaticSubject(material);
         var now = LocalDateTime.now(CHINA);
-        String body = reminderBody(version, department, ids.size(), url, group.get(0).deadline(), now);
+        String body = reminderBody(version, department, ids.size(), url, group.get(0).deadline(), now, analysis);
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
         LocalDateTime sentAt = null;
         if (!overdueReminderAllowed(version)) return;
         try {
-            sender.sendPrepared(payload, sender.prepareRendered(payload), LOCAL_HTML_DIRECTORY);
+            sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
             sentAt = LocalDateTime.now(CHINA);
         } catch (RuntimeException e) {
             log.warn("例会反馈逾期提醒发送失败，版本 {}，部门 {}", version, department, e);
@@ -689,15 +713,15 @@ public class PptFeedbackNotifier {
             var analysis = departmentAnalysis(versionId, department, true);
             String subject = reportSubject(materialLabel, department, analysis.pendingCount());
             var reportFiles = reportMailFiles.getObject().prepare(versionId, department, analysis.findingIds(), operator);
-            String body = reportBody(versionId, materialLabel, department, url, analysis, reportFiles.originalAttached());
+            String body = reportBody(versionId, materialLabel, department, url, analysis);
             var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                     null, null, versionId, "SUCCESS", LocalDateTime.now(), to, "MANUAL", cc);
             // 结果通知独立记录，不能充当待反馈通知的送达凭据。
-            sender.sendWithFiles(payload, reportFiles.files(), LOCAL_HTML_DIRECTORY);
+            sender.sendWithFiles(payload, reportFiles, LOCAL_HTML_DIRECTORY);
             var sentAt = LocalDateTime.now(CHINA);
             persistence.recordFeedbackMail(versionId, department, subject, body,
                     recipientJson(to), recipientJson(cc), operator, PptNotificationType.MANUAL_REPORT, sentAt);
-            return reportFiles.originalAttached();
+            return true;
         }));
     }
 
@@ -709,19 +733,16 @@ public class PptFeedbackNotifier {
 
     /** 组装结果报告正文、事项表和必要的附件说明。 */
     private String reportBody(long version, String materialLabel, String department, String url,
-                              DepartmentAnalysis analysis, boolean originalAttached) {
-        String attachmentNote = originalAttached ? ""
-                : "<p>本次邮件附有反馈汇总。PPT 原件缺失，汇总中省略了原页预览。</p>";
+                              DepartmentAnalysis analysis) {
         return "<p>各位好：</p><p style=\"text-indent:2em;\">《" + HtmlUtils.htmlEscape(materialLabel)
                 + "》材料分析如下，本期材料涉及到部门关注事项共" + analysis.findingCount()
                 + "项，请<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>参阅。</p>"
-                + analysis.attachedTable() + feedbackFooter(version, department) + attachmentNote;
+                + analysis.attachedTable() + feedbackFooter(version, department);
     }
 
     /** 按部门生成包含截止时间与待反馈数量的催复正文。 */
-    String reminderBody(long version, String department, int pending, String url,
-                        LocalDateTime deadline, LocalDateTime now) {
-        var analysis = departmentAnalysis(version, department, false);
+    private String reminderBody(long version, String department, int pending, String url,
+                                LocalDateTime deadline, LocalDateTime now, DepartmentAnalysis analysis) {
         return "<p>本期材料涉及到" + HtmlUtils.htmlEscape(department) + "共" + analysis.findingCount()
                 + "项，要求于" + deadline.format(FEEDBACK_DEADLINE_FORMAT)
                 + "内<a href=\"" + HtmlUtils.htmlEscape(url) + "\">点击链接</a>反馈分析结果，截至目前"

@@ -85,15 +85,26 @@ public class PptResultService {
         return generate(batchId, versionId, allowed, currentHandlersOnly);
     }
 
+    /** 无需反馈的部门只生成带材料名称和版本信息的说明页，不读取其他部门的事项。 */
+    Report emptyDepartmentReport(long versionId) {
+        Long batchId = persistence.versionBatchId(versionId);
+        if (batchId == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "版本不存在");
+        return generate(batchId, versionId, Set.of(), true);
+    }
+
     /** 按目标版本汇总页面、事项、经办人和反馈结果。 */
     private Report generate(long batchId, Long versionId, Set<Long> findingIds, boolean currentHandlersOnly) {
-        var batch = persistence.batches().stream().filter(row -> row.id() == batchId).findFirst()
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "材料批次不存在"));
+        String batchName = persistence.reportBatchName(batchId);
+        if (batchName == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "材料批次不存在");
         // 未指定版本时选择批次中版本号最大的已识别版本。
         var version = persistence.versions(batchId).stream()
                 .filter(row -> "ANALYZED".equals(row.status()) && (versionId == null || row.id() == versionId))
                 .max(Comparator.comparingInt(PptAnomalyModels.Version::versionNo))
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "该批次暂无已完成识别的版本"));
+        if (findingIds != null && findingIds.isEmpty()) {
+            return new Report(batchId, batchName, version.id(), version.versionNo(), version.fileName(),
+                    List.of(), currentHandlersOnly, version.versionName());
+        }
         var people = new HashMap<String, Handler>();
         Map<Long, List<Handler>> handlers = new HashMap<>();
         for (var row : persistence.resultHandlers(version.id())) {
@@ -113,6 +124,11 @@ public class PptResultService {
                 feedback.put(note.findingId(), note);
             }
         }
+        // 多人事项可能只有部分经办人已确认，批量读取完成标记，避免将已确认的空说明标为待补充。
+        var pendingIds = byPage.values().stream().flatMap(List::stream)
+                .filter(row -> "PENDING_FEEDBACK".equals(row.status()))
+                .map(PptAnomalyMapper.FindingRow::id).collect(java.util.stream.Collectors.toSet());
+        var completed = service.completedFeedbackHandlers(pendingIds);
         List<Page> pages = new ArrayList<>();
         for (var entry : byPage.entrySet()) {
             var pageHandlers = new LinkedHashSet<Handler>();
@@ -125,29 +141,38 @@ public class PptResultService {
                 pageHandlers.addAll(assigned);
                 items.add(new Item(row.id(), departments(row.departments()), List.copyOf(assigned), row.text(),
                         note == null ? null : note.judgement(), note == null ? null : note.explanation(), row.status(),
-                        note == null ? List.of() : feedbackEntries(note, assigned, people, currentHandlersOnly)));
+                        feedbackEntries(note, assigned, people, currentHandlersOnly, row.status(),
+                                completed.getOrDefault(row.id(), List.of()))));
             }
             pages.add(new Page(entry.getKey(), entry.getValue().get(0).title(), List.copyOf(pageHandlers), List.copyOf(items)));
         }
-        return new Report(batch.id(), batch.name(), version.id(), version.versionNo(), version.fileName(),
+        return new Report(batchId, batchName, version.id(), version.versionNo(), version.fileName(),
                 List.copyOf(pages), currentHandlersOnly, version.versionName());
     }
 
-    /** 根据当前经办关系和导出范围组装反馈摘要。 */
+    /** 保留原反馈顺序，仅为当前经办人的空栏补上个人反馈状态。 */
     private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
-                                           Map<String, Handler> people, boolean currentHandlersOnly) {
+                                           Map<String, Handler> people, boolean currentHandlersOnly,
+                                           String status, List<String> completed) {
         var currentHandlers = assigned.stream().map(Handler::userId).toList();
-        var slots = service.feedbackExplanationSlots(note.handlerFeedback(), note.explanation(), currentHandlers);
+        var slots = service.feedbackExplanationSlots(note == null ? null : note.handlerFeedback(),
+                note == null ? null : note.explanation(), currentHandlers);
         return slots.entrySet().stream()
                 .filter(slot -> !currentHandlersOnly || currentHandlers.contains(slot.getKey()))
-                .filter(slot -> slot.getValue() != null && !slot.getValue().isEmpty())
+                .filter(slot -> currentHandlers.contains(slot.getKey())
+                        || (slot.getValue() != null && !slot.getValue().isBlank()))
                 .map(slot -> {
                     String label = switch (slot.getKey()) {
                         case PptFeedbackLayout.SHARED -> "共享说明";
                         case "" -> "未分派";
                         default -> people.computeIfAbsent(slot.getKey(), this::handler).name();
                     };
-                    return new Feedback(label, slot.getValue());
+                    String explanation = slot.getValue();
+                    if (explanation == null || explanation.isBlank()) {
+                        explanation = PptFeedbackMailTable.isAnalyzed(status) || completed.contains(slot.getKey())
+                                ? "已反馈，未填写说明" : "待补充";
+                    }
+                    return new Feedback(label, explanation);
                 }).toList();
     }
 

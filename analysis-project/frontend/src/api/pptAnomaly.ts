@@ -416,6 +416,8 @@ export async function feedbackEdits(findingId: number, department?: string) {
 export interface PptFeedbackReuseOption {
   position: number;
   explanation: string;
+  authorName: string;
+  mine: boolean;
   source: {
     findingId: number; versionNo: number | null; pageNo: number; originalTitle: string | null;
     chapter: string | null; department: string | null;

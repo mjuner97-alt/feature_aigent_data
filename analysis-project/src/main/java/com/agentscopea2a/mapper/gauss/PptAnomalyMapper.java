@@ -334,6 +334,12 @@ public interface PptAnomalyMapper {
                                                        @Param("department") String department);
     /** 查询材料批次列表。 */
     List<Batch> batches();
+    /**
+     * 按主键读取分析稿所属批次名称。
+     * @param id 材料批次 ID
+     * @return 批次名称，批次不存在时返回 null
+     */
+    String reportBatchName(@Param("id") long id);
     /** 汇总各批次最新版本、文件名称及识别状态。 */
     List<com.agentscopea2a.v2.pptanomaly.PptAnomalyModels.BatchSummary> batchSummaries();
 
@@ -418,7 +424,8 @@ public interface PptAnomalyMapper {
 
     /** 上一版反馈候选及定位 PPT 原页所需的版本和页码。 */
     record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String chapter,
-                            String department, String explanation, LocalDateTime createdAt, String handlerFeedback) {}
+                            String department, String explanation, LocalDateTime createdAt, String handlerFeedback,
+                            String userId) {}
     /**
      * 在同批次上一已识别版本中读取同责任部门的可复用反馈。
      *

@@ -496,23 +496,26 @@
         )
         ORDER BY b.id DESC,v.version_no DESC,v.id DESC
     </select>
-    <!-- 列表和详情共用分析结果通知口径，仅统计成功发出的邮件。 -->
-    <sql id="sentAnalysisNotification">
-        m.status='SENT' AND m.sent_at IS NOT NULL
-        AND m.notification_type IN ('INITIAL_ANALYSIS', 'REANALYSIS', 'NO_FEEDBACK_REQUIRED', 'COMPLETION_REPORT', 'MANUAL_REPORT')
+    <!-- 仅详情页手动通知和反馈完成后的自动报告属于分析结果，上传及重新识别通知不计入。 -->
+    <sql id="analysisReportTypes">
+        'MANUAL_REPORT', 'COMPLETION_REPORT'
     </sql>
     <!-- 读取指定版本可见部门最近一次分析通知的时间。 -->
     <select id="latestAnalysisNotificationAt" resultType="java.time.LocalDateTime">
         SELECT MAX(m.sent_at) FROM digital_qa_ppt_mail_record m
-        WHERE m.version_id=#{versionId} AND <include refid="sentAnalysisNotification"/>
+        WHERE m.version_id=#{versionId} AND m.status='SENT' AND m.sent_at IS NOT NULL
+          AND m.notification_type IN (<include refid="analysisReportTypes"/>)
         <include refid="mailDepartmentScope"/>
     </select>
     <!-- 按可见版本批量查询，避免反馈列表逐部门查询。 -->
     <select id="analysisNotificationTimes" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AnalysisNotificationTime">
-        SELECT m.version_id,TRIM(m.department) AS department,MAX(m.sent_at) AS sent_at,
+        SELECT m.version_id,TRIM(m.department) AS department,
+               <!-- 无需反馈邮件只用于左侧通知时间，不能覆盖分析结果通知时间。 -->
+               MAX(CASE WHEN m.notification_type IN (<include refid="analysisReportTypes"/>) THEN m.sent_at END) AS sent_at,
                MAX(CASE WHEN m.notification_type='NO_FEEDBACK_REQUIRED' THEN m.sent_at END) AS no_feedback_sent_at
         FROM digital_qa_ppt_mail_record m
-        WHERE <include refid="sentAnalysisNotification"/> AND length(TRIM(m.department)) &gt; 0
+        WHERE m.status='SENT' AND m.sent_at IS NOT NULL AND length(TRIM(m.department)) &gt; 0
+          AND m.notification_type IN (<include refid="analysisReportTypes"/>, 'NO_FEEDBACK_REQUIRED')
           AND m.version_id IN
           <foreach collection="versionIds" item="versionId" open="(" separator="," close=")">#{versionId}</foreach>
         GROUP BY m.version_id,TRIM(m.department)
@@ -833,6 +836,10 @@
     <select id="batches" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$Batch">
         SELECT id,name,created_by,created_at FROM digital_qa_ppt_material_batch ORDER BY id DESC
     </select>
+    <!-- 按主键读取分析稿标题所需的批次名称，避免生成每份部门附件时遍历全部批次。 -->
+    <select id="reportBatchName" resultType="string">
+        SELECT name FROM digital_qa_ppt_material_batch WHERE id=#{id}
+    </select>
 
     <!-- 锁定批次记录，串行分配该批次的新版本号。 -->
     <select id="lockBatch" resultType="long">
@@ -1035,7 +1042,7 @@
             ORDER BY prior.version_no DESC LIMIT 1
         )
         SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.chapter,
-               t.department_key AS department, r.explanation, r.created_at, r.handler_feedback
+               t.department_key AS department, r.explanation, r.created_at, r.handler_feedback, r.user_id
         FROM previous_version pv
         JOIN digital_qa_ppt_finding p ON p.version_id=pv.id
             AND p.status IN ('PENDING_FEEDBACK','UNASSIGNED','CONFIRMED','ADJUSTED')

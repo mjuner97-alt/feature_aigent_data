@@ -70,20 +70,22 @@ const historyDialog = ref<{
 }>();
 const addingFinding = ref(false);
 
-/** 按保存顺序渲染反馈栏，多位经办人用姓名和账号区分填写位置。 */
-function feedbackEditors(id: number) {
+/** 按保存顺序返回反馈栏，仅页面展示时包含有正文的历史栏，草稿和提交只处理当前分派。 */
+function feedbackEditors(id: number, includeHistory = false) {
   const handlers = handlersFor(id);
   const handlerIds = handlers.length ? handlers.map(handler => handler.userId) : [''];
   const slots = directory.value?.feedbackEditors?.[id] ?? handlerIds
     .map(handler => ({ handler, historical: false, shared: false }));
-  return slots.filter(slot => !slot.historical).map(slot => {
+  // 跨稿更换经办人后，继承的正文仍属于原栏，不能用新经办人的空栏替代。
+  return slots.filter(slot => includeHistory || !slot.historical).map(slot => {
     const name = handlers.find(handler => handler.userId === slot.handler)?.name;
+    const historicalLabel = slot.shared ? '历史共享说明' : slot.handler ? '历史反馈' : '历史未分派反馈';
     return {
       ...slot,
       // 共享历史栏和未分派填写栏都可能传空账号，必须用不同键区分。
       key: JSON.stringify([id, slot.shared ? null : slot.handler]),
-      label: handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
-      showAccount: handlers.length > 1 && !!name && name !== slot.handler,
+      label: slot.historical ? historicalLabel : slots.length === 1 && handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
+      showAccount: slot.historical ? slot.handler.length > 0 : handlers.length > 1 && !!name && name !== slot.handler,
     };
   });
 }
@@ -716,12 +718,12 @@ onMounted(async () => {
                 <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
               </div>
             </header>
-            <PptFeedbackForm v-for="editor in feedbackEditors(item.id)"
+            <PptFeedbackForm v-for="editor in feedbackEditors(item.id, true)"
               :key="editor.key + ':' + (savedEditors.get(editor.key) ?? 0)"
               :finding="item" :handler="editor.handler" :label="editor.label" :show-account="editor.showAccount"
               :original-title="directory?.originalTitles?.[item.pageNo]"
-              :draft="drafts.get(editor.key)" :saving="saving"
-              :read-only="feedbackSlotReadOnly(item, editor.handler)"
+              :draft="editor.historical ? undefined : drafts.get(editor.key)" :saving="saving"
+              :read-only="editor.historical || feedbackSlotReadOnly(item, editor.handler)"
               :save-per-handler="editor.handler.length > 0"
               :requires-draft-to-save="editor.handler !== directory?.viewerId"
               :department="notificationDepartment" :shared="editor.shared"
