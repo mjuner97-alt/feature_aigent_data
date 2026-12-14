@@ -1504,6 +1504,9 @@ public class DimensionStateManager {
         if (vocab != null) {
             versions.addAll(vocab.versionValues());
             quarters.addAll(vocab.quarterValues());
+            // 「今年四个季度」（内网 12/11 bug）：同年 YEAR_V 让位 Q_ALL，否则下方"版本胜"
+            // 败者抑制把季度整轮丢掉（vestQuarter=[] → 落全年 12 版口径）
+            stripYearAnchorsCoveredByQuarterAll(versions, quarters, vocab.quantifierAnchors(), currentYear);
         }
 
         // 季度×版本量词收窄（时间识别批量缺陷修复方案.md §2 拍板②直接修）：
@@ -1783,6 +1786,35 @@ public class DimensionStateManager {
      * （拍板 A-1）；其他值（标准值/THIS_Q/已带@yyyy 的 Q_ALL）原样返回。
      * 护栏命中返回 null —— 不产出、不屏蔽（让位后续轨，走既有缺省口径）。
      */
+    /**
+     * Q_ALL 全季锚点与 YEAR_V 年锚点同年共存时年锚点让位（季度全季口语词方案 A-1 增补，
+     * 内网 12/11 bug）：Q_ALL 语义完全蕴含同年 YEAR_V，若按既有"版本胜"败者抑制，
+     * 「今年四个季度」的季度会被整轮丢掉。仅剥非量词年锚点——"各版本"量词锚点的语义是
+     * 版本粒度（"各季度各版本"），保持既有收窄/让位行为不动。
+     */
+    private static void stripYearAnchorsCoveredByQuarterAll(
+            Set<String> versions, Set<String> quarters, Set<String> quantifierAnchors, String currentYear) {
+        int curYear = Integer.parseInt(currentYear);
+        Set<Integer> qAllYears = new java.util.HashSet<>();
+        for (String qv : quarters) {
+            if (qv != null && qv.startsWith("Q_ALL")) {
+                int at = qv.indexOf('@');
+                qAllYears.add(at >= 0 ? Integer.parseInt(qv.substring(at + 1)) : curYear);
+            }
+        }
+        if (qAllYears.isEmpty()) {
+            return;
+        }
+        versions.removeIf(v -> {
+            if (v == null || !v.startsWith("YEAR_V") || quantifierAnchors.contains(v)) {
+                return false;
+            }
+            int at = v.indexOf('@');
+            int year = at >= 0 ? Integer.parseInt(v.substring(at + 1)) : curYear;
+            return qAllYears.contains(year);
+        });
+    }
+
     private static String resolveQuarterVocabValue(String value, String q, int hitStart) {
         if (!value.startsWith("Q_ALL")) {
             return value;

@@ -360,6 +360,41 @@ class DimensionStateManagerRuleTest {
     }
 
     @Test
+    void quarterAllStripsSameYearVersionYearAnchor() {
+        // 内网 12/11 bug：「今年四个季度」的"今年"→YEAR_V 词表锚点与 Q_ALL 同年共存，
+        // 修复前按"版本胜"败者抑制把季度整轮丢掉（vestQuarter=[] → 落全年 12 版口径）；
+        // 修复后同年非量词年锚点让位，季度粒度胜出（裸 Q_ALL 执行期落当前年）
+        DimensionStateManager manager = managerWithVocab(
+                new DimensionKeyConfig(1L, "versionPlan", "版本计划", true,
+                        List.of(new DimensionKeyConfig.AliasMapping("今年", "YEAR_V")), true, null),
+                new DimensionKeyConfig(3L, "vestQuarter", "季度", true, Q_ALL_ALIASES, true, null));
+        var time = manager.analyzeQuestionRuleBased("杭州三部今年四个季度的缺陷密度")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("Q_ALL"), time.getValues());
+    }
+
+    @Test
+    void quarterAllStripsQualifiedYearAnchorOfSameYear() {
+        // 正则轨年锚点（"2026年度"→YEAR_V@2026）与 Q_ALL@2026 同年也让位
+        DimensionStateManager manager = qAllManager();
+        var time = manager.analyzeQuestionRuleBased("2026年度四个季度的达标率")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.QUARTER, time.getType());
+        assertEquals(List.of("Q_ALL@2026"), time.getValues());
+    }
+
+    @Test
+    void quarterAllKeepsCrossYearAnchor() {
+        // 跨年不剥：YEAR_V@2025 与 Q_ALL@2026 并存 → 版本胜败者抑制（既有口径），季度不抢
+        DimensionStateManager manager = qAllManager();
+        var time = manager.analyzeQuestionRuleBased("2025年度2026年四个季度的对比")
+                .getExplicitDimensions().getTimeDimension();
+        assertEquals(DimensionState.TimeDimensionType.VERSION, time.getType());
+        assertEquals(List.of("YEAR_V@2025"), time.getValues());
+    }
+
+    @Test
     void vocabHitInsideDateRangeSpanIsShielded() {
         // "10月1日到10月15日" 是 timeRange 绝对日期区间 span，词表 alias "1月" 不得在区间内误收
         DimensionStateManager manager = managerWithVocab(new DimensionKeyConfig(1L, "versionPlan",
