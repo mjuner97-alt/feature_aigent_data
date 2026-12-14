@@ -34,9 +34,9 @@ watch([open, () => props.title, () => props.materialType, () => props.sourceHand
   // 新增标题尚未有目标名称，也允许先选择来源标题并把人员带回创建表单。
   loadingSources.value = active && !importedHandlers;
   if (!active) return;
-  // 导入核对已经拿到当前版本有效的标题经办人，使用同一份名单避免按配置页条件再次筛选。
+  // 核对页已按页码排除当前页，来源名称包含页码，不能再按标题过滤。
   if (importedHandlers) {
-    sources.value = [...importedHandlers.keys()].filter(name => name !== target);
+    sources.value = [...importedHandlers.keys()];
     return;
   }
   try {

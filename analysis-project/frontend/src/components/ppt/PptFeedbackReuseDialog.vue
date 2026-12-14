@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Document, Loading, Search, View } from '@element-plus/icons-vue';
 import {
   feedbackReuseAttachmentUrl, feedbackReuseOptions, feedbackReusePreviewUrl, PptApiError,
-  type PptFeedbackReuseOption,
+  feedbackReuseHistory, type PptFeedbackReuseOption, type PptFeedbackReuseVersion,
 } from '../../api/pptAnomaly';
 import { unpackFeedback } from './feedbackContent';
 import { feedbackPageTitle } from './feedbackPageTitle';
@@ -15,6 +15,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; use: [PptFeedbackReuseOption[]] }>();
 const options = ref<PptFeedbackReuseOption[]>([]);
+const versions = ref<PptFeedbackReuseVersion[]>([]);
+const versionId = ref<number>();
 const scope = ref<'mine' | 'all'>('mine');
 const mine = computed(() => options.value.filter(option => option.mine));
 const scopes = computed(() => [
@@ -58,9 +60,19 @@ function toggle(option: PptFeedbackReuseOption) {
   if (!selected.value.delete(key)) selected.value.set(key, option);
 }
 
+/** 切换来源时保留搜索关键词和本人筛选，清除上一个版本的选择和预览。 */
+function switchVersion(id: number) {
+  if (id === versionId.value || props.applying) return;
+  versionId.value = id;
+  selected.value.clear();
+  options.value = [];
+  confirming.value = false;
+  void search(keyword.value);
+}
+
 /** 执行当前筛选条件下的查询。 */
 async function search(value: string) {
-  const initial = !request;
+  const initial = versionId.value === undefined;
   request?.abort();
   const controller = new AbortController();
   request = controller;
@@ -70,9 +82,17 @@ async function search(value: string) {
   failure.value = undefined;
   preview.value = undefined;
   try {
-    const result = await feedbackReuseOptions(props.findingId, query, controller.signal);
-    if (controller.signal.aborted) return;
-    options.value = result;
+    if (versionId.value === undefined) {
+      const history = await feedbackReuseHistory(props.findingId, query, controller.signal);
+      if (controller.signal.aborted) return;
+      versions.value = history.versions;
+      versionId.value = history.versions[0]?.id;
+      options.value = history.options;
+    } else {
+      const result = await feedbackReuseOptions(props.findingId, query, controller.signal, versionId.value);
+      if (controller.signal.aborted) return;
+      options.value = result;
+    }
     const [only] = visibleOptions.value;
     if (initial && only && visibleOptions.value.length === 1) selected.value.set(optionKey(only), only);
   } catch (error) {
@@ -105,14 +125,19 @@ onBeforeUnmount(() => request?.abort());
 </script>
 
 <template>
-  <el-dialog :model-value="true" title="复用上一版反馈" class="ppt-feedback-reuse-dialog"
+  <el-dialog :model-value="true" title="复用历史反馈" class="ppt-feedback-reuse-dialog"
     append-to-body destroy-on-close align-center
     width="min(960px, calc(100vw - 32px))"
     :close-on-click-modal="false" :close-on-press-escape="!confirming" @close="emit('close')">
-    <form v-if="!unavailable" class="reuse-search" role="search" aria-label="搜索上一版反馈"
+    <form v-if="!unavailable" class="reuse-search" role="search" aria-label="搜索历史反馈"
       @submit.prevent="search(keyword)">
+      <el-select class="reuse-version" :model-value="versionId" aria-label="历史版本" placeholder="历史版本"
+        :disabled="applying || !versions.length" @change="switchVersion">
+        <el-option v-for="(version, index) in versions" :key="version.id" :value="version.id"
+          :label="['V' + version.versionNo, version.versionName, index === 0 ? '（上一稿）' : ''].filter(Boolean).join(' ')" />
+      </el-select>
       <el-segmented v-model="scope" class="reuse-scope" :options="scopes" :disabled="applying" aria-label="反馈人范围" />
-      <el-input v-model="keyword" :prefix-icon="Search" placeholder="按 PPT 原页标题搜索" aria-label="搜索上一版反馈标题"
+      <el-input v-model="keyword" :prefix-icon="Search" placeholder="按 PPT 原页标题搜索" aria-label="搜索历史反馈标题"
         clearable :disabled="applying" @clear="search('')" />
       <el-button native-type="submit" type="primary" plain :disabled="applying">搜索</el-button>
     </form>
@@ -122,29 +147,30 @@ onBeforeUnmount(() => request?.abort());
           <el-icon v-if="loading" class="reuse-state-icon is-loading" aria-hidden="true"><Loading /></el-icon>
           <el-icon v-else class="reuse-state-icon" aria-hidden="true"><Document /></el-icon>
           <div class="reuse-state-copy" role="status">
-            <strong v-if="loading">正在加载上一版反馈…</strong>
+            <strong v-if="loading">正在加载历史反馈…</strong>
             <template v-else-if="failure === 'missing'">
               <strong>当前事项已不可用</strong>
               <p>请关闭弹窗并刷新反馈页。</p>
             </template>
             <strong v-else-if="failure === 'forbidden'">当前账号无权复用该事项的反馈</strong>
-            <strong v-else-if="failure === 'retry'">暂时无法加载上一版反馈</strong>
+            <strong v-else-if="failure === 'retry'">暂时无法加载历史反馈</strong>
+            <strong v-else-if="!versions.length">当前批次暂无更早的已识别稿件</strong>
             <template v-else-if="scope === 'mine' && options.length">
               <strong>暂无我的反馈</strong>
               <p>切换到“全部”可查看同部门其他人的反馈。</p>
             </template>
             <template v-else-if="appliedKeyword">
               <strong>没有匹配的反馈</strong>
-              <p>可更换关键词，或查看上一版的全部反馈。</p>
+              <p>可更换关键词、清除搜索条件或切换历史版本。</p>
             </template>
-            <strong v-else>上一版暂无可复用的反馈</strong>
+            <strong v-else>该版本暂无可复用的反馈</strong>
           </div>
           <el-button v-if="!loading && failure === 'retry'" link type="primary" @click="search(appliedKeyword)">
             重试
           </el-button>
           <el-button v-else-if="!loading && !failure && options.length" link type="primary"
             @click="scope = 'all'">查看全部反馈</el-button>
-          <el-button v-else-if="!loading && !failure && appliedKeyword" link type="primary"
+          <el-button v-else-if="!loading && !failure && versions.length && appliedKeyword" link type="primary"
             @click="keyword = ''; search('')">清除搜索条件</el-button>
         </div>
         <template v-else>
@@ -178,9 +204,9 @@ onBeforeUnmount(() => request?.abort());
           </div>
         </template>
       </div>
-      <aside v-if="preview" class="reuse-preview" aria-label="上一版 PPT 原页">
+      <aside v-if="preview" class="reuse-preview" aria-label="历史版本 PPT 原页">
         <div class="reuse-preview-header">
-          <strong>上一版 PPT 原页</strong>
+          <strong>V{{ preview.versionNo }} · PPT 原页</strong>
           <el-button link type="primary" @click="preview = undefined">收起</el-button>
         </div>
         <PptSlideViewer :key="preview.findingId" :page-no="preview.pageNo" wide
@@ -293,7 +319,8 @@ onBeforeUnmount(() => request?.abort());
 .reuse-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .reuse-actions > .el-button + .el-button { margin-left: 0; }
 .reuse-error { margin-top: 12px; }
-.reuse-search { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; margin-bottom: 18px; }
+.reuse-search { display: grid; grid-template-columns: 184px auto minmax(0, 1fr) auto; gap: 10px; margin-bottom: 18px; }
+.reuse-version :deep(.el-select__wrapper) { min-height: 36px; }
 .reuse-search > .el-input { min-width: 0; width: min(100%, 420px); justify-self: end; }
 .reuse-search > .el-button { height: 36px; }
 .reuse-layout.with-preview { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 16px; }
@@ -306,10 +333,13 @@ onBeforeUnmount(() => request?.abort());
   padding: 12px; border: 1px solid #e0e7f0; border-radius: 8px; background: #f7f9fc;
 }
 .reuse-preview-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #263a54; }
-@media (max-width: 680px) {
+@media (max-width: 800px) {
   .reuse-search { grid-template-columns: minmax(0, 1fr) auto; }
-  .reuse-scope { grid-column: 1 / -1; }
+  .reuse-version, .reuse-scope { grid-column: 1 / -1; }
   .reuse-search > .el-input { width: 100%; }
+  .reuse-layout { height: min(48dvh, max(128px, 100dvh - 330px)); }
+}
+@media (max-width: 680px) {
   .reuse-layout.with-preview { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .reuse-option { padding: 12px; gap: 8px; }
   .reuse-source { margin-right: 0; }

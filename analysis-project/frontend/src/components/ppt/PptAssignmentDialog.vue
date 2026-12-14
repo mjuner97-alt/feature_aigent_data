@@ -7,6 +7,7 @@ import {
   type PptBoardHandlerPeople, type PptPerson,
 } from '../../api/pptAnomaly';
 import type { PptFinding } from '../../types/pptAnomaly';
+import { feedbackPageTitle } from './feedbackPageTitle';
 import PptBoardHandlerReuseDialog from './PptBoardHandlerReuseDialog.vue';
 
 const props = defineProps<{
@@ -17,6 +18,7 @@ const props = defineProps<{
   fixedPage?: { page: number; title: string | null };
   fixedDepartment?: string;
   newFinding?: boolean;
+  originalTitles?: Record<number, string>;
   newFindingDepartment?: string;
   availableDepartments?: string[];
 }>();
@@ -30,6 +32,10 @@ const fixedNewDepartment = computed(() => props.newFinding && props.availableDep
 const allowsCrossDepartment = computed(() => !props.finding || !!props.fixedDepartment);
 const handlers = ref(originalDepartment ? props.handlers.map(person => person.userId) : []);
 const options = ref<Awaited<ReturnType<typeof assignmentOptions>>>();
+// 同页可分派给不同部门，切换部门时仅排除新部门已有的页码。
+const occupiedPages = computed(() => new Set<number>(props.newFinding
+  ? options.value?.occupiedPages?.[department.value.trim()] : undefined));
+const availablePages = computed(() => options.value?.pages.filter(entry => !occupiedPages.value.has(entry.page)));
 const matchedPeople = ref<PptPerson[]>([]);
 const remembered = ref(new Map(props.handlers.map(person =>
   [person.userId, person.name ? `${person.name}（${person.userId}）` : person.userId])));
@@ -93,6 +99,7 @@ function applyReusedBoardHandlers(groups: PptBoardHandlerPeople) {
 
 /** 切换责任部门并清理依赖该部门的分派选择。 */
 function changeDepartment() {
+  if (page.value && occupiedPages.value.has(page.value)) page.value = undefined;
   ++searchId;
   searching.value = false;
   matchedPeople.value = [];
@@ -158,9 +165,9 @@ async function save() {
         <span v-if="fixedPage || finding">P{{ page }} {{ (fixedPage ? fixedPage.title : finding?.title) || '未命名页面' }}</span>
         <el-select v-else v-model="page" filterable :loading="loadingOptions"
           :placeholder="loadingOptions ? '正在加载页面…' : '请选择 PPT 页面'"
-          no-data-text="暂无可选页面" no-match-text="没有匹配的页面" style="width: 100%">
-          <el-option v-for="entry in options?.pages" :key="entry.page" :value="entry.page"
-            :label="`P${entry.page} ${options?.originalTitles?.[entry.page]?.trim() || entry.title?.trim() || '未命名页面'}`" />
+          :no-data-text="occupiedPages.size ? '该部门所有页面均已有事项' : '暂无可选页面'" no-match-text="没有匹配的页面" style="width: 100%">
+          <el-option v-for="entry in availablePages" :key="entry.page" :value="entry.page"
+            :label="`P${entry.page} ${feedbackPageTitle(originalTitles?.[entry.page]?.trim() || options?.originalTitles?.[entry.page]?.trim(), entry.title)}`" />
         </el-select>
       </el-form-item>
       <el-form-item v-if="fixedNewDepartment" label="反馈部门">

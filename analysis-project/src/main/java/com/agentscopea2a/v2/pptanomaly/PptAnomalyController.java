@@ -199,13 +199,23 @@ public class PptAnomalyController {
                 history.current(), null, history.detailLinks(), history.baseRevision()) : history;
     }
 
-    /** 按当前用户的反馈权限列出可复用的历史内容。 */
-    @GetMapping("/findings/{findingId}/feedback-reuse")
-    public List<PptAnomalyService.FeedbackReuseOption> feedbackReuseOptions(@PathVariable long findingId,
+    /** 根据当前事项、标题关键词及登录用户权限返回可选历史版本及默认稿反馈。 */
+    @GetMapping("/findings/{findingId}/feedback-reuse/history")
+    public PptAnomalyService.FeedbackReuseHistory feedbackReuseHistory(@PathVariable long findingId,
             @RequestParam(required = false) String keyword,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackReuseOptions(findingId, keyword, userId);
+        return service.feedbackReuseHistory(findingId, keyword, userId);
+    }
+
+    /** 根据当前事项、可选版本和标题关键词，返回登录用户可复用的同部门历史反馈。 */
+    @GetMapping("/findings/{findingId}/feedback-reuse")
+    public List<PptAnomalyService.FeedbackReuseOption> feedbackReuseOptions(@PathVariable long findingId,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) Long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.feedbackReuseOptions(findingId, keyword, userId, versionId);
     }
 
     /** 校验复用权限后返回历史反馈预览。 */

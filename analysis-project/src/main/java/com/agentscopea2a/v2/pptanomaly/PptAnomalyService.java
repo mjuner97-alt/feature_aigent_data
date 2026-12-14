@@ -917,7 +917,7 @@ public class PptAnomalyService {
     }
 
     public record AssignmentOptions(List<PptAnomalyMapper.PageAssignment> pages, List<String> departments,
-                                    Map<Integer, String> originalTitles) {}
+                                    Map<Integer, String> originalTitles, Map<String, Set<Integer>> occupiedPages) {}
 
     /** 返回当前版本可分派的页面、部门和人员信息。 */
     public AssignmentOptions assignmentOptions(long versionId, boolean includeOriginalTitles) {
@@ -925,27 +925,44 @@ public class PptAnomalyService {
         for (var row : persistence.departments()) {
             if (row.department() != null && !row.department().isBlank()) departments.add(row.department());
         }
-        for (var row : persistence.findings(versionId)) departments.addAll(readList(row.departments()));
+        var assigned = persistence.assignedPages(versionId);
+        for (var row : assigned) departments.addAll(readList(row.departments()));
         people.selectAllDepartments().stream().map(String::strip).filter(department -> !department.isEmpty())
                 .forEach(departments::add);
-        return assignmentPages(versionId, includeOriginalTitles, List.copyOf(departments));
+        return assignmentPages(versionId, includeOriginalTitles, List.copyOf(departments), assigned);
     }
 
     /** 部门成员新增事项时仅需查看页面，并锁定到其有权新增的反馈部门。 */
     AssignmentOptions manualFindingOptions(long versionId, boolean includeOriginalTitles, String department, String editor) {
         String target = assignmentDepartment(department);
-        requireManualFindingDepartment(target, editor);
+        var allowed = isFeedbackManager(editor) ? List.of(target) : recordDepartments(editor, false);
+        if (!allowed.contains(target)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "只能为自己所属的部门新增事项");
+        }
         requireAnalyzedForAssignment(persistence.versionStatus(versionId));
-        return assignmentPages(versionId, includeOriginalTitles, List.of(target));
+        return assignmentPages(versionId, includeOriginalTitles, allowed, persistence.assignedPages(versionId));
     }
 
     /** 组装分派页面所需的版本页面选项。 */
-    private AssignmentOptions assignmentPages(long versionId, boolean includeOriginalTitles, List<String> departments) {
+    private AssignmentOptions assignmentPages(long versionId, boolean includeOriginalTitles, List<String> departments,
+                                              List<PptAnomalyMapper.AssignedPage> assigned) {
+        var occupied = new HashMap<String, Set<Integer>>();
+        var allowed = new HashSet<>(departments);
+        for (var row : assigned) {
+            // 与保存时的 assignmentExists 一致，旧记录仅在唯一归属时占用该部门页面。
+            String owner = row.department();
+            if (owner == null) {
+                var legacy = readList(row.departments());
+                if (legacy.size() != 1) continue;
+                owner = legacy.get(0);
+            }
+            if (allowed.contains(owner)) occupied.computeIfAbsent(owner, key -> new HashSet<>()).add(row.page());
+        }
         var pages = persistence.pageAssignments(versionId);
         var originalTitles = includeOriginalTitles
                 ? originalSlideTitlesByPage(versionId, pages.stream().map(PptAnomalyMapper.PageAssignment::page).toList())
                 : Map.<Integer, String>of();
-        return new AssignmentOptions(pages, departments, originalTitles);
+        return new AssignmentOptions(pages, departments, originalTitles, occupied);
     }
 
     /** 确定调整后的归属部门。 */
@@ -1250,77 +1267,45 @@ public class PptAnomalyService {
         return result;
     }
 
-    /** 先继承人工事项，再应用自动事项的人工分派和反馈。 */
+    /** 先恢复有效的人工分派，再以新稿最终名单校验反馈，避免用旧稿名单覆盖新命中。 */
     void inheritPreviousVersion(long versionId, long previous) {
-        carryManualFindings(versionId, previous);
         handlerInheritance.carry(versionId, previous);
-        carryFeedback(versionId, previous);
-    }
-
-    /** 新旧页面唯一对应时沿用手工事项、经办人和已保存反馈。 */
-    private void carryManualFindings(long versionId, long previous) {
-        var sources = persistence.manualFindingCarrySources(versionId, previous);
-        if (sources.isEmpty()) return;
-        var sourceIds = sources.stream().map(PptAnomalyMapper.ManualFindingCarrySource::sourceFindingId)
-                .collect(java.util.stream.Collectors.toSet());
+        var rows = persistence.carryRows(versionId, previous);
+        if (rows.isEmpty()) return;
         var handlers = new HashMap<Long, List<String>>();
-        for (var row : persistence.visibleFindingHandlers(previous, sourceIds)) {
-            handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
-        }
-        for (var source : sources) {
-            var selected = handlers.getOrDefault(source.sourceFindingId(), List.of());
-            long id;
-            if (source.targetFindingId() == null) {
-                id = persistence.createManualFinding(versionId, source.pageNo(), source.department(),
-                        write(List.of(source.department())));
-            } else {
-                id = source.targetFindingId();
-                persistence.deleteAssignmentHandlers(id);
-            }
-            persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
-            for (String handler : selected) persistence.addAssignmentHandler(id, handler);
-            carryFeedback(id, source.feedbackId(), source.handlerFeedback(), source.explanation(),
-                    source.sourceStatus(), selected, selected);
-        }
-    }
-
-    /** 继承一对一匹配的上一已识别版本反馈，先还原来源顺序，再追加新增经办人。 */
-    private void carryFeedback(long versionId, long previous) {
-        var sources = persistence.feedbackCarrySources(versionId, previous);
-        if (sources.isEmpty()) return;
-        var handlers = new HashMap<Long, List<String>>();
-        for (long id : List.of(sources.get(0).sourceVersionId(), versionId)) {
-            for (var row : persistence.resultHandlers(id)) {
+        for (long version : List.of(previous, versionId)) {
+            for (var row : persistence.resultHandlers(version)) {
                 handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
             }
         }
-        for (var source : sources) {
-            var original = handlers.getOrDefault(source.sourceFindingId(), List.of());
-            var current = handlers.getOrDefault(source.findingId(), List.of());
-            carryFeedback(source.findingId(), source.feedbackId(), source.handlerFeedback(), source.explanation(),
-                    source.sourceStatus(), original, current);
-        }
-    }
-
-    /** 复制反馈，并在发布事务中恢复沿用经办人的完成标记。 */
-    private void carryFeedback(long findingId, Long feedbackId, String layout, String explanation,
-                               String sourceStatus, List<String> original, List<String> current) {
-        boolean sourceComplete = PptFeedbackMailTable.isAnalyzed(sourceStatus);
-        if (feedbackId != null && (sourceComplete || (explanation != null && !explanation.isEmpty()))) {
-            var slots = feedbackLayout.slots(layout, explanation, original);
-            feedbackLayout.append(slots, current);
-            persistence.carryFeedback(findingId, feedbackId, feedbackLayout.encode(slots));
-        }
-        if (!sourceComplete) return;
-
-        // 新增经办人需要单独完成，仍在名单中的经办人保留上一稿的完成状态。
-        Set<String> originalHandlers = Set.copyOf(original);
-        for (String handler : current) {
-            if (originalHandlers.contains(handler)) recordHandlerFeedbackCompletion(findingId, handler);
-        }
-        boolean complete = current.isEmpty() ? original.isEmpty() : originalHandlers.containsAll(current);
-        if (complete) {
-            persistence.findingStatus(findingId, sourceStatus);
+        var matches = PptFeedbackMatcher.match(persistence, previous, rows, handlers, this::readList);
+        // 整项待反馈时，仍需继承已提交的个人完成标记，包括只点保存但未填写正文的经办人。
+        var pending = matches.stream().map(PptFeedbackMatcher.Match::source)
+                .filter(row -> "PENDING_FEEDBACK".equals(row.status()))
+                .map(PptAnomalyMapper.CarryRow::findingId).collect(java.util.stream.Collectors.toSet());
+        var completed = completedFeedbackHandlers(pending);
+        for (var match : matches) {
+            var source = match.source();
+            var selected = handlers.getOrDefault(source.findingId(), List.of());
+            long id;
+            if (match.createManual()) {
+                id = persistence.createManualFinding(versionId, match.target().pageNo(), source.department(),
+                        write(List.of(source.department())));
+                persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
+                for (String handler : selected) persistence.addAssignmentHandler(id, handler);
+            } else {
+                id = match.target().findingId();
+            }
+            boolean complete = PptFeedbackMailTable.isAnalyzed(source.status());
+            if (source.feedbackId() != null && (complete || (source.explanation() != null && !source.explanation().isEmpty()))) {
+                var slots = feedbackLayout.slots(source.handlerFeedback(), source.explanation(), selected);
+                persistence.carryFeedback(id, source.feedbackId(), feedbackLayout.encode(slots));
+            }
+            var done = complete ? selected : completed.getOrDefault(source.findingId(), List.of());
+            for (String handler : done) {
+                if (selected.contains(handler)) recordHandlerFeedbackCompletion(id, handler);
+            }
+            if (complete) persistence.findingStatus(id, source.status());
         }
     }
 
@@ -1390,22 +1375,46 @@ public class PptAnomalyService {
     public record FeedbackReuseSource(long findingId, Integer versionNo, int pageNo, String originalTitle,
                                       String chapter, String department) {}
 
-    /** 上一版单条反馈及其署名，按登录账号标识是否属于本人。 */
+    /** 历史稿单条反馈及其署名，按登录账号标识是否属于本人。 */
     public record FeedbackReuseOption(FeedbackReuseSource source, int position, String explanation,
                                       String authorName, boolean mine) {}
 
+    /** 弹窗首次加载时一起返回版本选项和上一稿反馈，避免额外的网络往返。 */
+    public record FeedbackReuseHistory(List<PptAnomalyMapper.FeedbackReuseVersion> versions,
+                                       List<FeedbackReuseOption> options) {}
+
     /**
-     * 按上一版 PPT 原页标题搜索同部门的可复用反馈。
+     * 打开历史反馈选择器，默认查询最近的已识别稿。
+     * @param findingId 当前事项 ID
+     * @param keyword 原页标题关键词
+     * @param userId 登录用户，用于校验权限及标记本人反馈
+     * @return 可选稿件和默认稿件的反馈，没有历史稿时两项均为空
+     */
+    public FeedbackReuseHistory feedbackReuseHistory(long findingId, String keyword, String userId) {
+        requireFeedbackReuseAccess(findingId, userId);
+        var versions = persistence.feedbackReuseVersions(findingId);
+        return new FeedbackReuseHistory(versions, versions.isEmpty() ? List.of()
+                : loadFeedbackReuse(findingId, keyword, userId, versions.get(0).id()));
+    }
+
+    /**
+     * 按历史稿 PPT 原页标题搜索同部门的可复用反馈。
      *
      * @param findingId 当前编辑的事项 ID
      * @param keyword 原页标题关键词，留空时列出所有可复用反馈
      * @param userId 当前用户 ID，用于校验编辑权限
+     * @param versionId 历史版本 ID，为空时沿用上一稿
      * @return 符合查询条件的历史反馈分栏
      */
-    public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId) {
+    public List<FeedbackReuseOption> feedbackReuseOptions(long findingId, String keyword, String userId, Long versionId) {
         requireFeedbackReuseAccess(findingId, userId);
+        return loadFeedbackReuse(findingId, keyword, userId, versionId);
+    }
+
+    /** 在已校验的事项范围内读取单个历史版本，避免解析其他稿件的 PPT。 */
+    private List<FeedbackReuseOption> loadFeedbackReuse(long findingId, String keyword, String userId, Long versionId) {
         String query = keyword == null ? "" : keyword.strip().toLowerCase(Locale.ROOT);
-        var rows = persistence.feedbackReuseCandidates(findingId, null);
+        var rows = persistence.feedbackReuseCandidates(findingId, null, versionId);
         if (rows.isEmpty()) return List.of();
         // 同一版原件只解析一次，按候选页码提取标题。
         var originalTitles = originalSlideTitlesByPage(rows.get(0).versionId(),
@@ -1463,7 +1472,7 @@ public class PptAnomalyService {
     /** 确认所选历史反馈来源可被当前用户复用。 */
     private PptAnomalyMapper.FeedbackReuseRow requireFeedbackReuseSource(long findingId, long sourceId, String userId) {
         requireFeedbackReuseAccess(findingId, userId);
-        return persistence.feedbackReuseCandidates(findingId, sourceId).stream().findFirst()
+        return persistence.feedbackReuseCandidates(findingId, sourceId, null).stream().findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "历史反馈不存在"));
     }
 

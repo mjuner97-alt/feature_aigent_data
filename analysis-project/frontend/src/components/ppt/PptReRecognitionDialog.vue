@@ -55,7 +55,7 @@ onBeforeUnmount(() => request?.abort());
     <div v-if="running" class="result-panel" role="status">
       <Loading class="result-icon spinner" aria-hidden="true" />
       <div>
-        <h3>正在重新识别</h3>
+        <h3>正在重新识别，请稍等…</h3>
         <p>正在按当前规则核对材料并应用变更。</p>
       </div>
     </div>

@@ -1031,7 +1031,16 @@
         )
         ORDER BY r.id DESC LIMIT 1
     </select>
-    <!-- 在同批次上一已识别版本中读取同责任部门的可复用反馈。 -->
+    <!-- 仅列出当前事项所属批次的更早已识别稿，避免按反馈是否存在跳过上一稿。 -->
+    <select id="feedbackReuseVersions" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackReuseVersion">
+        SELECT prior.id,prior.version_no,prior.version_name
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_material_version v ON v.id=f.version_id
+        JOIN digital_qa_ppt_material_version prior ON prior.batch_id=v.batch_id AND prior.version_no&lt;v.version_no
+        WHERE f.id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED') AND prior.status='ANALYZED'
+        ORDER BY prior.version_no DESC
+    </select>
+    <!-- 历史版本选择、原页预览和图片下载共用同批次、早于本稿、同责任部门的限制。 -->
     <select id="feedbackReuseCandidates" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackReuseRow">
         WITH target AS (
             SELECT f.version_id,
@@ -1044,6 +1053,11 @@
             JOIN digital_qa_ppt_material_version v ON v.id=t.version_id
             JOIN digital_qa_ppt_material_version prior ON prior.batch_id=v.batch_id AND prior.version_no&lt;v.version_no
             WHERE prior.status='ANALYZED'
+            <if test="version != null">AND prior.id=#{version}</if>
+            <!-- 原页和附件请求按来源事项定位版本，不能固定取上一稿。 -->
+            <if test="source != null">
+                AND prior.id=(SELECT src.version_id FROM digital_qa_ppt_finding src WHERE src.id=#{source})
+            </if>
             ORDER BY prior.version_no DESC LIMIT 1
         )
         SELECT p.id AS finding_id, pv.id AS version_id, pv.version_no, s.page_no, p.chapter,
@@ -1063,47 +1077,34 @@
         <if test="source != null">AND p.id=#{source}</if>
         ORDER BY s.page_no, p.id
     </select>
-    <!-- 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 -->
-    <select id="manualFindingCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ManualFindingCarrySource">
-        WITH slide_titles AS (
-            SELECT s.id,s.version_id,s.page_no,
-                   <include refid="feedbackTitleKey"><property name="title" value="s.title"/></include> AS title_key
-            FROM digital_qa_ppt_slide s WHERE s.version_id IN (#{id},#{previous})
-        ), unique_slides AS (
-            SELECT id,version_id,page_no,title_key,
-                   COUNT(*) OVER (PARTITION BY version_id,title_key) AS title_count
-            FROM slide_titles WHERE length(title_key) &gt; 0
-        ), source_findings AS (
-            SELECT f.id,f.slide_id,f.assignment_revision,f.status,
-                   <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department
-            FROM digital_qa_ppt_finding f
-            WHERE f.version_id=#{previous} AND f.status NOT IN ('DELETED','NOT_MATCHED')
-              AND (f.content_fingerprint LIKE 'manual:%' OR <include refid="manualFindingCreation"/>)
-        ), candidates AS (
-            SELECT f.id AS source_finding_id,new_page.page_no,f.department,f.assignment_revision,f.status,
-                   target.id AS target_finding_id,
-                   COUNT(*) OVER (PARTITION BY new_page.id,f.department) AS candidate_count
-            FROM source_findings f
-            JOIN unique_slides old_page ON old_page.id=f.slide_id AND old_page.version_id=#{previous} AND old_page.title_count=1
-            JOIN unique_slides new_page ON new_page.version_id=#{id} AND new_page.title_count=1
-                AND new_page.title_key=old_page.title_key
-            LEFT JOIN digital_qa_ppt_finding target ON target.version_id=#{id} AND target.slide_id=new_page.id
-                AND target.status NOT IN ('DELETED','NOT_MATCHED')
-                AND <include refid="feedbackDepartmentKey"><property name="finding" value="target"/></include> = f.department
-            WHERE length(f.department) &gt; 0
+    <!-- 一次读取两版的匹配字段，不对同名事项做多对多关联，未命中页面用于定位手动新增事项。 -->
+    <select id="carryRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
+        SELECT s.version_id,s.id AS slide_id,s.page_no,
+               <include refid="feedbackTitleKey"><property name="title" value="s.title"/></include> AS title_key,
+               f.id AS finding_id,
+               <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department,
+               CASE WHEN f.content_fingerprint LIKE 'manual:%' OR <include refid="manualFindingCreation"/>
+                    THEN TRUE ELSE FALSE END AS manual,
+               f.status,f.assignment_revision AS revision,n.id AS feedback_id,n.handler_feedback,n.explanation
+        FROM digital_qa_ppt_slide s
+        LEFT JOIN digital_qa_ppt_finding f ON f.slide_id=s.id AND f.version_id=s.version_id
+            AND f.status NOT IN ('DELETED','NOT_MATCHED')
+        <!-- 只继承当前归属的最后一次反馈，新稿已有反馈的事项不得覆盖。 -->
+        LEFT JOIN digital_qa_ppt_finding_feedback n ON n.id=(
+            SELECT MAX(r.id) FROM digital_qa_ppt_finding_feedback r
+            WHERE r.finding_id=f.id AND (s.version_id=#{id} OR r.assignment_revision=f.assignment_revision)
         )
-        SELECT c.source_finding_id,c.page_no,c.department,c.target_finding_id,
-               note.id AS feedback_id,note.handler_feedback,note.explanation,c.status AS source_status
-        FROM candidates c
-        LEFT JOIN digital_qa_ppt_finding_feedback note ON note.id=(
-            SELECT MAX(latest.id) FROM digital_qa_ppt_finding_feedback latest
-            WHERE latest.finding_id=c.source_finding_id AND latest.assignment_revision=c.assignment_revision
-        )
-        WHERE c.candidate_count=1
-        ORDER BY c.page_no,c.department
+        WHERE s.version_id IN (#{previous},#{id})
+        ORDER BY s.version_id,s.page_no,f.id
     </select>
 
-    <!-- 新版沿用手工事项及名单。匹配到的自动事项合并在同一行。 -->
+    <!-- 自动事项按标题、部门、经办人仍有歧义或人工事项重名时，批量读取正文。 -->
+    <select id="carryTexts" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryText">
+        SELECT id AS slide_id,title,extracted_json AS texts FROM digital_qa_ppt_slide WHERE id IN
+        <foreach collection="ids" item="slideId" open="(" separator="," close=")">#{slideId}</foreach>
+    </select>
+
+    <!-- 标记新版补建的人工事项，已有自动事项保留新稿分派。 -->
     <update id="keepCarriedManualFinding">
         UPDATE digital_qa_ppt_finding
         SET status=#{status},version_relation='CONTINUED',content_fingerprint='manual:' || CAST(slide_id AS VARCHAR),
@@ -1129,30 +1130,6 @@
             WHERE f.version_id=#{id} AND length(f.title_key) &gt; 0
         )
     </sql>
-
-    <!-- 匹配旧反馈时取归属修订内最后一次提交，也允许继承未填写说明的已完成状态。 -->
-    <select id="feedbackCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackCarrySource">
-        <include refid="inheritFindingPairs"/>, inherit_notes AS (
-            SELECT c.finding_id, c.prior_id AS source_finding_id, prior_finding.version_id AS source_version_id,
-                   r.id AS feedback_id, r.handler_feedback, r.explanation, prior_finding.status AS source_status,
-                   ROW_NUMBER() OVER (PARTITION BY c.finding_id ORDER BY r.id DESC) AS priority
-            FROM inherit_candidates c
-            JOIN inherit_findings prior_finding ON prior_finding.id=c.prior_id
-            JOIN inherit_findings current_finding ON current_finding.id=c.finding_id
-            LEFT JOIN digital_qa_ppt_finding_feedback r ON r.finding_id=c.prior_id
-                AND r.assignment_revision=prior_finding.assignment_revision
-            <!-- 双向唯一才允许继承，已有反馈的目标事项保持原记录。 -->
-            WHERE c.candidate_count=1 AND c.destination_count=1
-              AND prior_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED','CONFIRMED','ADJUSTED')
-              AND current_finding.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND current_finding.assignment_revision=0
-              AND NOT EXISTS (SELECT 1 FROM digital_qa_ppt_finding_feedback own WHERE own.finding_id=c.finding_id)
-        )
-        SELECT finding_id,source_finding_id,source_version_id,feedback_id,handler_feedback,explanation,source_status
-        FROM inherit_notes
-        <!-- 已完成事项可以只确认状态，因此不要求必须有补充说明或反馈记录。 -->
-        WHERE priority=1 AND (length(explanation) &gt; 0 OR source_status IN ('CONFIRMED','ADJUSTED'))
-        ORDER BY finding_id
-    </select>
 
     <!-- 旧版本没有分派快照时，从同部门调整记录的第一笔和最后一笔恢复。 -->
     <sql id="legacySameDepartmentChange">
@@ -1341,6 +1318,14 @@
             (finding_id,assignment_revision,previous_department,department,previous_handlers,handlers,changed_by)
         VALUES (#{id},#{revision},#{previousDepartment,jdbcType=VARCHAR},#{department},#{previousHandlers},#{handlers},#{user})
     </insert>
+
+    <!-- 按版本批量获取已分派页面，待分派和已反馈事项均占用该部门的页面。 -->
+    <select id="assignedPages" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$AssignedPage">
+        SELECT s.page_no AS page, f.feedback_department AS department, f.auto_departments AS departments
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
+        WHERE f.version_id=#{version} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+    </select>
 
     <!-- 检查同版本、同页的指定部门是否已存在其他有效事项。 -->
     <select id="assignmentExists" resultType="boolean">

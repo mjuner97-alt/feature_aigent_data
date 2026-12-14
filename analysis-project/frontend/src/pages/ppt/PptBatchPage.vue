@@ -4,7 +4,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
 import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
@@ -266,10 +266,32 @@ function titleHandlerIds(title: string) {
   return [...new Set([...(savedTitleHandlers.value.get(key) ?? []), ...(handlerChoices.value.get(key) ?? [])])];
 }
 
-/** 打开来源标题选择器，使用当前核对页的标题和材料类型。 */
+/** 打开时汇总其他页面的最新名单，并保留本次材料未出现的预设标题。 */
 function openHandlerReuse(row: ReviewRow) {
   if (busy.value || !usesTitleHandlers(row)) return;
-  reuseHandlerTitle.value = titleKey(row.title);
+  const target = titleKey(row.title);
+  const people = new Map(reviewPeople.value.map(person => [person.userId, person]));
+  const sources = new Map<string, PptPerson[]>();
+  const represented = new Set([target]);
+  for (const page of reviewRows.value) {
+    // 多个原页可以匹配同一预设标题，只排除当前页，保留其他页供核对。
+    if (page.page === row.page || !usesTitleHandlers(page)) continue;
+    const key = titleKey(page.title);
+    const members = titleHandlerIds(page.title).map(id => people.get(id))
+      .filter((person): person is PptPerson => !!person);
+    if (!members.length) continue;
+    const original = page.originalTitle.trim() || page.title;
+    const shared = key === target ? ' · 共用当前名单' : '';
+    sources.set(`P${page.page} · ${original}${shared}`, members);
+    represented.add(key);
+  }
+  for (const [title, ids] of savedTitleHandlers.value) {
+    if (represented.has(title) || !ids.length) continue;
+    const members = ids.map(id => people.get(id)).filter((person): person is PptPerson => !!person);
+    if (members.length) sources.set(`预设 · ${title}`, members);
+  }
+  reuseSourceHandlers.value = sources;
+  reuseHandlerTitle.value = target;
   reuseHandlersOpen.value = true;
 }
 
@@ -795,16 +817,13 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
     chapterMode.value = review.chapterMode;
     noBoardMode.value = review.noBoardMode;
     const handlers = Object.entries(review.titleHandlers ?? {});
-    const sources = new Map<string, PptPerson[]>();
-    for (const [title, members] of handlers) {
-      if (!members.length) continue;
-      const people = members.map(person => ({
-        userId: person.userId, name: person.name, department: person.depts.join('、'),
-      }));
-      sources.set(title, people);
-      for (const person of people) known.set(person.userId, person);
+    for (const [, members] of handlers) {
+      for (const person of members) {
+        known.set(person.userId, {
+          userId: person.userId, name: person.name, department: person.depts.join('、'),
+        });
+      }
     }
-    reuseSourceHandlers.value = sources;
     reviewPeople.value = [...known.values()];
     savedTitleHandlers.value = new Map(handlers.map(([title, members]) => [title, members.map(person => person.userId)]));
     handlerChoices.value = new Map();
@@ -855,6 +874,10 @@ async function confirmReview() {
   const selectedBatchId = batchId.value;
   busy.value = true;
   reviewError.value = '';
+  // 保存导入快照和跨稿反馈匹配共用一次遮罩，避免处理期间重复操作。
+  const recognitionMask = ElLoading.service({
+    lock: true, text: '正在识别中，请稍等…', background: 'rgba(255, 255, 255, 0.88)',
+  });
   try {
     const assignments: PptImportAssignment[] = reviewRows.value.map(row => {
       const departmentAssignment = usesDepartmentAssignment(row);
@@ -892,6 +915,7 @@ async function confirmReview() {
     reviewError.value = cause instanceof Error && cause.message !== 'Failed to fetch'
       ? cause.message : '保存失败，请检查网络连接后再保存。';
   } finally {
+    recognitionMask.close();
     busy.value = false;
   }
 }
@@ -1416,7 +1440,7 @@ onMounted(async () => {
     </el-dialog>
     <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :source-handlers-by-title="reuseSourceHandlers"
       :existing-ids="reuseExistingIds" :saving="busy"
-      note="将来源标题的经办人追加到当前标题，已有人员自动去重。名单随导入一起提交。"
+      note="匹配同一标题的页面共用经办人，可选择原页核对。其他名单仅追加新人员，随导入一起提交。"
       @apply="addReusedHandlers" />
     <el-dialog v-model="recognitionEditorOpen" title="配置识别方式" class="ppt-dialog" width="min(680px, 94vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">

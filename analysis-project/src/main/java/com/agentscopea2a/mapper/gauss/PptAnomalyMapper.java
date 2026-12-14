@@ -423,18 +423,28 @@ public interface PptAnomalyMapper {
     /** 查找同标题与部门的历史反馈记录。 */
     FeedbackNote previousFeedback(@Param("id") long id);
 
-    /** 上一版反馈候选及定位 PPT 原页所需的版本和页码。 */
+    /** 同批次可选的历史稿，按版本号倒序显示。 */
+    record FeedbackReuseVersion(long id, int versionNo, String versionName) {}
+    /**
+     * 查询当前事项之前的已识别版本，包括尚无可复用反馈的稿件。
+     * @param id 当前事项 ID
+     * @return 按版本号倒序排列的历史版本
+     */
+    List<FeedbackReuseVersion> feedbackReuseVersions(@Param("id") long id);
+    /** 历史反馈候选及定位 PPT 原页所需的版本和页码。 */
     record FeedbackReuseRow(long findingId, long versionId, int versionNo, int pageNo, String chapter,
                             String department, String explanation, LocalDateTime createdAt, String handlerFeedback,
                             String userId) {}
     /**
-     * 在同批次上一已识别版本中读取同责任部门的可复用反馈。
+     * 在同批次历史已识别版本中读取同责任部门的可复用反馈。
      *
      * @param id 当前编辑的事项 ID
      * @param source 来源事项 ID，传空时读取所有可复用候选
+     * @param version 指定历史版本 ID，未指定时按来源事项定位或默认上一已识别版本
      * @return 按 PPT 页码排序的反馈来源
      */
-    List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("source") Long source);
+    List<FeedbackReuseRow> feedbackReuseCandidates(@Param("id") long id, @Param("source") Long source,
+                                                   @Param("version") Long version);
     /** 读取指定事项最新提交的一次反馈。 */
     FeedbackNote latestFeedback(@Param("id") long id);
 
@@ -503,6 +513,16 @@ public interface PptAnomalyMapper {
                                @Param("department") String department,
                                @Param("previousHandlers") String previousHandlers,
                                @Param("handlers") String handlers, @Param("user") String user);
+
+    /** 新增事项时用于排除已占用页面的部门归属，兼容旧版自动部门列表。 */
+    record AssignedPage(int page, String department, String departments) {}
+
+    /**
+     * 批量读取有效事项归属，避免逐页检查和加载事项正文。
+     * @param version 材料版本 ID
+     * @return 已有事项的页码、当前反馈部门及自动部门列表
+     */
+    List<AssignedPage> assignedPages(@Param("version") long version);
 
     /** 检查同版本、同页的指定部门是否已存在其他有效事项。 */
     boolean assignmentExists(@Param("version") long version, @Param("page") int page,
@@ -719,21 +739,29 @@ public interface PptAnomalyMapper {
     Long previous(@Param("id") long id);
     /** 读取当前版本之前最近一次已完成识别的版本。 */
     Long previousAnalyzed(@Param("id") long id);
-    /** 同一批次新版中能唯一定位页面的人工事项及其最后一次反馈。 */
-    record ManualFindingCarrySource(long sourceFindingId, int pageNo, String department, Long targetFindingId,
-                                    Long feedbackId, String handlerFeedback, String explanation, String sourceStatus) {}
-    /** 通过两版中唯一的归一化页面标题定位人工事项。同页同部门的新命中复用现有事项。 */
-    List<ManualFindingCarrySource> manualFindingCarrySources(@Param("id") long versionId, @Param("previous") long previous);
-    /** 新版沿用手工事项及名单。匹配到的自动事项合并在同一行。 */
+    /** 跨版本匹配快照。没有识别事项的页面也参与人工事项定位。 */
+    record CarryRow(long versionId, long slideId, int pageNo, String titleKey, Long findingId,
+                    String department, boolean manual, String status,
+                    Integer revision, Long feedbackId, String handlerFeedback, String explanation) {}
+    /**
+     * 读取发布时已锁定的两版页面和事项，包含未反馈的候选以防误判唯一性。
+     * @param id 待发布版本 ID
+     * @param previous 上一已识别版本 ID
+     * @return 两版匹配快照，未命中事项的页面保留空事项 ID
+     */
+    List<CarryRow> carryRows(@Param("id") long id, @Param("previous") long previous);
+    /** 仅供重名页面消歧的原始识别文本。 */
+    record CarryText(long slideId, String title, String texts) {}
+    /**
+     * 按页面主键批量读取存在歧义的页面正文。
+     * @param ids 需要比对的非空页面 ID 集合
+     * @return 页面标题及识别文本片段
+     */
+    List<CarryText> carryTexts(@Param("ids") Set<Long> ids);
+    /** 标记新版补建的人工事项，已有自动事项保留新稿分派。 */
     void keepCarriedManualFinding(@Param("id") long findingId, @Param("status") String status);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
-    /** 记录可以继承的来源事项、版本和反馈分栏。 */
-    record FeedbackCarrySource(long findingId, long sourceFindingId, long sourceVersionId, Long feedbackId,
-                               String handlerFeedback, String explanation, String sourceStatus) {}
-    /** 查询同标题和责任部门可唯一对应的上一已识别版本反馈及完成状态。 */
-    List<FeedbackCarrySource> feedbackCarrySources(@Param("id") long versionId, @Param("previous") long previous);
-
     /** 新旧版本可唯一对应的事项及历史手动分派依据。 */
     record HandlerCarrySource(long findingId, long sourceFindingId, String keywords,
                               String sourceKeyword, String sourceKeywords, String handlerOverride,

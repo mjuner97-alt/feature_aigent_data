@@ -424,10 +424,21 @@ export interface PptFeedbackReuseOption {
   };
 }
 
-/** 查询可用于当前事项的历史反馈候选。 */
-export async function feedbackReuseOptions(findingId: number, keyword: string, signal: AbortSignal) {
+export interface PptFeedbackReuseVersion { id: number; versionNo: number; versionName: string | null }
+
+/** 首次打开时同时获取版本列表和上一已识别稿的反馈。 */
+export async function feedbackReuseHistory(findingId: number, keyword: string, signal: AbortSignal) {
+  const query = new URLSearchParams({ keyword });
+  return parse<{ versions: PptFeedbackReuseVersion[]; options: PptFeedbackReuseOption[] }>(
+    await fetch(`${base}/findings/${findingId}/feedback-reuse/history?${query}`, { headers: headers(), signal }),
+  );
+}
+
+/** 查询选中历史稿的反馈，标题搜索始终限定在该稿内。 */
+export async function feedbackReuseOptions(findingId: number, keyword: string, signal: AbortSignal, versionId: number) {
   const query = new URLSearchParams();
   query.set('keyword', keyword);
+  query.set('versionId', String(versionId));
   return parse<PptFeedbackReuseOption[]>(
     await fetch(`${base}/findings/${findingId}/feedback-reuse?${query.toString()}`, { headers: headers(), signal }),
   );
@@ -447,10 +458,11 @@ export async function assignmentOptions(versionId: number, includeOriginalTitles
   const params = new URLSearchParams();
   if (includeOriginalTitles) params.set('includeOriginalTitles', 'true');
   if (newFindingDepartment) params.set('newFindingDepartment', newFindingDepartment);
-  const query = params.size ? `?${params}` : '';
+  // 兼容未实现 URLSearchParams.size 的浏览器，避免丢失原页标题和部门参数。
+  const query = params.toString();
   return parse<{ pages: { page: number; title: string | null; section: string | null; skipped: boolean }[];
-    departments: string[]; originalTitles?: Record<number, string> }>(
-    await fetch(`${base}/versions/${versionId}/assignment-options${query}`, { headers: headers() }),
+    departments: string[]; originalTitles?: Record<number, string>; occupiedPages?: Record<string, number[]> }>(
+    await fetch(`${base}/versions/${versionId}/assignment-options${query ? `?${query}` : ''}`, { headers: headers() }),
   );
 }
 
