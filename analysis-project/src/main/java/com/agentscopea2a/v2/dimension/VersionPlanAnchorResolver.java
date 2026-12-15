@@ -57,6 +57,12 @@ public class VersionPlanAnchorResolver {
             "杭州开发一部", "杭州开发二部", "杭州开发三部", "杭州开发四部", "杭州开发五部",
             "杭州服务支持部", "杭州技术部", "云计算实验室", "杭州产品赋能团队");
 
+    /** 部门标准字典（排序后只读清单）。iform 研发部/部门层级默认全选与下拉选项共用
+     *  此枚举——台账 DISTINCT 部门与标准枚举不匹配，不作为字典来源（2026/12/15 拍板）。 */
+    public static java.util.List<String> standardDeptNames() {
+        return DEPT_STANDARD_NAMES.stream().sorted().toList();
+    }
+
     private static final Pattern VERSION_STANDARD =
             Pattern.compile("\\d{4}年\\d{1,2}月份版本");
     /** 月版名分组形态（lastInBuildAnchor F1 回退取年月用；与 VersionCalendarRepository.MONTH_VERSION_ANCHOR 同构）。 */

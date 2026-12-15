@@ -21,6 +21,9 @@ export interface ChatRequest {
   conversationId: string;
   /** User id; must match across /v2/ai/chat and /v2/ai/chat/interrupt. */
   user_id: string;
+  /** iform 弹窗表单直执行载荷 (2026/12/15 方案A): scriptId 非空时后端跳过 LLM 直接执行脚本。 */
+  scriptId?: string;
+  iformParams?: Record<string, unknown>;
 }
 
 /** Process event types forwarded by the backend (process-event-streaming.md). */

@@ -66,6 +66,11 @@ function relTime(ms: number): string {
   return `${Math.floor(diff / 86_400_000)}d`;
 }
 
+/** URL ?userId= 时由 ChatPage 调用：覆盖持久化身份，iform 等读 localStorage 的调用方随之同源。 */
+export function rememberUserId(uid: string): void {
+  try { localStorage.setItem(USERID_KEY, uid); } catch { /* ignore */ }
+}
+
 export function getOrCreateUserId(): string {
   let uid = localStorage.getItem(USERID_KEY);
   if (!uid) {

@@ -240,6 +240,9 @@ class PersonLedgerRepositoryTest {
                         List.of("杭州开发三部"), List.of(), List.of("测试经理")).displaySuffix());
     }
 
+    // Q10 部门字典已删（2026/12/15）：台账 DISTINCT 部门与标准枚举不匹配，
+    // iform 研发部/部门字典改用 VersionPlanAnchorResolver.standardDeptNames()。
+
     // ============ Q5-Q7 维度真值字典（维度值台账真值校验方案 §4.1） ============
     @Test
     void truthDictionaryParsesTtlCachesAndReturnsNullOnFailure() {

@@ -337,6 +337,12 @@ public class DirectSkillExecutor {
                     itemNo, List.of(), perName, metrics, matchedSkill);
         }
 
+        /** 全空实例（iform chat 直执行轨占位：参数为显式结构化载荷，不走 NLP 维度抽取）。 */
+        public static DimensionExtraction empty() {
+            return new DimensionExtraction(null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null);
+        }
+
         private static List<String> safe(List<String> value) {
             return value == null ? List.of() : List.copyOf(value);
         }
