@@ -1217,7 +1217,9 @@ public class PptAnomalyService {
         }
         var finding = persistence.findingAssignment(versionId, findingId);
         if (finding == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "事项不存在或已删除");
-        persistence.deleteFinding(findingId, editor);
+        if (persistence.deleteFinding(findingId, editor) > 0) {
+            notifier.enqueueAfterDeletion(versionId, readList(finding.departments()));
+        }
     }
 
     /** 按事项板块匹配联系人，兼容历史事项的空板块记录。 */
@@ -1288,9 +1290,14 @@ public class PptAnomalyService {
             var source = match.source();
             var selected = handlers.getOrDefault(source.findingId(), List.of());
             long id;
-            if (match.createManual()) {
-                id = persistence.createManualFinding(versionId, match.target().pageNo(), source.department(),
-                        write(List.of(source.department())));
+            if (source.manual()) {
+                if (match.createManual()) {
+                    id = persistence.createManualFinding(versionId, match.target().pageNo(), source.department(),
+                            write(List.of(source.department())));
+                } else {
+                    id = match.target().findingId();
+                    persistence.deleteAssignmentHandlers(id);
+                }
                 persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
                 for (String handler : selected) persistence.addAssignmentHandler(id, handler);
             } else {
@@ -1429,14 +1436,15 @@ public class PptAnomalyService {
             }
             var source = new FeedbackReuseSource(row.findingId(), row.versionNo(), row.pageNo(),
                     originalTitle, row.chapter(), row.department());
-            var slots = feedbackLayout.slots(row.handlerFeedback(), row.explanation(), List.of());
+            var slots = feedbackReuseSlots(row);
             int position = 0;
             for (var slot : slots.entrySet()) {
                 if (slot.getValue() == null || slot.getValue().isEmpty()) continue;
                 // 多人分栏的最后保存人不代表其他栏的反馈人，只有旧版单条反馈才用提交人兜底。
                 String author = slot.getKey();
                 if (PptFeedbackLayout.SHARED.equals(author) || author.isBlank()) {
-                    author = row.handlerFeedback() == null || slots.size() == 1 ? row.userId() : null;
+                    author = row.handlerFeedback() == null || row.handlerFeedback().isBlank() || slots.size() == 1
+                            ? row.userId() : null;
                 }
                 candidates.add(new Candidate(source, position++, slot.getValue(), author));
             }
@@ -1451,9 +1459,21 @@ public class PptAnomalyService {
         }).toList();
     }
 
+    /** 仅复用读取兼容空白旧分栏。损坏的分栏不能合并归给最后提交人。 */
+    private Map<String, String> feedbackReuseSlots(PptAnomalyMapper.FeedbackReuseRow row) {
+        String stored = row.handlerFeedback();
+        try {
+            return feedbackLayout.slots(stored == null || stored.isBlank() ? null : stored, row.explanation(), List.of());
+        } catch (IllegalStateException ex) {
+            org.slf4j.LoggerFactory.getLogger(PptAnomalyService.class).warn(
+                    "跳过无法解析的历史反馈分栏，版本 {}，事项 {}", row.versionId(), row.findingId());
+            return Map.of();
+        }
+    }
+
     /** 整理历史反馈说明及可引用的附件。 */
     private List<String> feedbackReuseExplanations(PptAnomalyMapper.FeedbackReuseRow row) {
-        return orderedFeedback(feedbackLayout.slots(row.handlerFeedback(), row.explanation(), List.of()));
+        return orderedFeedback(feedbackReuseSlots(row));
     }
 
     /** 校验复用权限后返回历史反馈预览。 */
@@ -1482,6 +1502,7 @@ public class PptAnomalyService {
         var finding = versionId == null ? null : persistence.findingAssignment(versionId, findingId);
         if (finding == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
         requireFeedbackEditor(findingId, readList(finding.departments()), userId);
+        requireAssignedHandlers(findingId);
     }
 
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
@@ -1577,10 +1598,20 @@ public class PptAnomalyService {
         return state.recognitionRevision() == 0 ? prefix : prefix + state.recognitionRevision() + ":";
     }
 
-    /** 读取事项当前配置的经办人认证号。 */
+    /** 只读历史保留未分派时的空账号栏。 */
     private List<String> feedbackHandlerIds(long findingId) {
         var handlers = persistence.assignmentHandlers(findingId);
         return handlers.isEmpty() ? List.of("") : handlers;
+    }
+
+    /** 写入、完成和复用反馈都必须有实际经办人。 */
+    private List<String> requireAssignedHandlers(long findingId) {
+        var handlers = persistence.assignmentHandlers(findingId).stream()
+                .filter(handler -> handler != null && !handler.isBlank()).toList();
+        if (handlers.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "当前事项尚未分派经办人，请先分派经办人后再填写反馈");
+        }
+        return handlers;
     }
 
     /** 校验指定位置仍属于有效的反馈经办人。 */
@@ -3102,8 +3133,8 @@ public class PptAnomalyService {
         if (finding == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
         var departments = readList(finding.departments());
         requireFeedbackEditor(findingId, departments, userId);
+        var handlers = requireAssignedHandlers(findingId);
         var state = persistence.feedbackState(findingId);
-        var handlers = feedbackHandlerIds(findingId);
         String handler = request.handler() == null ? handlers.get(0) : request.handler();
         requireFeedbackSlot(handlers, handler);
         var slots = feedbackSlots(state, handlers);
@@ -3169,11 +3200,9 @@ public class PptAnomalyService {
         }
         var departments = readList(finding.departments());
         requireFeedbackEditor(findingId, departments, userId);
+        var handlers = requireAssignedHandlers(findingId);
         var state = persistence.feedbackState(findingId);
-        var handlers = feedbackHandlerIds(findingId);
-        // 尚未分派时使用空账号表示事项级反馈栏。
-        boolean assigned = !handlers.get(0).isEmpty();
-        if (assigned && request.drafts().size() != 1) {
+        if (request.drafts().size() != 1) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请逐个经办人保存反馈");
         }
         var slots = feedbackSlots(state, handlers);
@@ -3185,7 +3214,7 @@ public class PptAnomalyService {
             }
             requireFeedbackSlot(handlers, draft.handler());
             boolean ownFeedback = userId.equals(draft.handler());
-            if (assigned && !ownFeedback && !canEditDepartmentFeedback(departments, userId)) {
+            if (!ownFeedback && !canEditDepartmentFeedback(departments, userId)) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请保存本人的反馈");
             }
             // 编辑器从反馈历史接口读取分栏修订，其他栏位的更新不构成本栏冲突。
@@ -3195,7 +3224,7 @@ public class PptAnomalyService {
             }
             int count = draft.attachmentCount();
             if (!changedHandlers.add(draft.handler()) || count < 0 || count > attachments.size() - offset
-                    || (draft.explanation() == null && (!assigned || !ownFeedback || count != 0))) {
+                    || (draft.explanation() == null && (!ownFeedback || count != 0))) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "反馈栏位或截图数量不正确");
             }
             offset += count;
@@ -3218,12 +3247,12 @@ public class PptAnomalyService {
             persistence.feedback(findingId, judgement, "[]", combinedFeedback(slots), userId, feedbackLayout.encode(slots));
         }
         boolean alreadyComplete = PptFeedbackMailTable.isAnalyzed(finding.status());
-        if (assigned && !alreadyComplete) {
+        if (!alreadyComplete) {
             recordHandlerFeedbackCompletion(findingId, request.drafts().get(0).handler());
         }
-        var completed = assigned ? (alreadyComplete ? handlers : completedFeedbackHandlers(findingId)) : List.<String>of();
+        var completed = alreadyComplete ? handlers : completedFeedbackHandlers(findingId);
         String status = finding.status();
-        if (!alreadyComplete && (assigned ? completed.containsAll(handlers) : request.complete())) {
+        if (!alreadyComplete && completed.containsAll(handlers)) {
             status = markFeedbackComplete(findingId, versionId, departments, judgement);
         }
         return new FeedbackSaveResult(status, completed);
@@ -3241,7 +3270,7 @@ public class PptAnomalyService {
         if (!"ANALYZED".equals(versionStatus)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "请先完成材料识别");
         }
-        if (feedbackHandlerIds(findingId).size() > 1) {
+        if (requireAssignedHandlers(findingId).size() > 1) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "请由各经办人分别保存反馈");
         }
         if (PptFeedbackMailTable.isAnalyzed(finding.status())) return finding.status();

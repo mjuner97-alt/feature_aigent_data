@@ -133,13 +133,31 @@ public class PptFeedbackNotifier {
 
     /** 由持有版本锁的反馈事务登记已完成部门，提交后再发送。 */
     void enqueueCompletedDepartments(long versionId, List<String> departments) {
+        enqueueDepartmentReports(versionId, departments, false);
+    }
+
+    /** 删除可能让原责任部门的剩余事项全部完成，或变为无需反馈。 */
+    void enqueueAfterDeletion(long versionId, List<String> departments) {
+        enqueueDepartmentReports(versionId, departments, true);
+    }
+
+    private void enqueueDepartmentReports(long versionId, List<String> departments, boolean includeEmpty) {
         if (departments.isEmpty() || !automaticNotificationsEnabled(versionId)) return;
         var findings = persistence.findingDepartmentStatuses(versionId);
+        var emptyDepartments = new java.util.ArrayList<String>();
         boolean queued = false;
         for (String department : new java.util.LinkedHashSet<>(departments)) {
             var items = findings.stream().filter(item -> belongsToDepartment(item.departments(), department)).toList();
-            if (!items.isEmpty() && items.stream().allMatch(item -> PptFeedbackMailTable.isAnalyzed(item.status()))) {
+            if (items.isEmpty()) {
+                if (includeEmpty) emptyDepartments.add(department);
+            } else if (items.stream().allMatch(item -> PptFeedbackMailTable.isAnalyzed(item.status()))) {
                 queued |= persistence.enqueueCompletionReport(versionId, department) > 0;
+            }
+        }
+        if (!emptyDepartments.isEmpty()) {
+            emptyDepartments.retainAll(persistence.configuredFeedbackDepartments(versionId));
+            if (!emptyDepartments.isEmpty()) {
+                queued |= persistence.enqueueNoFeedbackNotices(versionId, emptyDepartments) > 0;
             }
         }
         if (queued) queueReportsAfterCommit();
@@ -631,7 +649,8 @@ public class PptFeedbackNotifier {
     /** 按部门事项总数与稿件阶段生成上传后的邮件主题。 */
     static String initialNoticeSubject(PptAnomalyMapper.NoticeMaterial material, String department, int count) {
         // 上传通知只列涉及总数，同一阶段再次上传时保留“更新”提示。
-        return analysisPrefix(count, 0) + subjectSuffix(material, department, material.hasEarlierSameStage());
+        String subject = analysisPrefix(count, 0) + subjectSuffix(material, department, material.hasEarlierSameStage());
+        return count > 0 ? subject + "-V" + material.versionNo() + "稿分析事项通知" : subject;
     }
 
     /** 统一各材料类型的稿件阶段、原始材料名和收件部门格式。 */

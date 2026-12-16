@@ -74,10 +74,19 @@ final class PptFeedbackMatcher {
                 byBody.values().forEach(items -> pair(items, previous, manual, pages, matches));
             }
         }
+        // 同名页按正文定位的人工事项，优先于只按标题、部门、经办人匹配的其他页事项。
+        var manualTargets = matches.stream().filter(m -> m.source().manual() && !m.createManual())
+                .map(m -> m.target().findingId()).collect(Collectors.toSet());
+        matches.removeIf(m -> !m.source().manual() && manualTargets.contains(m.target().findingId()));
         return matches;
     }
 
-    /** 只接受两版各一条的匹配；同页同部门的新识别结果优先于历史手工分派。 */
+    private static boolean untouched(CarryRow target) {
+        return target.feedbackId() == null && Integer.valueOf(0).equals(target.revision())
+                && ("PENDING_FEEDBACK".equals(target.status()) || "UNASSIGNED".equals(target.status()));
+    }
+
+    /** 两版页面唯一对应时，人工事项可复用同部门尚未处理的新命中。 */
     private static void pair(List<CarryRow> group, long previous, boolean manual, Map<Long, List<CarryRow>> pages,
                              List<Match> matches) {
         if (group.size() != 2 || group.get(0).versionId() == group.get(1).versionId()) return;
@@ -85,8 +94,7 @@ final class PptFeedbackMatcher {
         var source = group.get(index);
         var target = group.get(1 - index);
         if (!manual) {
-            if (target.feedbackId() == null && target.revision() == 0
-                    && ("PENDING_FEEDBACK".equals(target.status()) || "UNASSIGNED".equals(target.status()))) {
+            if (untouched(target)) {
                 matches.add(new Match(source, target, false));
             }
             return;
@@ -96,8 +104,11 @@ final class PptFeedbackMatcher {
             String department = row.department();
             if (!row.manual() || department == null || department.isBlank()) continue;
             if (old.stream().filter(r -> department.equals(r.department())).count() != 1) continue;
-            if (pages.get(target.slideId()).stream().noneMatch(r -> department.equals(r.department()))) {
+            var existing = pages.get(target.slideId()).stream().filter(r -> department.equals(r.department())).toList();
+            if (existing.isEmpty()) {
                 matches.add(new Match(row, target, true));
+            } else if (existing.size() == 1 && !existing.get(0).manual() && untouched(existing.get(0))) {
+                matches.add(new Match(row, existing.get(0), false));
             }
         }
     }

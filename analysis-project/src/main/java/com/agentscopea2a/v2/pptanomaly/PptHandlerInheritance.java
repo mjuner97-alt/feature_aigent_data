@@ -28,7 +28,10 @@ final class PptHandlerInheritance {
         var existing = readOverride(saved);
         String legacy = existing == null ? persistence.legacyAutomaticHandlers(findingId) : null;
         var automatic = existing != null ? existing.automatic() : legacy == null ? previous : readList(legacy);
-        persistence.saveHandlerOverride(findingId, encode(new HandlerOverride(automatic, selected)));
+        // 上一稿继承的 A 被改为 B 后，新稿再次自动给出 A 也应沿用 B。
+        var replaced = existing != null && Set.copyOf(existing.selected()).equals(Set.copyOf(previous))
+                ? previous : List.<String>of();
+        persistence.saveHandlerOverride(findingId, encode(new HandlerOverride(automatic, selected, replaced)));
     }
 
     /** 新版继承手调时没有本版调整记录，重新识别按完整命中词和分派快照判断。 */
@@ -53,7 +56,7 @@ final class PptHandlerInheritance {
         for (var candidate : candidates) {
             var override = readOverride(candidate.handlerOverride());
             if (override == null) {
-                override = new HandlerOverride(readList(candidate.legacyAutomatic()), readList(candidate.legacySelected()));
+                override = new HandlerOverride(readList(candidate.legacyAutomatic()), readList(candidate.legacySelected()), List.of());
             }
             long findingId = candidate.findingId();
             if (!override.matches(current.getOrDefault(findingId, List.of()),
@@ -87,10 +90,13 @@ final class PptHandlerInheritance {
                 row.sourceSlideTitle(), row.sourceSlideText(), current, row.sourceFingerprint());
     }
 
-    private record HandlerOverride(List<String> automatic, List<String> selected) {
+    private record HandlerOverride(List<String> automatic, List<String> selected, List<String> replaced) {
         boolean matches(List<String> currentAutomatic, List<String> previousActual) {
-            return !automatic.isEmpty() && !selected.isEmpty()
-                    && Set.copyOf(automatic).equals(Set.copyOf(currentAutomatic))
+            var current = Set.copyOf(currentAutomatic);
+            // 首次从未分派调整为有人负责时，空名单也是有效的自动分派基准。
+            return !selected.isEmpty()
+                    && (Set.copyOf(automatic).equals(current)
+                        || (replaced != null && !replaced.isEmpty() && Set.copyOf(replaced).equals(current)))
                     && Set.copyOf(selected).equals(Set.copyOf(previousActual));
         }
     }

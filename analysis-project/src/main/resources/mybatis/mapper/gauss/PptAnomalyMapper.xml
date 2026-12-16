@@ -1104,11 +1104,11 @@
         <foreach collection="ids" item="slideId" open="(" separator="," close=")">#{slideId}</foreach>
     </select>
 
-    <!-- 标记新版补建的人工事项，已有自动事项保留新稿分派。 -->
+    <!-- 补建或复用同页同部门的事项，保留新稿已有的命中原文和关键词。 -->
     <update id="keepCarriedManualFinding">
         UPDATE digital_qa_ppt_finding
         SET status=#{status},version_relation='CONTINUED',content_fingerprint='manual:' || CAST(slide_id AS VARCHAR),
-            source_text=' ',anomaly_keyword=NULL,recognized_keywords=NULL,handler_override=NULL,owner_user_id=NULL
+            handler_override=NULL,owner_user_id=NULL
         WHERE id=#{id}
     </update>
 
@@ -1160,7 +1160,7 @@
         LEFT JOIN digital_qa_ppt_slide s ON s.id=p.slide_id
             AND p.recognized_keywords IS NULL AND position('、' IN p.anomaly_keyword) &gt; 0
         WHERE pair.candidate_count=1 AND pair.destination_count=1
-          AND f.status='PENDING_FEEDBACK' AND f.assignment_revision=0
+          AND f.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND f.assignment_revision=0
           AND length(trim(f.anomaly_keyword)) &gt; 0
           AND length(trim(p.anomaly_keyword)) &gt; 0
     </select>

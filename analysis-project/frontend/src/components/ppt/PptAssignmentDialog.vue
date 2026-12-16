@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 维护人工事项的责任部门和经办人。 */
 import { computed, onMounted, ref } from 'vue';
-import { OfficeBuilding } from '@element-plus/icons-vue';
+import { OfficeBuilding, Search } from '@element-plus/icons-vue';
 import {
   assignmentOptions, findingBoardHandlerSources, PptApiError, searchPptPeople, saveFindingAssignment, saveFindingHandlers,
   type PptBoardHandlerPeople, type PptPerson,
@@ -25,6 +25,11 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; saved: [department: string]; reload: [] }>();
 
 const page = ref(props.fixedPage?.page ?? props.finding?.pageNo);
+const compactAssignment = computed(() => !!props.finding && !props.fixedPage);
+const pageTitle = computed(() => {
+  const original = page.value ? props.originalTitles?.[page.value]?.trim() : undefined;
+  return feedbackPageTitle(original || undefined, props.fixedPage ? props.fixedPage.title : props.finding?.title);
+});
 const originalDepartment = props.finding?.departments.length === 1 ? props.finding.departments[0] : '';
 const department = ref(props.newFindingDepartment ?? props.fixedDepartment ?? originalDepartment);
 const requiresHandlers = computed(() => !props.newFinding);
@@ -157,12 +162,12 @@ async function save() {
 
 <template>
   <el-dialog :model-value="true" :title="title ?? (fixedDepartment ? '调整经办人' : finding ? '调整归属' : '补建事项')" append-to-body
-    :class="{ 'ppt-add-finding-dialog': newFinding }"
+    :class="{ 'ppt-add-finding-dialog': newFinding, 'ppt-handler-dialog': compactAssignment }"
     width="min(540px, 94vw)" align-center :close-on-click-modal="false" :before-close="() => { if (!busy) emit('close') }">
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <el-form :class="{ 'add-finding-form': newFinding }" label-position="top" :disabled="busy" @submit.prevent="save">
-      <el-form-item label="PPT 页面" :required="!!newFinding">
-        <span v-if="fixedPage || finding">P{{ page }} {{ (fixedPage ? fixedPage.title : finding?.title) || '未命名页面' }}</span>
+      <el-form-item v-if="!compactAssignment" label="PPT 页面" :required="!!newFinding">
+        <span v-if="fixedPage || finding">P{{ page }} {{ pageTitle }}</span>
         <el-select v-else v-model="page" filterable :loading="loadingOptions"
           :placeholder="loadingOptions ? '正在加载页面…' : '请选择 PPT 页面'"
           :no-data-text="occupiedPages.size ? '该部门所有页面均已有事项' : '暂无可选页面'" no-match-text="没有匹配的页面" style="width: 100%">
@@ -173,24 +178,32 @@ async function save() {
       <el-form-item v-if="fixedNewDepartment" label="反馈部门">
         <span class="finding-department"><OfficeBuilding aria-hidden="true" />{{ department }}</span>
       </el-form-item>
-      <el-form-item v-else-if="!fixedDepartment" label="反馈部门" :required="!!newFinding">
+      <el-form-item v-else-if="!fixedDepartment" label="反馈部门" :required="compactAssignment || !!newFinding"
+        :class="{ 'assignment-field': compactAssignment }">
         <el-select v-model="department" filterable :allow-create="availableDepartments === undefined"
+          :size="compactAssignment ? 'large' : undefined"
           default-first-option :placeholder="availableDepartments ? '选择反馈部门' : '选择或输入部门全称'"
           style="width: 100%" @change="changeDepartment">
+          <template v-if="compactAssignment" #prefix><el-icon><OfficeBuilding /></el-icon></template>
           <el-option v-for="name in departments" :key="name" :value="name" :label="name" />
         </el-select>
       </el-form-item>
-      <el-form-item :label="newFinding ? '经办人（选填）' : '经办人'" :required="requiresHandlers">
+      <el-form-item :label="newFinding ? '经办人（选填）' : fixedDepartment ? '选择经办人' : '经办人'" :required="requiresHandlers" :class="{ 'assignment-field handler-field': compactAssignment }">
         <el-select v-model="handlers" multiple filterable remote :reserve-keyword="false" :remote-method="searchPeople" :loading="searching"
+          :size="compactAssignment ? 'large' : undefined"
           :disabled="!department" :placeholder="allowsCrossDepartment ? '搜索姓名或认证号，可跨部门选择' : '请搜索并选择至少一位经办人'" style="width: 100%">
+          <template v-if="compactAssignment" #prefix><el-icon><Search /></el-icon></template>
           <el-option v-for="person in people" :key="person.id" :value="person.id" :label="person.label" />
         </el-select>
-        <span v-if="searchError">{{ searchError }}</span>
+        <span v-if="searchError" class="handler-error" role="alert">{{ searchError }}</span>
         <span v-else-if="newFinding" class="finding-field-hint">留空可稍后分派。</span>
-        <el-button v-if="boardNames.length" link type="primary" :disabled="busy" @click="boardReuseOpen = true">复用其他板块经办人</el-button>
-        <small v-else-if="boardReuseError">{{ boardReuseError }}</small>
+        <div v-if="fixedDepartment" class="handler-actions">
+          <span>{{ handlers.length ? `已选 ${handlers.length} 人，可跨部门添加` : '请至少选择一位经办人' }}</span>
+          <el-button v-if="boardNames.length" link type="primary" :disabled="busy" @click="boardReuseOpen = true">复用其他板块经办人</el-button>
+          <span v-else-if="boardReuseError" class="handler-error">{{ boardReuseError }}</span>
+        </div>
       </el-form-item>
-      <p v-if="!fixedDepartment && finding && department && department !== originalDepartment">
+      <p v-if="!fixedDepartment && finding && department && department !== originalDepartment" class="transfer-hint">
         转给新部门后，原反馈保留在原部门的历史记录里，新部门需重新填写。
       </p>
     </el-form>
@@ -208,16 +221,25 @@ async function save() {
 </template>
 
 <style scoped>
-:global(.ppt-add-finding-dialog.el-dialog) {
+:global(:is(.ppt-add-finding-dialog, .ppt-handler-dialog).el-dialog) {
   --el-dialog-padding-primary: clamp(16px, 4vw, 24px);
   --el-dialog-border-radius: 14px;
   display: flex;
   flex-direction: column;
   max-height: calc(100dvh - 24px);
 }
-:global(.ppt-add-finding-dialog .el-dialog__title) { color: #172b49; font-size: 20px; font-weight: 700; }
-:global(.ppt-add-finding-dialog .el-dialog__body) { min-height: 0; padding-block: 0; overflow: auto; }
-:global(.ppt-add-finding-dialog .el-dialog__footer) { margin-top: 16px; border-top: 1px solid #e4ebf4; }
+:global(:is(.ppt-add-finding-dialog, .ppt-handler-dialog) .el-dialog__title) { color: #172b49; font-size: 20px; font-weight: 700; }
+:global(:is(.ppt-add-finding-dialog, .ppt-handler-dialog) .el-dialog__body) { min-height: 0; padding-block: 0; overflow: auto; }
+:global(:is(.ppt-add-finding-dialog, .ppt-handler-dialog) .el-dialog__footer) { margin-top: 16px; border-top: 1px solid #e4ebf4; }
+:global(.ppt-handler-dialog .el-dialog__header) { padding: 0; }
+:global(.ppt-handler-dialog .el-dialog__title) { display: none; }
+:global(.ppt-handler-dialog .el-dialog__headerbtn) { z-index: 1; }
+.handler-field { margin-bottom: 0; }
+.assignment-field :deep(.el-form-item__label) { color: #243b5a; font-weight: 600; }
+.assignment-field :deep(.el-select__wrapper) { border-radius: 8px; }
+.transfer-hint { margin: 10px 0 0; color: #53647b; font-size: 13px; line-height: 1.6; }
+.handler-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; width: 100%; margin-top: 10px; color: #53647b; font-size: 13px; line-height: 22px; }
+.handler-error { color: var(--el-color-danger); }
 .add-finding-form { padding: 16px; border: 1px solid #e4ebf4; border-radius: 10px; background: #f7f9fc; }
 .add-finding-form :deep(.el-form-item) { margin-bottom: 16px; }
 .add-finding-form :deep(.el-form-item:last-child) { margin-bottom: 0; }

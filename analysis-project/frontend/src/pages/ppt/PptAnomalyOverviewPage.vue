@@ -5,8 +5,8 @@ import { computed, h, nextTick, onMounted, ref, watch } from 'vue';
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Clock, Message } from '@element-plus/icons-vue';
-import { completePptFeedback, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
+import { Clock, InfoFilled, Message } from '@element-plus/icons-vue';
+import { deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
   searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFindingFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
@@ -72,9 +72,9 @@ const addingFinding = ref(false);
 /** 按保存顺序返回反馈栏，仅页面展示时包含有正文的历史栏，草稿和提交只处理当前分派。 */
 function feedbackEditors(id: number, includeHistory = false) {
   const handlers = handlersFor(id);
-  const handlerIds = handlers.length ? handlers.map(handler => handler.userId) : [''];
-  const slots = directory.value?.feedbackEditors?.[id] ?? handlerIds
-    .map(handler => ({ handler, historical: false, shared: false }));
+  if (!handlers.length) return [];
+  const slots = directory.value?.feedbackEditors?.[id] ?? handlers
+    .map(person => ({ handler: person.userId, historical: false, shared: false }));
   // 跨稿更换经办人后，继承的正文仍属于原栏，不能用新经办人的空栏替代。
   return slots.filter(slot => includeHistory || !slot.historical).map(slot => {
     const name = handlers.find(handler => handler.userId === slot.handler)?.name;
@@ -83,10 +83,17 @@ function feedbackEditors(id: number, includeHistory = false) {
       ...slot,
       // 共享历史栏和未分派填写栏都可能传空账号，必须用不同键区分。
       key: JSON.stringify([id, slot.shared ? null : slot.handler]),
-      label: slot.historical ? historicalLabel : slots.length === 1 && handlers.length === 1 ? '' : name || slot.handler || '待分派反馈',
+      label: slot.historical ? historicalLabel : slots.length === 1 && handlers.length === 1 ? '' : name || slot.handler,
       showAccount: slot.historical ? slot.handler.length > 0 : handlers.length > 1 && !!name && name !== slot.handler,
     };
   });
+}
+
+function assignmentHint(item: PptFinding) {
+  if (readOnly.value) return '尚未分派经办人。';
+  if (item.canAdjustHandlers) return '分派经办人后即可填写反馈。';
+  if (canManage.value) return '请在“调整归属”中指定经办人，再填写反馈。';
+  return '请联系负责人分派经办人后再填写反馈。';
 }
 
 /** 判断事项当前是否有尚未保存的反馈。 */
@@ -322,7 +329,8 @@ function findingFeedbackStatus(item: PptFinding) {
 
 /** 根据当前账号和经办关系决定反馈位置可否编辑。 */
 function feedbackSlotReadOnly(item: PptFinding, handler: string) {
-  return readOnly.value || (handler.length > 0 && handler !== directory.value?.viewerId
+  return readOnly.value || !handler.trim() || !handlersFor(item.id).some(person => person.userId === handler)
+    || (handler !== directory.value?.viewerId
     && !canManage.value && !item.departments.some(department => ownDepartments.value.includes(department)));
 }
 
@@ -331,9 +339,7 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
   if (!item || saving.value || loading.value || readOnly.value) return;
   const editors = feedbackEditors(item.id).filter(editor => editor.key === editorKey);
   const editor = editors[0];
-  if (!editor) return;
-  // 未分派栏无个人完成标记，保存时直接完成事项。已分派栏由后端汇总个人进度。
-  const complete = !editor.handler;
+  if (!editor || feedbackSlotReadOnly(item, editor.handler)) return;
   const changes = editors.flatMap(({ handler, key, label }) => {
     const draft = drafts.value.get(key);
     return draft ? [{ ...draft, handler, key, label }] : [];
@@ -342,19 +348,17 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
     saveError.value = '请缩减补充说明，每位经办人最多 16 KB。';
     return;
   }
-  const unchangedSlot = !complete && baseRevision
+  const unchangedSlot = baseRevision
     ? { handler: editor.handler, explanation: null, baseRevision, files: [] }
     : undefined;
-  if (!changes.length && !unchangedSlot && (!complete || isFeedbackComplete(item))) return;
+  if (!changes.length && !unchangedSlot) return;
 
   saveError.value = '';
   saving.value = true;
   const openedAt = loadId;
   try {
     const submissions = changes.length ? changes : unchangedSlot ? [unchangedSlot] : [];
-    const result = submissions.length
-      ? await saveFindingFeedback(item.id, submissions, complete)
-      : { ...await completePptFeedback(item.id, (await feedbackHistory(item.id)).baseRevision), completedHandlers: undefined };
+    const result = await saveFindingFeedback(item.id, submissions, false);
     if (openedAt !== loadId) return;
     for (const { key } of changes) drafts.value.delete(key);
     // 保存后刷新各栏的显示内容和编辑起点。
@@ -708,7 +712,7 @@ onMounted(async () => {
             <div class="finding-actions">
               <span class="feedback-status">{{ findingFeedbackStatus(item) }}</span>
               <el-button v-if="item.canAdjustHandlers && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
-                @click="assignmentDialog = { finding: item, handlersOnly: true }">调整经办人</el-button>
+                @click="assignmentDialog = { finding: item, handlersOnly: true }">{{ handlersFor(item.id).length ? '调整经办人' : '分派经办人' }}</el-button>
               <el-button v-if="canManage && !readOnly" size="small" link type="primary" :disabled="saving || hasFindingDraft(item.id)"
                 @click="assignmentDialog = { finding: item }">调整归属</el-button>
               <el-button v-if="canManage && !readOnly" size="small" link type="danger" :disabled="saving || loading"
@@ -735,9 +739,14 @@ onMounted(async () => {
               :request-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo, notificationDepartment) : undefined" />
           </div>
           <section v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
+            :class="{ 'is-unassigned': !handlersFor(item.id).length }"
             :aria-labelledby="`feedback-title-${item.id}`">
             <header class="feedback-header">
-              <h4 :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
+              <h4 v-if="handlersFor(item.id).length" :id="`feedback-title-${item.id}`" class="feedback-title">补充说明：</h4>
+              <p v-else :id="`feedback-title-${item.id}`" class="assignment-notice">
+                <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+                {{ assignmentHint(item) }}
+              </p>
               <div class="feedback-header-actions">
                 <el-button size="small" @click="historyDialog = { findingId: item.id }">修改记录</el-button>
               </div>
@@ -772,6 +781,7 @@ onMounted(async () => {
       :new-finding-department="newFindingDepartment" :available-departments="canManage ? undefined : ownDepartments"
       title="新增事项" @close="addingFinding = false" @saved="findingAdded" />
     <PptAssignmentDialog v-if="assignmentDialog" :version-id="versionId" :finding="assignmentDialog.finding"
+      :original-titles="directory?.originalTitles"
       :handlers="handlersFor(assignmentDialog.finding.id)"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
       @close="assignmentDialog = undefined" @saved="assignmentSaved" @reload="refreshAssignment" />
@@ -929,6 +939,9 @@ onMounted(async () => {
 }
 .feedback-header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .feedback-header-actions { display: flex; flex-shrink: 0; gap: 8px; }
+.feedback-editors.is-unassigned { padding: 10px 14px; background: #f3f7ff; border-color: #dae6fa; }
+.assignment-notice { display: flex; align-items: center; gap: 8px; margin: 0; color: #38547e; font-size: 14px; line-height: 1.6; }
+.assignment-notice .el-icon { flex-shrink: 0; color: #3668cb; font-size: 16px; }
 .feedback-title { margin: 0; color: #0000ff; font-size: 17px; font-weight: 600; }
 .board-contact { display: grid; gap: 8px; padding: 0 4px; overflow-wrap: anywhere; }
 .finding-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }

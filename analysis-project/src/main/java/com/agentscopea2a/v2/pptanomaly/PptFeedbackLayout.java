@@ -57,7 +57,9 @@ final class PptFeedbackLayout {
     /** 将保存的反馈版式解析成可用于恢复的结构。 */
     private LinkedHashMap<String, String> read(String json) {
         try {
-            return mapper.readValue(json, new TypeReference<>() {});
+            LinkedHashMap<String, String> layout = mapper.readValue(json, new TypeReference<>() {});
+            if (layout == null) throw new IllegalStateException("经办人反馈分栏为 null");
+            return layout;
         } catch (IOException e) {
             throw new IllegalStateException("无法读取经办人反馈", e);
         }
