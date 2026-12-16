@@ -8,6 +8,8 @@
  * 提交 (2026/12/15 方案A 拍板): 不再走 /api/iform/execute 弹窗内回显, 改 emit
  * send-to-chat 由 ChatPanel 以 {scriptId, iformParams} 走 /ai/chat 直执行轨,
  * 结果流式渲染进主聊天页。
+ * 2026/12/16 修订: 「对比指定版本」→「对比范围」; 对比范围=一级轴+二级多选级联
+ * (二级选项复用统计范围三年窗口); 跨轴对比提交 compareTimeType 槽位参数。
  */
 import { computed, nextTick, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
@@ -42,6 +44,7 @@ const statRange = ref('按版本');
 const analyzeRange = ref('');
 const compareType = ref('环比');
 const compareVersion = ref<string[]>([]);
+const compareTimeType = ref('按版本'); // 对比范围一级轴 (默认跟随统计范围)
 const compareLocked = ref(true); // 环比/同比锁死默认值 (方案 §5.5)
 
 const title = computed(() => config.value?.title || '分析表单');
@@ -49,7 +52,13 @@ const statTargetOptions = computed(() =>
   options.value?.statTargetByLevel?.[statLevel.value] ?? []);
 const analyzeRangeOptions = computed(() =>
   options.value?.analyzeRangeOptionsByRange?.[statRange.value] ?? []);
-const compareVersionOptions = computed(() => options.value?.compareVersionOptions ?? []);
+// 对比候选: 环比/同比在统计范围轴选项内反显; 对比范围二级按所选一级轴换源 (2026/12/16 拍板)
+const compareCandidates = computed(() => {
+  if (compareType.value === '对比范围') {
+    return options.value?.analyzeRangeOptionsByRange?.[compareTimeType.value] ?? [];
+  }
+  return analyzeRangeOptions.value;
+});
 
 const metricFixed = computed(() => {
   const spec = schema.value.metricScope;
@@ -101,7 +110,8 @@ function applyDefaults(opts: IformOptions) {
   if (compareType.value === '环比' || compareType.value === '同比') {
     compareVersion.value = [...(d.compareVersionByRule?.[compareType.value]?.[statRange.value] || [])];
     compareLocked.value = true;
-  } else if (compareType.value === '对比指定版本') {
+  } else if (compareType.value === '对比范围') {
+    compareTimeType.value = statRange.value;
     compareVersion.value = [];
     compareLocked.value = false;
   } else {
@@ -132,11 +142,19 @@ watch(compareType, async (type) => {
   if (type === '环比' || type === '同比') {
     compareLocked.value = true;
     await refreshCompareDefault();
-  } else if (type === '对比指定版本') {
+  } else if (type === '对比范围') {
+    compareTimeType.value = statRange.value;
     compareLocked.value = false;
     compareVersion.value = [];
   } else {
     compareLocked.value = true;
+    compareVersion.value = [];
+  }
+});
+
+// 对比范围一级轴切换 → 二级候选换源, 已选值清空
+watch(compareTimeType, () => {
+  if (compareType.value === '对比范围') {
     compareVersion.value = [];
   }
 });
@@ -161,8 +179,8 @@ function submit() {
     ElMessage.warning('请选择分析范围');
     return;
   }
-  if (compareType.value === '对比指定版本' && compareVersion.value.length === 0) {
-    ElMessage.warning('对比指定版本至少选择一个版本');
+  if (compareType.value === '对比范围' && compareVersion.value.length === 0) {
+    ElMessage.warning('对比范围至少选择一个值');
     return;
   }
   const params: Record<string, unknown> = {};
@@ -177,6 +195,9 @@ function submit() {
   put('compareType', compareType.value);
   if (compareType.value !== '不对比') {
     put('compareVersion', [...compareVersion.value]);
+  }
+  if (compareType.value === '对比范围') {
+    put('compareTimeType', compareTimeType.value); // 跨轴对比时脚本按此轴过滤
   }
   submitting.value = true;
   try {
@@ -196,9 +217,12 @@ function buildSummary(title: string): string {
   if (slotEnabled('statRange')) lines.push(`统计范围: ${statRange.value}`);
   if (slotEnabled('analyzeRange') && analyzeRange.value) lines.push(`分析范围: ${analyzeRange.value}`);
   if (slotEnabled('compareType')) {
-    const cmp = compareType.value !== '不对比' && compareVersion.value.length > 0
-      ? `${compareType.value} ${compareVersion.value.join('、')}`
-      : compareType.value;
+    let cmp = compareType.value;
+    if (compareType.value !== '不对比' && compareVersion.value.length > 0) {
+      const axis = compareType.value === '对比范围' && compareTimeType.value !== statRange.value
+        ? `(${compareTimeType.value})` : '';
+      cmp = `${compareType.value}${axis} ${compareVersion.value.join('、')}`;
+    }
     lines.push(`对比方式: ${cmp}`);
   }
   return lines.join('\n');
@@ -257,12 +281,24 @@ watch(visible, (v) => {
               <el-radio v-for="t in IFORM_COMPARE_TYPES" :key="t" :value="t">{{ t }}</el-radio>
             </el-radio-group>
           </el-form-item>
-          <el-form-item v-if="compareType !== '不对比'" label="对比版本">
+          <el-form-item v-if="compareType === '对比范围'" label="对比范围">
+            <div style="display: flex; gap: 8px; width: 100%">
+              <el-select v-model="compareTimeType" style="width: 140px">
+                <el-option v-for="r in IFORM_STAT_RANGES" :key="r" :label="r" :value="r" />
+              </el-select>
+              <el-select
+                v-model="compareVersion" multiple filterable style="flex: 1"
+                placeholder="可多选，最新在建版本往前滚动三年">
+                <el-option v-for="opt in compareCandidates" :key="opt" :label="opt" :value="opt" />
+              </el-select>
+            </div>
+          </el-form-item>
+          <el-form-item v-else-if="compareType !== '不对比'" label="对比范围">
             <el-select
               v-model="compareVersion" multiple filterable style="width: 100%"
               :disabled="compareLocked"
-              :placeholder="compareLocked ? '默认值自动计算' : '可多选，最新在建版本及往前推 2 年'">
-              <el-option v-for="opt in compareVersionOptions" :key="opt" :label="opt" :value="opt" />
+              :placeholder="compareLocked ? '默认值自动计算' : '可多选'">
+              <el-option v-for="opt in compareCandidates" :key="opt" :label="opt" :value="opt" />
             </el-select>
           </el-form-item>
         </template>

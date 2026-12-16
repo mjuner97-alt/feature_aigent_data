@@ -33,7 +33,8 @@ class IformFormConfigServiceTest {
               {"name":"time_type","type":"string","required":true,"description":"统计范围"},
               {"name":"time_value","type":"string","required":true,"description":"分析范围"},
               {"name":"compare_type","type":"string","required":false,"description":"对比方式"},
-              {"name":"compare_versions","type":"string[]","required":false,"description":"对比版本"}
+              {"name":"compare_versions","type":"string[]","required":false,"description":"对比版本"},
+              {"name":"compare_time_type","type":"string","required":false,"description":"对比范围一级轴"}
             ]""";
 
     private static final String FORM_SCHEMA = """
@@ -44,7 +45,8 @@ class IformFormConfigServiceTest {
               "statRange": {"enabled": true, "param": "time_type"},
               "analyzeRange": {"enabled": true, "param": "time_value"},
               "compareType": {"enabled": true, "param": "compare_type"},
-              "compareVersion": {"enabled": true, "param": "compare_versions"}
+              "compareVersion": {"enabled": true, "param": "compare_versions"},
+              "compareTimeType": {"enabled": true, "param": "compare_time_type"}
             }""";
 
     @BeforeEach
@@ -135,7 +137,8 @@ class IformFormConfigServiceTest {
         var whitelist = service.submitParamWhitelist(FORM_SCHEMA);
         assertTrue(whitelist.contains("metric"));
         assertTrue(whitelist.contains("stat_targets"));
-        assertEquals(7, whitelist.size());
+        assertTrue(whitelist.contains("compare_time_type"));
+        assertEquals(8, whitelist.size());
 
         var narrowed = service.submitParamWhitelist(FORM_SCHEMA
                 .replace("\"compareVersion\": {\"enabled\": true", "\"compareVersion\": {\"enabled\": false"));
@@ -169,11 +172,14 @@ class IformFormConfigServiceTest {
         var sub = service.normalizeSubmit("overall_defect_density", java.util.Map.of(
                 "stat_level", "部门",
                 "stat_targets", java.util.List.of("杭州开发一部"),
+                "compare_time_type", "按季度",
                 "hacked_param", "should-drop"));
 
         assertEquals("整体缺陷密的分析", sub.config().title());
         assertEquals("部门", sub.params().get("stat_level"));
         assertEquals(java.util.List.of("杭州开发一部"), sub.params().get("stat_targets"));
+        // 对比范围跨轴参数 (2026/12/16 拍板) 经白名单透传
+        assertEquals("按季度", sub.params().get("compare_time_type"));
         assertFalse(sub.params().containsKey("hacked_param"));
         // fixed 槽位恒按配置注入
         assertEquals("整体缺陷密", sub.params().get("metric"));

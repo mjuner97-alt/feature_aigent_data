@@ -118,12 +118,10 @@ class IformOptionsServiceTest {
         assertEquals(List.of("2026年1月份版本"),
                 defaults.compareVersionByRule().get("同比").get("按版本"));
 
-        // 选项：统计对象各层级清单 + 对比指定版本近 2 年窗口
+        // 选项：统计对象各层级清单（对比范围二级选项复用统计范围三年窗口，见下）
         assertTrue(options.statTargetByLevel().get("研发部").contains("杭州服务支持部"));
         assertTrue(options.statTargetByLevel().get("部门").contains("杭州技术部"));
         assertTrue(options.statTargetByLevel().get("小组").contains("数据智能组"));
-        assertTrue(options.compareVersionOptions().contains("2027年1月份版本"));
-        assertTrue(options.compareVersionOptions().size() <= 24);
     }
 
     @Test
@@ -142,9 +140,9 @@ class IformOptionsServiceTest {
                 service.compareDefault("同比", "按季度", "2026年4季度"));
         assertEquals(List.of("2025年"),
                 service.compareDefault("同比", "按年度", "2026年"));
-        // 不对比/对比指定版本 → 空
+        // 不对比/对比范围 → 空
         assertEquals(List.of(), service.compareDefault("不对比", "按版本", "2026年12月份版本"));
-        assertEquals(List.of(), service.compareDefault("对比指定版本", "按版本", "2026年12月份版本"));
+        assertEquals(List.of(), service.compareDefault("对比范围", "按版本", "2026年12月份版本"));
         // 非法值 → 空（不做方向假设）
         assertEquals(List.of(), service.compareDefault("环比", "按版本", "乱写的值"));
         assertEquals(List.of(), service.compareDefault("同比", "按季度", "乱写的值"));
@@ -154,13 +152,25 @@ class IformOptionsServiceTest {
     void versionOptionsSortedDescAndDeduped() {
         IformOptionsService.IformOptions options = service.options("555153289");
         List<String> versions = options.analyzeRangeOptionsByRange().get("按版本");
+        // 自然年对齐三年窗口（2026/12/16 拍板）：(最新在建年份-2)年1月份版本 → 最新在建版本
         assertEquals("2027年1月份版本", versions.get(0));
         assertEquals("2026年12月份版本", versions.get(1));
-        // 在建版本与日历月序版本不重复
+        assertEquals("2025年1月份版本", versions.get(versions.size() - 1));
+        assertEquals(25, versions.size());
         assertEquals(versions.size(), Set.copyOf(versions).size());
-        // 季度降序
+        // 季度窗口：2025年1季度 → 最新在建版本所在季度 2027年1季度，降序
         List<String> quarters = options.analyzeRangeOptionsByRange().get("按季度");
         assertEquals("2027年1季度", quarters.get(0));
         assertEquals("2026年4季度", quarters.get(1));
+        assertEquals("2025年1季度", quarters.get(quarters.size() - 1));
+        assertEquals(9, quarters.size());
+        // 年度：最新在建年份 2027 往前共 3 年
+        List<String> years = options.analyzeRangeOptionsByRange().get("按年度");
+        assertEquals(List.of("2027年", "2026年", "2025年"), years);
+    }
+
+    @Test
+    void compareTypeAssignRenamedToRange() {
+        assertEquals("对比范围", IformOptionsService.COMPARE_ASSIGN);
     }
 }

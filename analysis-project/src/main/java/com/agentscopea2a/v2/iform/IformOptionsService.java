@@ -10,12 +10,13 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,10 +30,12 @@ import java.util.regex.Pattern;
  *       （统计组/产品线/应用）；拍板②——研发部 → 统计对象默认全选杭研标准部门枚举
  *       （VersionPlanAnchorResolver.standardDeptNames，不查台账：台账 DISTINCT 部门
  *       与标准枚举不匹配，2026/12/15 改口径），提交传完整部门清单；</li>
- *   <li>版本/季度选项：VersionPlanKnowledgeHook.currentVersions()（在建，投产序）
- *       + VersionCalendarRepository.lastVersions(24)（近 2 年月序版本，拍板③中文原样值域）；</li>
+ *   <li>版本/季度选项（2026/12/16 拍板修订）：自然年对齐三年窗口——起点锚定
+ *       (最新在建年份-2) 年的 1 月份版本 / 1 季度，终点 = 最新在建版本 / 所在季度，
+ *       按时间降序；年度 = 最新在建年份往前共 3 年（在建不可用退化当前年）；</li>
  *   <li>环比/同比默认值：环比 = 选中值前移一档（上一版本/上一季度/上一年度），
- *       同比 = 去年同期（年-1 同月/同季/上一年度），对比指定版本默认空必选。</li>
+ *       同比 = 去年同期（年-1 同月/同季/上一年度）；对比范围（原「对比指定版本」，
+ *       2026/12/16 拍板改名）默认空必选，二级选项复用统计范围同款三年窗口。</li>
  * </ul>
  *
  * <p>降级契约：台账/日历不可用 → 相应默认值/选项为空，不阻断表单（用户手工选择）。
@@ -56,15 +59,12 @@ public class IformOptionsService {
     public static final String COMPARE_PREV = "环比";
     public static final String COMPARE_YOY = "同比";
     public static final String COMPARE_NONE = "不对比";
-    public static final String COMPARE_ASSIGN = "对比指定版本";
+    public static final String COMPARE_ASSIGN = "对比范围";
 
     /** 标准月版名（同 VersionCalendarRepository.MONTH_VERSION_ANCHOR 口径）。 */
     private static final Pattern MONTH_VERSION = Pattern.compile("(\\d{4})年(\\d{1,2})月份版本");
     private static final Pattern QUARTER_VALUE = Pattern.compile("(\\d{4})年(\\d)季度");
     private static final Pattern YEAR_VALUE = Pattern.compile("(\\d{4})年");
-
-    /** 对比指定版本候选窗口：从最新在建版本按月序往前推 24 个月（≈2 年）。 */
-    private static final int COMPARE_VERSION_WINDOW_MONTHS = 24;
 
     private final PersonLedgerRepository personLedgerRepository;
     private final VersionCalendarRepository versionCalendarRepository;
@@ -88,7 +88,6 @@ public class IformOptionsService {
 
     public record IformOptions(Map<String, List<String>> statTargetByLevel,
                                Map<String, List<String>> analyzeRangeOptionsByRange,
-                               List<String> compareVersionOptions,
                                IformDefaults defaults) {
     }
 
@@ -129,13 +128,12 @@ public class IformOptionsService {
                 Map.copyOf(analyzeDefaults), COMPARE_PREV, Map.copyOf(compareByRule));
         return new IformOptions(Map.copyOf(statTargetByLevel),
                 Map.copyOf(analyzeRangeOptions),
-                List.copyOf(compareVersionOptions()),
                 defaults);
     }
 
     /**
      * 对比方式默认值（方案 §5.5）：按选中统计范围的具体值前移。
-     * 环比 = 上一版本/上一季度/上一年度；同比 = 去年同期；不对比/对比指定版本 = 空。
+     * 环比 = 上一版本/上一季度/上一年度；同比 = 去年同期；不对比/对比范围 = 空。
      */
     public List<String> compareDefault(String compareType, String statRange, String analyzeValue) {
         if (analyzeValue == null || analyzeValue.isBlank()) {
@@ -224,44 +222,92 @@ public class IformOptionsService {
         return out;
     }
 
-    /** 版本选项：在建版本 ∪ 近 2 年月序版本，按月降序（最新在前）。 */
+    /**
+     * 版本选项（2026/12/16 拍板）：自然年对齐三年窗口——(最新在建年份-2)年1月份版本
+     * → 最新在建版本，按月降序（最新在前）。在建不可用退化日历近 36 个月 ∩ (当前年-2)年1月起。
+     */
     private List<String> versionOptions() {
-        LinkedHashSet<String> union = new LinkedHashSet<>();
         List<String> inBuild = currentVersions();
-        union.addAll(inBuild);
-        String anchor = inBuild.isEmpty() ? null : inBuild.get(inBuild.size() - 1);
-        if (anchor == null) {
-            // 在建查询不可用时退化：日历快照按投产日取近 24 个
-            union.addAll(versionCalendarRepository.lastVersions(COMPARE_VERSION_WINDOW_MONTHS, null));
-        } else {
-            union.addAll(versionCalendarRepository.lastVersions(COMPARE_VERSION_WINDOW_MONTHS, anchor));
+        YearMonth latest = latestInBuildMonth();
+        if (latest == null) {
+            YearMonth floor = YearMonth.of(LocalDate.now().getYear() - 2, 1);
+            return versionCalendarRepository.lastVersions(36, null).stream()
+                    .map(IformOptionsService::monthKey)
+                    .filter(Objects::nonNull)
+                    .filter(m -> !m.isBefore(floor))
+                    .sorted(Comparator.reverseOrder())
+                    .map(m -> m.getYear() + "年" + m.getMonthValue() + "月份版本")
+                    .toList();
         }
-        return sortByMonthDesc(new ArrayList<>(union));
+        List<String> out = new ArrayList<>();
+        YearMonth floor = YearMonth.of(latest.getYear() - 2, 1);
+        for (YearMonth m = latest; !m.isBefore(floor); m = m.minusMonths(1)) {
+            out.add(m.getYear() + "年" + m.getMonthValue() + "月份版本");
+        }
+        // 在建清单兜底并入（非标准名无法进窗口序列；窗口内标准名已在序列中不重复）
+        for (String v : inBuild) {
+            YearMonth m = monthKey(v);
+            if ((m == null || !m.isBefore(floor)) && !out.contains(v)) {
+                out.add(v);
+            }
+        }
+        return out;
     }
 
-    /** 季度选项：在建版本推算季度 ∪ 最新季度往前推 8 个季度，降序。 */
+    /** 最新在建版本的年月（无在建或名字不可解析 → null）。 */
+    private YearMonth latestInBuildMonth() {
+        YearMonth latest = null;
+        for (String v : currentVersions()) {
+            YearMonth m = monthKey(v);
+            if (m != null && (latest == null || m.isAfter(latest))) {
+                latest = m;
+            }
+        }
+        return latest;
+    }
+
+    /**
+     * 季度选项（2026/12/16 拍板）：自然年对齐三年窗口——(最新在建季度年份-2)年1季度
+     * → 最新在建季度，降序。在建不可用退化 (当前年-2)年1季度 → 当前季度。
+     */
     private List<String> quarterOptions() {
-        LinkedHashSet<String> union = new LinkedHashSet<>();
-        union.addAll(VersionPlanKnowledgeHook.deriveQuarters(currentVersions()));
-        String latest = latestQuarter();
-        if (latest != null) {
-            union.addAll(shiftQuarterSequence(latest, 8));
+        List<String> inBuildQuarters = VersionPlanKnowledgeHook.deriveQuarters(currentVersions());
+        Integer maxKey = inBuildQuarters.stream()
+                .map(IformOptionsService::quarterKey)
+                .filter(Objects::nonNull)
+                .max(Integer::compareTo)
+                .orElse(null);
+        int endY;
+        int endQ;
+        if (maxKey != null) {
+            endY = maxKey / 10;
+            endQ = maxKey % 10;
+        } else {
+            LocalDate now = LocalDate.now();
+            endY = now.getYear();
+            endQ = (now.getMonthValue() - 1) / 3 + 1;
         }
-        return sortByQuarterDesc(new ArrayList<>(union));
+        List<String> out = new ArrayList<>();
+        for (int y = endY; y >= endY - 2; y--) {
+            int qStart = (y == endY) ? endQ : 4;
+            for (int q = qStart; q >= 1; q--) {
+                out.add(y + "年" + q + "季度");
+            }
+        }
+        // 在建推导季度兜底并入（异常形态/窗口外）
+        for (String v : inBuildQuarters) {
+            if (!out.contains(v)) {
+                out.add(v);
+            }
+        }
+        return out;
     }
 
+    /** 年度选项：最新在建版本年份往前共 3 年（在建不可用退化当前年）。 */
     private List<String> yearOptions() {
-        int year = LocalDate.now().getYear();
+        YearMonth latest = latestInBuildMonth();
+        int year = latest != null ? latest.getYear() : LocalDate.now().getYear();
         return List.of(year + "年", (year - 1) + "年", (year - 2) + "年");
-    }
-
-    private List<String> compareVersionOptions() {
-        List<String> inBuild = currentVersions();
-        String anchor = inBuild.isEmpty() ? null : inBuild.get(inBuild.size() - 1);
-        List<String> window = anchor == null
-                ? versionCalendarRepository.lastVersions(COMPARE_VERSION_WINDOW_MONTHS, null)
-                : versionCalendarRepository.lastVersions(COMPARE_VERSION_WINDOW_MONTHS, anchor);
-        return sortByMonthDesc(new ArrayList<>(new LinkedHashSet<>(window)));
     }
 
     private List<String> currentVersions() {
@@ -342,46 +388,12 @@ public class IformOptionsService {
         return List.of((Integer.parseInt(m.group(1)) + shift) + "年");
     }
 
-    /** 最新季度往前推 count 个季度（含最新，降序生成）。 */
-    private List<String> shiftQuarterSequence(String latest, int count) {
-        List<String> out = new ArrayList<>();
-        String current = latest;
-        for (int i = 0; i < count; i++) {
-            List<String> shifted = shiftQuarter(current, -1);
-            if (shifted.isEmpty()) {
-                break;
-            }
-            current = shifted.get(0);
-            out.add(current);
-        }
-        return out;
-    }
-
-    private static List<String> sortByMonthDesc(List<String> values) {
-        return values.stream()
-                .sorted(Comparator.comparing(
-                                (String v) -> monthKey(v) == null ? java.time.YearMonth.of(0, 1) : monthKey(v))
-                        .reversed())
-                .toList();
-    }
-
-    private static java.time.YearMonth monthKey(String value) {
+    private static YearMonth monthKey(String value) {
         Matcher m = MONTH_VERSION.matcher(value == null ? "" : value.trim());
         if (!m.matches()) {
             return null;
         }
-        return java.time.YearMonth.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)));
-    }
-
-    private static List<String> sortByQuarterDesc(List<String> values) {
-        return values.stream()
-                .sorted(Comparator.comparing(
-                                (String v) -> {
-                                    Integer key = quarterKey(v);
-                                    return key == null ? Integer.MIN_VALUE : key;
-                                })
-                        .reversed())
-                .toList();
+        return YearMonth.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)));
     }
 
     private static Integer quarterKey(String value) {

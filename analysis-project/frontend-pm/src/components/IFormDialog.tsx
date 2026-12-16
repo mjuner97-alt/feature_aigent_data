@@ -7,8 +7,10 @@
  * 拍板): 不再走 /api/iform/execute 弹窗内回显, 改回调 onSendToChat 由 ChatPanel
  * 以 {scriptId, iformParams} 走 /v2/ai/chat 直执行轨, 结果流式渲染进主聊天页。
  * pm 无 UI 库, 全部原生控件 + inline style (与 ChatPanel 风格一致)。
+ * 2026/12/16 修订: 「对比指定版本」→「对比范围」; 对比范围=一级轴+二级多选级联
+ * (二级选项复用统计范围三年窗口); 跨轴对比提交 compareTimeType 槽位参数。
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   IformFormConfig,
   IformFormSchema,
@@ -95,8 +97,10 @@ const S: Record<string, React.CSSProperties> = {
   },
 };
 
-/** 自绘多选: 标签反显(可单个×删除) + 勾选下拉, 代替原生 select multiple
- *  (原生点选会清掉其他选中项且无标签, 2026/12/15 pm 端实测反馈)。 */
+/** 自绘多选: 标签反显(可单个×删除) + 点文字勾选下拉, 代替原生 select multiple
+ *  (原生点选会清掉其他选中项且无标签, 2026/12/15 pm 端实测反馈)。
+ *  2026/12/16 修: 去 checkbox 整行点文字即勾选(选中蓝色+✓, 对齐 el-select)
+ *  + 点外部区域自动收起。 */
 function MultiSelect({ options, values, onChange, disabled, placeholder, maxHeight }: {
   options: string[];
   values: string[];
@@ -106,8 +110,19 @@ function MultiSelect({ options, values, onChange, disabled, placeholder, maxHeig
   maxHeight?: number;
 }) {
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, [open]);
   return (
-    <div style={{ flex: 1, position: 'relative' }}>
+    <div ref={rootRef} style={{ flex: 1, position: 'relative' }}>
       <div
         style={{ ...S.msBox, ...(disabled ? S.msBoxDisabled : {}) }}
         onClick={() => { if (!disabled) setOpen(v => !v); }}
@@ -134,24 +149,21 @@ function MultiSelect({ options, values, onChange, disabled, placeholder, maxHeig
           {options.length === 0 && (
             <div style={{ ...S.msItem, color: '#94a3b8' }}>(无选项)</div>
           )}
-          {options.map(opt => (
-            <label
-              key={opt}
-              style={S.msItem}
-              onClick={e => e.preventDefault()}
-            >
-              <input
-                type="checkbox"
-                checked={values.includes(opt)}
-                onChange={() => onChange(
-                  values.includes(opt)
-                    ? values.filter(x => x !== opt)
-                    : [...values, opt],
+          {options.map(opt => {
+            const selected = values.includes(opt);
+            return (
+              <div
+                key={opt}
+                style={{ ...S.msItem, color: selected ? '#2563eb' : '#0f172a' }}
+                onClick={() => onChange(
+                  selected ? values.filter(x => x !== opt) : [...values, opt],
                 )}
-              />
-              <span>{opt}</span>
-            </label>
-          ))}
+              >
+                <span>{opt}</span>
+                {selected && <span style={{ marginLeft: 'auto' }}>✓</span>}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -179,6 +191,7 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
   const [analyzeRange, setAnalyzeRange] = useState('');
   const [compareType, setCompareType] = useState('环比');
   const [compareVersion, setCompareVersion] = useState<string[]>([]);
+  const [compareTimeType, setCompareTimeType] = useState('按版本');
   const [compareLocked, setCompareLocked] = useState(true);
   const [projectInput, setProjectInput] = useState('');
 
@@ -193,11 +206,10 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
 
   const statTargetOptions = options?.statTargetByLevel?.[statLevel] ?? [];
   const analyzeRangeOptions = options?.analyzeRangeOptionsByRange?.[statRange] ?? [];
-  const compareVersionOptions = options?.compareVersionOptions ?? [];
-  // 对比版本候选清单: 环比/同比(锁定)按统计范围给同档位清单, 使默认值(上一档/去年同期)
-  // 必然在候选内被选中反显; 对比指定版本按拍板给「最新在建版本往前推 2 年」版本窗口。
-  const compareCandidates = compareType === '对比指定版本'
-    ? compareVersionOptions
+  // 对比候选: 环比/同比(锁定)按统计范围给同档位清单, 使默认值(上一档/去年同期)
+  // 必然在候选内被选中反显; 对比范围二级按所选一级轴换源 (2026/12/16 拍板)。
+  const compareCandidates = compareType === '对比范围'
+    ? options?.analyzeRangeOptionsByRange?.[compareTimeType] ?? []
     : analyzeRangeOptions;
 
   // 统计层级切换 → 统计对象默认值 (研发部=标准部门全选, 其余=本人归属)
@@ -229,11 +241,20 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
     if (type === '环比' || type === '同比') {
       setCompareLocked(true);
       await refreshCompareDefault(type, statRange, analyzeRange);
-    } else if (type === '对比指定版本') {
+    } else if (type === '对比范围') {
+      setCompareTimeType(statRange); // 一级轴默认跟随统计范围
       setCompareLocked(false);
       setCompareVersion([]);
     } else {
       setCompareLocked(true);
+      setCompareVersion([]);
+    }
+  }
+
+  // 对比范围一级轴切换 → 二级候选换源, 已选值清空
+  function onCompareTimeTypeChange(axis: string) {
+    setCompareTimeType(axis);
+    if (compareType === '对比范围') {
       setCompareVersion([]);
     }
   }
@@ -274,7 +295,8 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
         if (ct === '环比' || ct === '同比') {
           setCompareVersion([...(d.compareVersionByRule?.[ct]?.[d.statRange || '按版本'] || [])]);
           setCompareLocked(true);
-        } else if (ct === '对比指定版本') {
+        } else if (ct === '对比范围') {
+          setCompareTimeType(d.statRange || '按版本');
           setCompareVersion([]);
           setCompareLocked(false);
         } else {
@@ -309,8 +331,8 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
       setError('请选择分析范围');
       return;
     }
-    if (compareType === '对比指定版本' && compareVersion.length === 0) {
-      setError('对比指定版本至少选择一个版本');
+    if (compareType === '对比范围' && compareVersion.length === 0) {
+      setError('对比范围至少选择一个值');
       return;
     }
     setError('');
@@ -326,6 +348,9 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
     put('compareType', compareType);
     if (compareType !== '不对比') {
       put('compareVersion', [...compareVersion]);
+    }
+    if (compareType === '对比范围') {
+      put('compareTimeType', compareTimeType); // 跨轴对比时脚本按此轴过滤
     }
     setSubmitting(true);
     try {
@@ -346,9 +371,12 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
     if (slotEnabled('statRange')) lines.push(`统计范围: ${statRange}`);
     if (slotEnabled('analyzeRange') && analyzeRange) lines.push(`分析范围: ${analyzeRange}`);
     if (slotEnabled('compareType')) {
-      const cmp = compareType !== '不对比' && compareVersion.length > 0
-        ? `${compareType} ${compareVersion.join('、')}`
-        : compareType;
+      let cmp = compareType;
+      if (compareType !== '不对比' && compareVersion.length > 0) {
+        const axis = compareType === '对比范围' && compareTimeType !== statRange
+          ? `(${compareTimeType})` : '';
+        cmp = `${compareType}${axis} ${compareVersion.join('、')}`;
+      }
       lines.push(`对比方式: ${cmp}`);
     }
     return lines.join('\n');
@@ -454,14 +482,32 @@ export default function IFormDialog({ scriptId, open, onClose, onSendToChat }: P
                   </div>
                   {compareType !== '不对比' && (
                     <div style={S.row}>
-                      <span style={S.label}>对比版本</span>
-                      <MultiSelect
-                        options={compareCandidates}
-                        values={compareVersion}
-                        onChange={setCompareVersion}
-                        disabled={compareLocked}
-                        placeholder={compareLocked ? '默认值自动计算' : '可多选，最新在建版本及往前推 2 年'}
-                      />
+                      <span style={S.label}>对比范围</span>
+                      {compareType === '对比范围' ? (
+                        <div style={{ display: 'flex', gap: 8, flex: 1 }}>
+                          <select
+                            style={{ ...S.control, flex: '0 0 130px' }}
+                            value={compareTimeType}
+                            onChange={e => onCompareTimeTypeChange(e.target.value)}
+                          >
+                            {IFORM_STAT_RANGES.map(r => <option key={r} value={r}>{r}</option>)}
+                          </select>
+                          <MultiSelect
+                            options={compareCandidates}
+                            values={compareVersion}
+                            onChange={setCompareVersion}
+                            placeholder="可多选，最新在建版本往前滚动三年"
+                          />
+                        </div>
+                      ) : (
+                        <MultiSelect
+                          options={compareCandidates}
+                          values={compareVersion}
+                          onChange={setCompareVersion}
+                          disabled={compareLocked}
+                          placeholder={compareLocked ? '默认值自动计算' : '可多选'}
+                        />
+                      )}
                     </div>
                   )}
                 </>
