@@ -783,6 +783,7 @@ onMounted(async () => {
     <PptAssignmentDialog v-if="assignmentDialog" :version-id="versionId" :finding="assignmentDialog.finding"
       :original-titles="directory?.originalTitles"
       :handlers="handlersFor(assignmentDialog.finding.id)"
+      :title-handler-material-type="directory?.titleHandlerMaterialType"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
       @close="assignmentDialog = undefined" @saved="assignmentSaved" @reload="refreshAssignment" />
     <el-dialog v-model="notifyDepartmentOpen" title="选择通知部门" width="min(420px, 94vw)" append-to-body

@@ -377,7 +377,7 @@ public class PptAnomalyController {
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
             boolean departmentViewOnly, LocalDateTime notificationSentAt,
-            String viewerId, Map<Long, List<String>> completedHandlers) {}
+            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -409,7 +409,8 @@ public class PptAnomalyController {
                 service.feedbackContacts(versionId, assigned, departmentFindings),
                 handlers, service.feedbackEditors(versionId, handlers),
                 service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
-                service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed);
+                service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed,
+                service.titleHandlerMaterialType(versionId));
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,

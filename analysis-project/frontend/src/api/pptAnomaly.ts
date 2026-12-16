@@ -348,6 +348,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
+    titleHandlerMaterialType?: string | null;
     viewerId: string;
     completedHandlers: Partial<Record<number, string[]>>;
     canDownloadOriginal: boolean;

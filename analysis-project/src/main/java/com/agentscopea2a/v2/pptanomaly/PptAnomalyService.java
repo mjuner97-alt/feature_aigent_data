@@ -750,6 +750,16 @@ public class PptAnomalyService {
         return id == null ? 0 : id;
     }
 
+    /** 详情页复用标题名单时沿用上传时的材料类型，空字符串表示默认配置。 */
+    String titleHandlerMaterialType(long versionId) {
+        Long imported = persistence.importMaterialTypeId(versionId);
+        long typeId = imported == null ? versionMaterialScope(versionId) : imported;
+        if (typeId == 0) return "";
+        return persistence.materialTypeSectionModes().stream()
+                .filter(type -> type.id() == typeId && (type.sectionMode() == null || "TITLE".equals(type.sectionMode())))
+                .map(PptAnomalyMapper.MaterialTypeMode::name).findFirst().orElse(null);
+    }
+
     /** 判断材料类型是否为章节归属模式，NULL / 'TITLE' 均视为标题预设。 */
     private boolean chapterSectionMode(long typeId) {
         return "CHAPTER".equals(persistence.materialTypeSectionMode(typeId));

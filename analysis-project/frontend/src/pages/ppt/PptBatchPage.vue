@@ -186,6 +186,7 @@ const reviewList = ref<HTMLUListElement>();
 const ownerChoices = ref(new Map<string, string>());
 const savedTitleHandlers = ref(new Map<string, string[]>());
 const handlerChoices = ref(new Map<string, string[]>());
+const handlerPickerPage = ref<number>();
 const handlerListOpen = ref(false);
 const handlerListTitle = ref('');
 const handlerListKey = computed(() => titleKey(handlerListTitle.value));
@@ -282,7 +283,8 @@ function openHandlerReuse(row: ReviewRow) {
     if (!members.length) continue;
     const original = page.originalTitle.trim() || page.title;
     const shared = key === target ? ' · 共用当前名单' : '';
-    sources.set(`P${page.page} · ${original}${shared}`, members);
+    const matched = original.includes(key) ? '' : ` · 预设：${key}`;
+    sources.set(`P${page.page} · ${original}${matched}${shared}`, members);
     represented.add(key);
   }
   for (const [title, ids] of savedTitleHandlers.value) {
@@ -373,6 +375,9 @@ function pageStatus(row: ReviewRow) {
   if (usesDepartmentAssignment(row)) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
   if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
+  if (usesTitleHandlers(row) && !titleHandlerIds(row.title).length) {
+    return { key: 'pending', label: '待分派经办人', optional: true };
+  }
   return { key: 'ready', label: '可识别' };
 }
 
@@ -585,7 +590,7 @@ async function saveRecognitionSettings() {
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
-const canConfirm = computed(() => reviewLoaded.value && !pendingRows.value.length);
+const canConfirm = computed(() => reviewLoaded.value && pendingRows.value.every(row => pageStatus(row).optional));
 const reviewFilters = computed(() => {
   const skippedCount = reviewRows.value.filter(row => row.skip).length;
   return [
@@ -600,14 +605,17 @@ const visibleReviewRows = computed(() => {
   const term = reviewSearch.value.trim().toLowerCase();
   const pageNumber = /^(?:p\s*|第\s*)?(\d+)(?:\s*页)?$/i.exec(term);
   return reviewRows.value.filter(row => {
+    // 多选期间保留正在编辑的页面，避免选中第一人就切到下一页。
     const included = reviewFilter.value === 'untitled' ? !row.skip && !row.title.trim()
-      : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key;
+      : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key
+        || (reviewFilter.value === 'pending' && handlerPickerPage.value === row.page);
     return included && (!term || (pageNumber ? row.page === Number(pageNumber[1])
       : row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
         || row.originalTitle.toLowerCase().includes(term)));
   });
 });
 const selectedReviewRow = computed(() => visibleReviewRows.value.find(row => row.page === selectedPage.value));
+watch(selectedPage, () => { handlerPickerPage.value = undefined; });
 const selectedHandlerTitle = computed(() => titleKey(selectedReviewRow.value?.title ?? ''));
 const savedHandlersForReview = computed(() => savedTitleHandlers.value.get(selectedHandlerTitle.value) ?? []);
 const draftHandlersForReview = computed(() => handlerChoices.value.get(selectedHandlerTitle.value) ?? []);
@@ -1363,7 +1371,7 @@ onMounted(async () => {
                       :disabled="busy" :remote-method="searchHandlers" :loading="handlerLoading"
                       :no-data-text="handlerSearchFailed ? '搜索失败，请重试' : '未找到经办人'"
                       @update:model-value="handlerChoices.set(selectedHandlerTitle, $event)"
-                      @visible-change="(open: boolean) => { if (!open) searchHandlers(''); }">
+                      @visible-change="(open: boolean) => { handlerPickerPage = open ? selectedPage : undefined; if (!open) searchHandlers(''); }">
                       <template #tag>
                         <div v-if="draftHandlersForReview.length" class="review-handler-selection">
                           <button type="button" class="review-handler-count review-handler-first" aria-haspopup="dialog"
@@ -1440,7 +1448,7 @@ onMounted(async () => {
     </el-dialog>
     <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :source-handlers-by-title="reuseSourceHandlers"
       :existing-ids="reuseExistingIds" :saving="busy"
-      note="匹配同一标题的页面共用经办人，可选择原页核对。其他名单仅追加新人员，随导入一起提交。"
+      note="可按原页标题或预设标题搜索。同一标题的页面共用经办人，新增人员随导入一起保存。"
       @apply="addReusedHandlers" />
     <el-dialog v-model="recognitionEditorOpen" title="配置识别方式" class="ppt-dialog" width="min(680px, 94vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">

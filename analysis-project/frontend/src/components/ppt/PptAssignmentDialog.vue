@@ -9,6 +9,7 @@ import {
 import type { PptFinding } from '../../types/pptAnomaly';
 import { feedbackPageTitle } from './feedbackPageTitle';
 import PptBoardHandlerReuseDialog from './PptBoardHandlerReuseDialog.vue';
+import PptTitleHandlerReuseDialog from './PptTitleHandlerReuseDialog.vue';
 
 const props = defineProps<{
   versionId: number;
@@ -17,6 +18,7 @@ const props = defineProps<{
   title?: string;
   fixedPage?: { page: number; title: string | null };
   fixedDepartment?: string;
+  titleHandlerMaterialType?: string | null;
   newFinding?: boolean;
   originalTitles?: Record<number, string>;
   newFindingDepartment?: string;
@@ -51,6 +53,8 @@ const error = ref('');
 const conflict = ref(false);
 const searchError = ref('');
 const boardReuseOpen = ref(false);
+const titleReuseOpen = ref(false);
+const selectedHandlerIds = computed(() => new Set(handlers.value));
 const boardSources = ref<Record<string, PptPerson[]>>({});
 const boardReuseError = ref('');
 const boardNames = computed(() => Object.keys(boardSources.value).filter(board => board !== props.finding?.chapter));
@@ -96,10 +100,18 @@ onMounted(async () => {
 });
 
 function applyReusedBoardHandlers(groups: PptBoardHandlerPeople) {
-  const added = groups[department.value] ?? [];
+  appendHandlers(groups[department.value] ?? []);
+  boardReuseOpen.value = false;
+}
+
+function applyReusedTitleHandlers(_title: string, added: PptPerson[]) {
+  appendHandlers(added);
+  titleReuseOpen.value = false;
+}
+
+function appendHandlers(added: PptPerson[]) {
   for (const person of added) remembered.value.set(person.userId, personLabel(person));
   handlers.value = [...new Set([...handlers.value, ...added.map(person => person.userId)])];
-  boardReuseOpen.value = false;
 }
 
 /** 切换责任部门并清理依赖该部门的分派选择。 */
@@ -199,6 +211,7 @@ async function save() {
         <span v-else-if="newFinding" class="finding-field-hint">留空可稍后分派。</span>
         <div v-if="fixedDepartment" class="handler-actions">
           <span>{{ handlers.length ? `已选 ${handlers.length} 人，可跨部门添加` : '请至少选择一位经办人' }}</span>
+          <el-button v-if="titleHandlerMaterialType != null" link type="primary" :disabled="busy" @click="titleReuseOpen = true">复用其他标题经办人</el-button>
           <el-button v-if="boardNames.length" link type="primary" :disabled="busy" @click="boardReuseOpen = true">复用其他板块经办人</el-button>
           <span v-else-if="boardReuseError" class="handler-error">{{ boardReuseError }}</span>
         </div>
@@ -214,6 +227,10 @@ async function save() {
         @click="save">{{ newFinding ? '新增事项' : '保存' }}</el-button>
     </template>
   </el-dialog>
+  <PptTitleHandlerReuseDialog v-if="fixedDepartment && titleHandlerMaterialType != null" v-model="titleReuseOpen"
+    title="" :material-type="titleHandlerMaterialType" :existing-ids="selectedHandlerIds" :saving="busy"
+    note="从当前材料类型的预设标题中选择经办人。已有人员自动去重，保存后仅对当前事项生效。"
+    @apply="applyReusedTitleHandlers" />
   <PptBoardHandlerReuseDialog v-if="boardReuseOpen" v-model="boardReuseOpen" :boards="boardNames"
     :load-people="board => ({ [department]: boardSources[board] ?? [] })"
     :existing="{ [department]: handlers.map(userId => ({ userId, name: remembered.get(userId) ?? userId, department })) }"

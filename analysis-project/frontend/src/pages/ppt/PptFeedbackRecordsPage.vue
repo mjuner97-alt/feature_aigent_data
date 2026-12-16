@@ -289,7 +289,7 @@ onMounted(load);
     <el-table v-loading="loading" :data="visible" row-key="key" empty-text="暂无匹配的反馈记录"
       :row-class-name="feedbackRowClass"
       @expand-change="loadOriginalTitles">
-      <el-table-column type="expand">
+      <el-table-column type="expand" width="42">
         <template #default="{ row }">
           <el-table v-if="!row.noFeedback" class="page-details" :data="row.detailPages" row-key="findingId" size="small" empty-text="暂无反馈任务">
             <el-table-column label="页面" min-width="180">
@@ -325,23 +325,30 @@ onMounted(load);
           </el-table>
         </template>
       </el-table-column>
-      <el-table-column prop="batchName" label="批次" width="112" show-overflow-tooltip />
-      <el-table-column prop="fileName" label="文件名" min-width="260" show-overflow-tooltip />
-      <el-table-column label="部门" min-width="145" show-overflow-tooltip>
+      <el-table-column prop="batchName" label="批次" min-width="236">
+        <template #default="{ row }"><span class="batch-name">{{ row.batchName }}</span></template>
+      </el-table-column>
+      <el-table-column prop="fileName" label="文件名" min-width="180" show-overflow-tooltip />
+      <el-table-column label="部门" min-width="140" show-overflow-tooltip>
         <template #default="{ row }">{{ row.departments.join('、') || '—' }}</template>
       </el-table-column>
-      <el-table-column label="通知时间" width="172" align="center">
-        <template #default="{ row }">{{ notificationTime(row.notifiedAt) }}</template>
+      <el-table-column label="通知时间" width="166" align="center">
+        <template #default="{ row }">
+          <time v-if="row.notifiedAt" :datetime="row.notifiedAt" :title="notificationTime(row.notifiedAt)">
+            {{ notificationTime(row.notifiedAt).slice(0, 16) }}<span class="seconds">{{ notificationTime(row.notifiedAt).slice(16) }}</span>
+          </time>
+          <span v-else>—</span>
+        </template>
       </el-table-column>
       <el-table-column label="反馈进度" width="92" align="center">
         <template #default="{ row }">
           {{ row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
         </template>
       </el-table-column>
-      <el-table-column label="分析结果通知时间" width="172" align="center">
+      <el-table-column label="分析结果通知时间" width="166" align="center">
         <template #default="{ row }">
-          <time v-if="row.analysisNotificationAt" class="analysis-notification-time" :datetime="row.analysisNotificationAt">
-            {{ notificationTime(row.analysisNotificationAt) }}
+          <time v-if="row.analysisNotificationAt" :datetime="row.analysisNotificationAt" :title="notificationTime(row.analysisNotificationAt)">
+            {{ notificationTime(row.analysisNotificationAt).slice(0, 16) }}<span class="seconds">{{ notificationTime(row.analysisNotificationAt).slice(16) }}</span>
           </time>
           <span v-else>—</span>
         </template>
@@ -383,10 +390,14 @@ onMounted(load);
 </template>
 
 <style scoped>
-.records-page { padding: clamp(12px, 2vw, 24px); }
+.records-page { padding: clamp(12px, 2vw, 24px); container-type: inline-size; }
 h2 { margin: 0; color: #142441; font-size: 24px; }
 .records-filters { --ppt-filter-width: 156px; margin-bottom: 12px; }
-.analysis-notification-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.batch-name { display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
+.records-page time { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 13px; }
+@container (max-width: 1150px) {
+  .seconds { display: none; }
+}
 .page-details { padding-inline: 12px; box-sizing: border-box; }
 .records-page :deep(.feedback-row-without-items .el-table__expand-icon) { display: none; }
 .archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }

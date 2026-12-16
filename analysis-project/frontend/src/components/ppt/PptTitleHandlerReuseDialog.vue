@@ -16,6 +16,21 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
 const sources = ref<string[]>([]);
+const keyword = ref('');
+function searchSources(value: string) {
+  keyword.value = value;
+}
+function normalizeTitle(value: string) {
+  return value.normalize('NFKC').toLowerCase().replace(/[\s·、，,。:：()（）_—-]+/g, '');
+}
+const visibleSources = computed(() => {
+  const terms = keyword.value.trim().split(/\s+/).map(normalizeTitle).filter(Boolean);
+  if (!terms.length) return sources.value;
+  return sources.value.filter(name => {
+    const title = normalizeTitle(name);
+    return terms.every(term => title.includes(term));
+  });
+});
 const sourceTitle = ref('');
 const sourceHandlers = ref<PptPerson[]>([]);
 const loadingSources = ref(false);
@@ -29,6 +44,7 @@ watch([open, () => props.title, () => props.materialType, () => props.sourceHand
   let current = true;
   onCleanup(() => { current = false; });
   sources.value = [];
+  keyword.value = '';
   sourceTitle.value = '';
   loadError.value = '';
   // 新增标题尚未有目标名称，也允许先选择来源标题并把人员带回创建表单。
@@ -80,11 +96,12 @@ watch([open, sourceTitle, () => props.materialType, () => props.sourceHandlersBy
       <p class="reuse-note">{{ note }}</p>
       <div class="reuse-source">
         <label for="handler-source-title">来源标题</label>
-        <el-select id="handler-source-title" v-model="sourceTitle" filterable clearable placeholder="搜索并选择来源标题"
+        <el-select id="handler-source-title" v-model="sourceTitle" filterable clearable placeholder="输入标题关键词，多个词用空格分隔"
+          :filter-method="searchSources" @visible-change="(visible: boolean) => { if (!visible) searchSources(''); }" @clear="searchSources('')"
           placement="bottom-start" :fallback-placements="['top-start', 'bottom-end', 'top-end']"
           popper-class="ppt-title-handler-source-dropdown" no-match-text="没有匹配的来源标题"
-          :disabled="saving" :loading="loadingSources" no-data-text="当前材料类型暂无其他已配置经办人的标题">
-          <el-option v-for="name in sources" :key="name" :label="name" :value="name" />
+          :disabled="saving" :loading="loadingSources" :no-data-text="keyword ? '没有匹配的来源标题' : '当前材料类型暂无其他已配置经办人的标题'">
+          <el-option v-for="name in visibleSources" :key="name" :label="name" :value="name" :title="name" />
         </el-select>
       </div>
       <el-alert v-if="loadError || error" :title="loadError || error" :type="noticeType ?? 'error'" :closable="false" />
