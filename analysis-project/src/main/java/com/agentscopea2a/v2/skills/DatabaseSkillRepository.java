@@ -13,7 +13,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.agentscopea2a.v2.security.StoragePaths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -264,16 +264,13 @@ public class DatabaseSkillRepository implements AgentSkillRepository {
                     continue;
                 }
                 try {
-                    // DB 存的是相对路径 {userId}/{filename},须拼 baseDir 解析成绝对路径
-                    // (与 SkillFileService.resolveStoragePath 一致,历史反斜杠记录归一化成 "/")
-                    // Paths.get 在第二参为绝对路径时忽略 baseDir,故历史绝对路径记录同样兼容。
-                    Path path = Paths.get(baseDir, file.getStoragePath().replace('\\', '/'));
+                    Path path = StoragePaths.skillFile(baseDir, file);
                     // key 用绝对路径(统一成正斜杠,避免 Windows 反斜杠在 JSON 工具参数里转义出错)。
                     // SkillLoadTool.loadOne 按 key 精确匹配(无 sanitize/normalize),故 LLM 须经
                     // load_skill_through_path(path=<此绝对路径>) 读取;找不到时工具会回显 Available resources 列表。
                     String fullPath = path.toAbsolutePath().toString().replace('\\', '/');
                     resources.put(fullPath, Files.readString(path));
-                } catch (IOException e) {
+                } catch (IOException | IllegalStateException e) {
                     log.warn("DatabaseSkillRepository: 读取文件 '{}' 失败 (skill={}): {}",
                             filename, skillId, e.getMessage());
                 }

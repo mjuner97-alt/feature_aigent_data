@@ -33,7 +33,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import com.agentscopea2a.v2.security.StoragePaths;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -75,6 +75,9 @@ public class SkillFileService {
      */
     @Transactional("gaussCustomerTransactionManager")
     public SkillFileUploadResponse upload(MultipartFile file, String description, String userId) {
+        validateOwner(userId);
+        validateDescription(description);
+        if (file == null || file.isEmpty()) throw new IllegalStateException("FileEmpty");
         String filename = file.getOriginalFilename();
         long fileSize = file.getSize();
 
@@ -83,13 +86,13 @@ public class SkillFileService {
 
         // 校验文件大小
         if (fileSize > maxSizeBytes) {
-            throw new IllegalStateException("FileSizeExceeded: max=" + maxSizeBytes + ", actual=" + fileSize);
+            throw new IllegalStateException("FileSizeExceeded");
         }
 
         // 校验文件扩展名
         String extension = getExtension(filename);
         if (!isAllowedExtension(extension)) {
-            throw new IllegalStateException("FileExtensionNotAllowed: " + extension + ", allowed=" + allowedExtensions);
+            throw new IllegalStateException("FileExtensionNotAllowed");
         }
 
         // 读取内容(一次性),供内容校验与写盘共用,避免重复读流
@@ -97,18 +100,20 @@ public class SkillFileService {
         try {
             content = file.getBytes();
         } catch (IOException e) {
-            throw new IllegalStateException("FileReadFailed: " + filename, e);
+            throw new IllegalStateException("FileReadFailed", e);
         }
         // 内容校验: .py/.sql 应为文本,出现 NUL 字节视为二进制(防伪装可执行)
+        if (content.length > maxSizeBytes) throw new IllegalStateException("FileSizeExceeded");
         if (isBinary(content)) {
-            throw new IllegalStateException("FileBinaryNotAllowed: " + filename);
+            throw new IllegalStateException("FileBinaryNotAllowed");
         }
 
         String fileType = extensionToFileType(extension);
         // 相对路径: 显式用 "/" 拼接,保证跨平台 DB 里存的是 {userId}/{filename}
         // (Paths.get(...).toString() 在 Windows 下产出反斜杠,入库后 Linux 端解析/JSON 展示会丢分隔符)
         String relativePath = userId + "/" + filename;
-        Path storagePath = resolveStoragePath(relativePath);
+        Path storagePath = StoragePaths.child(Path.of(baseDir), userId, filename);
+        if (Files.isDirectory(storagePath)) throw new IllegalStateException("FilePathInvalid");
 
         SkillFile existing = skillMapper.selectFileByUserIdAndFilename(userId, filename);
 
@@ -121,7 +126,7 @@ public class SkillFileService {
             Files.createDirectories(storagePath.getParent());
             Files.copy(new ByteArrayInputStream(content), storagePath, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            throw new IllegalStateException("FileWriteFailed: " + storagePath, e);
+            throw new IllegalStateException("FileWriteFailed", e);
         }
 
         SkillFile skillFile = new SkillFile();
@@ -140,7 +145,7 @@ public class SkillFileService {
             safeDelete(storagePath);
             if (e instanceof DuplicateKeyException) {
                 // 并发上传同名: 另一请求已建记录
-                throw new IllegalStateException("FileConcurrentUpload: " + filename, e);
+                throw new IllegalStateException("FileConcurrentUpload", e);
             }
             throw e;
         }
@@ -154,14 +159,14 @@ public class SkillFileService {
     private SkillFileUploadResponse overwriteExisting(SkillFile existing, byte[] content, long fileSize,
                                                       String fileType, String description, String filename) {
         String userId = existing.getUserId();
-        Path storagePath = resolveStoragePath(userId + "/" + filename);
+        Path storagePath = StoragePaths.skillFile(baseDir, existing);
 
         // 覆盖磁盘文件
         try {
             Files.createDirectories(storagePath.getParent());
             Files.copy(new ByteArrayInputStream(content), storagePath, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
-            throw new IllegalStateException("FileWriteFailed: " + storagePath, e);
+            throw new IllegalStateException("FileWriteFailed", e);
         }
 
         // 更新 DB 记录
@@ -183,6 +188,7 @@ public class SkillFileService {
      * 查询用户上传的文件列表，可按 fileType 过滤。
      */
     public List<SkillFileListItem> listUserFiles(String userId, String fileType) {
+        validateOwner(userId);
         List<SkillFile> files = skillMapper.selectFilesByUserId(userId, fileType);
         return files.stream().map(f -> new SkillFileListItem(
                 f.getId(), f.getFilename(), f.getFileType(), f.getFileSize(),
@@ -203,12 +209,12 @@ public class SkillFileService {
             throw new IllegalStateException("FileNotFoundOrAccessDenied: " + fileId);
         }
 
-        Path path = resolveStoragePath(skillFile.getStoragePath());
-        if (Files.exists(path)) {
+        Path path = StoragePaths.skillFile(baseDir, skillFile);
+        if (Files.isRegularFile(path)) {
             return new FileSystemResource(path);
         }
 
-        throw new IllegalStateException("FileNotOnDisk: " + skillFile.getStoragePath());
+        throw new IllegalStateException("FileNotOnDisk");
     }
 
     /**
@@ -230,18 +236,19 @@ public class SkillFileService {
      */
     @Transactional("gaussCustomerTransactionManager")
     public void delete(Long fileId, String userId) {
+        validateOwner(userId);
         SkillFile skillFile = skillMapper.selectFileById(fileId);
         if (skillFile == null || !skillFile.getUserId().equals(userId)) {
             throw new IllegalStateException("FileNotFoundOrAccessDenied: " + fileId);
         }
 
+        Path filePath = StoragePaths.skillFile(baseDir, skillFile);
         // DB: 级联删除引用记录 + 文件记录(事务内)
         skillMapper.deleteFileReferencesByFileId(fileId);
         skillMapper.deleteSkillFile(fileId);
 
         // 磁盘: 直接删除（失败仅记日志，不回滚 DB）
-        Path filePath = resolveStoragePath(skillFile.getStoragePath());
-        if (Files.exists(filePath)) {
+        if (Files.isRegularFile(filePath)) {
             try {
                 Files.delete(filePath);
             } catch (IOException e) {
@@ -257,6 +264,8 @@ public class SkillFileService {
      */
     @Transactional("gaussCustomerTransactionManager")
     public SkillFileListItem updateDescription(Long fileId, String description, String userId) {
+        validateOwner(userId);
+        validateDescription(description);
         SkillFile skillFile = skillMapper.selectFileById(fileId);
         if (skillFile == null || !skillFile.getUserId().equals(userId)) {
             throw new IllegalStateException("FileNotFoundOrAccessDenied: " + fileId);
@@ -280,47 +289,37 @@ public class SkillFileService {
      * 获取文件存储路径(供下载等场景使用)。
      */
     public String getFilePath(Long fileId, String userId) {
+        validateOwner(userId);
         SkillFile skillFile = skillMapper.selectFileById(fileId);
         if (skillFile == null || !skillFile.getUserId().equals(userId)) {
             throw new IllegalStateException("FileNotFoundOrAccessDenied: " + fileId);
         }
+        StoragePaths.skillFile(baseDir, skillFile);
         return skillFile.getStoragePath();
     }
 
     // ==================== 私有工具方法 ====================
 
-    /**
-     * 解析存储路径为绝对路径。DB 存相对路径 {@code {userId}/{filename}},
-     * 历史绝对路径记录也可正常解析(Paths.get 在第二参数为绝对路径时忽略 baseDir)。
-     * 历史上 Windows 端写入的反斜杠分隔记录,这里归一化成 "/" 再解析,保证 Linux 端也能读到。
-     */
-    private Path resolveStoragePath(String storagePath) {
-        return Paths.get(baseDir, storagePath.replace('\\', '/'));
-    }
-
-    /**
-     * 文件名校验: 防路径穿越(禁止 / \ 及 . ..)、控制字符、空名、超长。
-     */
-    private void validateFilename(String filename) {
-        if (filename == null || filename.isBlank()) {
-            throw new IllegalStateException("FileNameEmpty");
-        }
-        if (filename.length() > 255) {
-            throw new IllegalStateException("FileNameTooLong: " + filename.length());
-        }
-        if (filename.contains("/") || filename.contains("\\") || filename.equals(".") || filename.equals("..")) {
-            throw new IllegalStateException("FileNameInvalid: " + filename);
-        }
-        for (int i = 0; i < filename.length(); i++) {
-            char c = filename.charAt(i);
-            if (c < 0x20 || c == 0x7F) {
-                throw new IllegalStateException("FileNameInvalidControlChar: " + filename);
-            }
+    private static void validateOwner(String userId) {
+        if (!StoragePaths.validName(userId) || userId.length() > 64) {
+            throw new IllegalStateException("FileOwnerInvalid");
         }
     }
 
+    private static void validateDescription(String description) {
+        if (description != null && (description.length() > 512 || description.indexOf(0) >= 0)) {
+            throw new IllegalStateException("FileDescriptionInvalid");
+        }
+    }
+
+    private static void validateFilename(String filename) {
+        if (filename == null || filename.isBlank()) throw new IllegalStateException("FileNameEmpty");
+        if (filename.length() > 255) throw new IllegalStateException("FileNameTooLong");
+        if (!StoragePaths.validName(filename)) throw new IllegalStateException("FileNameInvalid");
+    }
+
     /**
-     * 简易二进制检测: 出现 NUL 字节视为二进制。.py/.sql 应为纯文本。
+     * 资源加载器按 UTF-8 读取脚本，上传时拒绝无法解码或包含 NUL 的内容。
      */
     private boolean isBinary(byte[] content) {
         for (byte b : content) {
@@ -328,7 +327,12 @@ public class SkillFileService {
                 return true;
             }
         }
-        return false;
+        try {
+            java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(content));
+            return false;
+        } catch (java.nio.charset.CharacterCodingException invalid) {
+            return true;
+        }
     }
 
     /** 删除文件(忽略不存在与失败,仅记日志)。 */

@@ -37,6 +37,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.LinkOption;
+import com.agentscopea2a.v2.security.StoragePaths;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.stream.Stream;
@@ -116,8 +118,7 @@ public class DebugController {
 
     @GetMapping("/memory/file/{file:.+}")
     public ResponseEntity<String> getMemoryFile(@PathVariable("file") String file) {
-        Path p = workspace.resolve("memory").resolve(file);
-        return readBody(p);
+        return workspaceFile("memory", file);
     }
 
     // ==================== Memory ledger (MySQL-backed, per-user) ====================
@@ -131,6 +132,9 @@ public class DebugController {
     public ResponseEntity<List<MysqlMemoryStore.LedgerRow>> getUserLedger(
             @PathVariable("userId") String userId,
             @RequestParam(value = "limit", defaultValue = "50") int limit) {
+        if (limit < 1 || limit > 1000 || userId.isBlank() || userId.length() > 64) {
+            return ResponseEntity.badRequest().build();
+        }
         MysqlMemoryStore store = storeProvider.getIfAvailable();
         if (store == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
@@ -145,6 +149,7 @@ public class DebugController {
     @GetMapping("/memory/active-users")
     public ResponseEntity<List<String>> getActiveUsers(
             @RequestParam(value = "days", defaultValue = "1") int days) {
+        if (days < 1 || days > 366) return ResponseEntity.badRequest().build();
         MysqlMemoryStore store = storeProvider.getIfAvailable();
         if (store == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
@@ -178,8 +183,15 @@ public class DebugController {
 
     @GetMapping("/skills/{name}")
     public ResponseEntity<String> getSkill(@PathVariable("name") String name) {
-        Path p = workspace.resolve("skills").resolve(name).resolve("SKILL.md");
-        return readBody(p);
+        return workspaceFile("skills", name, "SKILL.md");
+    }
+
+    private ResponseEntity<String> workspaceFile(String... names) {
+        try {
+            return readBody(StoragePaths.child(workspace, names));
+        } catch (IllegalStateException invalid) {
+            return ResponseEntity.notFound().build();
+        }
     }
 
     // ==================== Digestion ====================
@@ -201,7 +213,7 @@ public class DebugController {
             out.put("elapsedMs", System.currentTimeMillis() - start);
         } catch (Exception e) {
             out.put("status", "error");
-            out.put("message", e.getMessage());
+            out.put("message", "Manual digest failed");
             log.error("Manual digest failed: {}", e.getMessage(), e);
         }
         out.put("timestamp", java.time.LocalDateTime.now().toString());
@@ -226,7 +238,7 @@ public class DebugController {
             }
         } catch (Exception e) {
             out.put("status", "error");
-            out.put("message", e.getMessage());
+            out.put("message", "Manual sweep failed");
             log.error("Manual sweep failed: {}", e.getMessage(), e);
         }
         out.put("timestamp", java.time.LocalDateTime.now().toString());
@@ -308,9 +320,9 @@ public class DebugController {
     }
 
     private static List<String> listFiles(Path dir, String suffix) {
-        if (!Files.isDirectory(dir)) return List.of();
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return List.of();
         try (Stream<Path> stream = Files.list(dir)) {
-            return stream.filter(Files::isRegularFile)
+            return stream.filter(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
                     .filter(p -> suffix.isEmpty() || p.toString().endsWith(suffix))
                     .map(p -> p.getFileName().toString())
                     .sorted(Comparator.reverseOrder())
@@ -322,9 +334,9 @@ public class DebugController {
     }
 
     private static List<String> listDirEntries(Path dir) {
-        if (!Files.isDirectory(dir)) return List.of();
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return List.of();
         try (Stream<Path> stream = Files.list(dir)) {
-            return stream.filter(Files::isDirectory)
+            return stream.filter(p -> Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
                     .map(p -> p.getFileName().toString())
                     .sorted()
                     .toList();
@@ -336,7 +348,7 @@ public class DebugController {
 
     /** Returns the first PREVIEW_CHARS chars of a file, or "(missing)" if absent. */
     private static String readPreview(Path p) {
-        if (!Files.isRegularFile(p)) return "(missing)";
+        if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return "(missing)";
         try {
             String all = Files.readString(p, StandardCharsets.UTF_8);
             return all.length() <= PREVIEW_CHARS
@@ -346,18 +358,20 @@ public class DebugController {
                             + all.length()
                             + " chars total)";
         } catch (IOException e) {
-            return "(read failed: " + e.getMessage() + ")";
+            return "(read failed)";
         }
     }
 
     private static ResponseEntity<String> readBody(Path p) {
-        if (!Files.isRegularFile(p)) {
+        if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
             return ResponseEntity.notFound().build();
         }
         try {
-            return ResponseEntity.ok(Files.readString(p, StandardCharsets.UTF_8));
+            return ResponseEntity.ok().header("X-Content-Type-Options", "nosniff")
+                    .contentType(org.springframework.http.MediaType.parseMediaType("text/plain;charset=UTF-8"))
+                    .body(Files.readString(p, StandardCharsets.UTF_8));
         } catch (IOException e) {
-            return ResponseEntity.internalServerError().body("read failed: " + e.getMessage());
+            return ResponseEntity.internalServerError().body("read failed");
         }
     }
 }

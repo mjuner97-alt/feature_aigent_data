@@ -116,8 +116,9 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, String>> handleIllegalState(IllegalStateException ex) {
         String message = ex.getMessage();
         HttpStatus status = resolveIllegalStateStatus(message);
-        if (status.is5xxServerError()) {
+        if (status == HttpStatus.INTERNAL_SERVER_ERROR) {
             log.error("Unexpected IllegalStateException", ex);
+            return jsonBody(status, "服务内部错误，请稍后重试");
         } else {
             log.warn("IllegalState mapped to {}: {}", status, message);
         }
@@ -174,7 +175,7 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of(
-                        "message", ex.getMessage(),
+                        "message", "服务内部错误，请稍后重试",
                         "errorId", errorId));
     }
 
@@ -194,6 +195,11 @@ public class GlobalExceptionHandler {
         if (message == null) {
             return HttpStatus.INTERNAL_SERVER_ERROR;
         }
+        if (message.equals("FileOwnerInvalid") || message.equals("FileDescriptionInvalid")
+                || message.equals("FileNameInvalid") || message.equals("FilePathInvalid")) {
+            return HttpStatus.BAD_REQUEST;
+        }
+        if (message.startsWith("FileNotFoundOrAccessDenied")) return HttpStatus.NOT_FOUND;
         if (message.startsWith("ScriptParamsInvalid") || message.startsWith("ParamRuleUnavailable")
                 || message.startsWith("ParamRuleTypeMismatch") || message.startsWith("ScriptUnavailable")
                 || message.startsWith("FlowValidationFailed") || message.startsWith("ReportProcessValidationFailed")) {

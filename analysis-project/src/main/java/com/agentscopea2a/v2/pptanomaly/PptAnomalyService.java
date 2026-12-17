@@ -1,5 +1,6 @@
 package com.agentscopea2a.v2.pptanomaly;
 
+import com.agentscopea2a.v2.security.StoragePaths;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
 import com.agentscopea2a.mapper.gauss.PptNotificationType;
@@ -214,7 +215,8 @@ public class PptAnomalyService {
             String resolvedName = versionName == null || versionName.isBlank()
                     ? "v" + versionNo : versionName.trim();
             // 原件按批次和版本分目录，随机文件名与用户上传的原始文件名分开保存。
-            Path dir = storageDir.resolve("batch-" + batchId).resolve("version-" + versionNo);
+            Path dir = StoragePaths.child(storageDir,
+                    "batch-" + batchId, "version-" + versionNo);
             Files.createDirectories(dir);
             Path pptx = dir.resolve(UUID.randomUUID() + ".pptx");
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -231,6 +233,7 @@ public class PptAnomalyService {
                 }
             });
             Files.write(pptx, bytes, java.nio.file.StandardOpenOption.CREATE_NEW);
+            UploadChecks.presentation(pptx);
             var uploadedAt = LocalDateTime.now(ZoneId.of("Asia/Shanghai"));
             var row = new java.util.HashMap<String,Object>(Map.of("batch", batchId, "number", versionNo,
                     "name", resolvedName, "file", fileName, "path", storageDir.relativize(pptx).toString().replace('\\', '/'),
@@ -253,7 +256,8 @@ public class PptAnomalyService {
     private static String pptFileName(MultipartFile file) {
         if (file == null || file.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PPT 文件不能为空");
         String fileName = file.getOriginalFilename();
-        if (fileName == null || fileName.length() > 512 || !fileName.toLowerCase(Locale.ROOT).endsWith(".pptx")) {
+        if (!StoragePaths.validName(fileName, 512)
+                || !fileName.toLowerCase(Locale.ROOT).endsWith(".pptx")) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择 .pptx 文件");
         }
         return fileName;
@@ -1688,8 +1692,12 @@ public class PptAnomalyService {
             Path migrated = storageDir.resolve(LEGACY_STORAGE.relativize(path));
             if (Files.isRegularFile(migrated)) path = migrated;
         }
-        if (!path.startsWith(storageDir) && !path.startsWith(LEGACY_STORAGE)) {
+        Path allowedRoot = path.startsWith(storageDir) ? storageDir : LEGACY_STORAGE;
+        if (!path.startsWith(allowedRoot)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "原文件不存在");
+        }
+        for (Path part : allowedRoot.relativize(path)) {
+            allowedRoot = StoragePaths.child(allowedRoot, part.toString());
         }
         return Files.isRegularFile(path)
                 ? java.util.Optional.of(new OriginalFile(file.name(), new FileSystemResource(path)))
@@ -3368,7 +3376,7 @@ public class PptAnomalyService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "每项反馈最多上传 3 张截图");
         }
         // 截图使用 UUID 文件名存放，反馈记录只保存这些文件名的引用。
-        Path directory = storageDir.resolve("feedback");
+        Path directory = StoragePaths.child(storageDir, "feedback");
         List<String> names = new ArrayList<>();
         List<Path> written = new ArrayList<>();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -3393,10 +3401,10 @@ public class PptAnomalyService {
                 }
                 byte[] bytes = attachment.getBytes();
                 // 图片后缀根据文件头确定，读取附件时还会核对该文件与反馈记录的关联。
-                String extension = imageExtension(bytes);
+                String extension = UploadChecks.screenshot(bytes);
                 String reused = null;
                 for (String candidate : reusable) {
-                    Path file = directory.resolve(candidate);
+                    Path file = StoragePaths.child(directory, candidate);
                     if (candidate.endsWith(extension) && Files.isRegularFile(file) && Files.size(file) == bytes.length
                             && java.util.Arrays.equals(bytes, Files.readAllBytes(file))) {
                         reused = candidate;
@@ -3423,14 +3431,6 @@ public class PptAnomalyService {
     }
 
     /** 依据文件头识别 PNG 或 JPEG 图片类型。 */
-    private String imageExtension(byte[] bytes) {
-        byte[] png = {(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
-        if (bytes.length > 8 && java.util.Arrays.equals(bytes, 0, 8, png, 0, 8)) return ".png";
-        if (bytes.length > 3 && bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xd8
-                && bytes[2] == (byte) 0xff) return ".jpg";
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "截图须为 PNG 或 JPEG");
-    }
-
     /** 校验附件与反馈记录的关联及访问权限后读取图片。 */
     @Transactional(GaussConfig.TX_NAME)
     public Resource feedbackAttachment(long findingId, String name, String userId) {
@@ -3455,7 +3455,7 @@ public class PptAnomalyService {
     /** 读取反馈内容明确引用且允许访问的附件。 */
     private Resource referencedFeedbackFile(String name, boolean referenced) {
         if (!referenced) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "附件不存在");
-        Path file = storageDir.resolve("feedback").resolve(name);
+        Path file = StoragePaths.child(storageDir, "feedback", name);
         if (!Files.isRegularFile(file)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "附件不存在");
         }
