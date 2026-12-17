@@ -22,7 +22,7 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import com.agentscopea2a.v2.security.StoragePaths;
+import java.nio.file.Paths;
 
 /**
  * B1 EXECUTABLE 增量注册管道（前案 §4-B1 + 本方案 P2'）：skill 引用 PYTHON/SQL 文件时，
@@ -79,7 +79,6 @@ public class SkillExecutableAssetRegistrar {
             assetId = assetId(skillName, file.getFilename());
             switch (file.getFileType()) {
                 case "PYTHON" -> {
-                    StoragePaths.skillFile(storageProperties.getScriptDir(), file);
                     if (scriptRegistryMapper.selectByScriptId(assetId) != null) {
                         return Result.skip(assetId, "script_registry 已存在");
                     }
@@ -121,7 +120,7 @@ public class SkillExecutableAssetRegistrar {
         } catch (Exception e) {
             log.warn("SkillExecutableAssetRegistrar: register failed asset={} file={}: {}",
                     assetId, file.getFilename(), e.getMessage());
-            return Result.failed(assetId, "资产注册失败");
+            return Result.failed(assetId, e.getMessage());
         }
     }
 
@@ -140,8 +139,9 @@ public class SkillExecutableAssetRegistrar {
     }
 
     private String readFileContent(SkillFile file) {
-        Path path = StoragePaths.skillFile(storageProperties.getScriptDir(), file);
         try {
+            Path path = Paths.get(storageProperties.getScriptDir(),
+                    file.getStoragePath().replace('\\', '/'));
             if (Files.isRegularFile(path)) {
                 return Files.readString(path, StandardCharsets.UTF_8);
             }

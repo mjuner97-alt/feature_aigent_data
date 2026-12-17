@@ -1,6 +1,5 @@
 package com.agentscopea2a.v2.pptanomaly;
 
-import com.agentscopea2a.v2.security.StoragePaths;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.ImageType;
@@ -43,8 +42,7 @@ final class PptPdfPreview {
     /** 校验 PDF 作为材料预览来源时的文件约束。 */
     byte[] validate(MultipartFile file, int expectedPages) {
         String name = file == null ? null : file.getOriginalFilename();
-        if (file == null || file.isEmpty() || !StoragePaths.validName(name)
-                || !name.toLowerCase(Locale.ROOT).endsWith(".pdf"))
+        if (file == null || file.isEmpty() || name == null || !name.toLowerCase(Locale.ROOT).endsWith(".pdf"))
             throw badRequest("请选择非空的 .pdf 预览文件");
         if (file.getSize() > MAX_BYTES) throw badRequest("预览 PDF 不能超过 50 MB");
         try {

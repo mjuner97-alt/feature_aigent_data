@@ -77,13 +77,7 @@ public class SkillFileController {
             SkillFileUploadResponse response = skillFileService.upload(file, description, userId);
             return ResponseEntity.ok(response);
         } catch (IllegalStateException e) {
-            String error = switch (String.valueOf(e.getMessage())) {
-                case "FileOwnerInvalid", "FileNameInvalid", "FileNameEmpty", "FileNameTooLong", "FileDescriptionInvalid",
-                     "FileEmpty", "FileExtensionNotAllowed", "FileBinaryNotAllowed",
-                     "FileSizeExceeded", "FileConcurrentUpload" -> e.getMessage();
-                default -> "FileUploadFailed";
-            };
-            return ResponseEntity.badRequest().body(Map.of("error", error));
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
     }
 
