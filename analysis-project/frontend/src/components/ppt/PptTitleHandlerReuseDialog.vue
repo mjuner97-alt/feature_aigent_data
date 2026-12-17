@@ -15,7 +15,15 @@ const props = defineProps<{
   noticeType?: 'warning' | 'error';
 }>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
-const sources = ref<string[]>([]);
+const presetTitles = ref<string[]>([]);
+const sources = computed(() => {
+  const pages = props.sourceHandlersByTitle;
+  return [
+    ...Array.from(pages?.keys() ?? [], name => ({ name, label: `本次上传 · ${name}`, local: true })),
+    ...presetTitles.value.map(name => ({ name, label: pages ? `参数配置 · ${name}` : name, local: false })),
+  ];
+});
+const sourceWarning = ref('');
 const keyword = ref('');
 function searchSources(value: string) {
   keyword.value = value;
@@ -26,12 +34,13 @@ function normalizeTitle(value: string) {
 const visibleSources = computed(() => {
   const terms = keyword.value.trim().split(/\s+/).map(normalizeTitle).filter(Boolean);
   if (!terms.length) return sources.value;
-  return sources.value.filter(name => {
-    const title = normalizeTitle(name);
+  return sources.value.filter(source => {
+    const title = normalizeTitle(source.label);
     return terms.every(term => title.includes(term));
   });
 });
 const sourceTitle = ref('');
+const selectedSource = computed(() => sources.value.find(source => source.label === sourceTitle.value));
 const sourceHandlers = ref<PptPerson[]>([]);
 const loadingSources = ref(false);
 const loadingHandlers = ref(false);
@@ -43,42 +52,40 @@ const newHandlers = computed(() => [...new Map(sourceHandlers.value
 watch([open, () => props.title, () => props.materialType, () => props.sourceHandlersByTitle], async ([active, target, materialType, importedHandlers], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
-  sources.value = [];
+  presetTitles.value = [];
+  sourceWarning.value = '';
   keyword.value = '';
   sourceTitle.value = '';
   loadError.value = '';
-  // 新增标题尚未有目标名称，也允许先选择来源标题并把人员带回创建表单。
-  loadingSources.value = active && !importedHandlers;
+  loadingSources.value = active;
   if (!active) return;
-  // 核对页已按页码排除当前页，来源名称包含页码，不能再按标题过滤。
-  if (importedHandlers) {
-    sources.value = [...importedHandlers.keys()];
-    return;
-  }
   try {
     const names = await listPptTitleHandlerSources(materialType);
-    if (current) sources.value = names.filter(name => name !== target);
+    // 上传草稿与参数配置是独立名单，同名预设也可能刚补充了经办人。
+    if (current) presetTitles.value = importedHandlers ? names : names.filter(name => name !== target);
   } catch {
-    if (current) loadError.value = '来源标题加载失败，请重新打开重试。';
+    if (!current) return;
+    if (importedHandlers) sourceWarning.value = '参数配置加载失败，当前仅显示本次上传的页面。请重新打开重试。';
+    else loadError.value = '来源标题加载失败，请重新打开重试。';
   } finally {
     if (current) loadingSources.value = false;
   }
 });
 
-watch([open, sourceTitle, () => props.materialType, () => props.sourceHandlersByTitle], async ([active, name, materialType, importedHandlers], _, onCleanup) => {
+watch([open, selectedSource, () => props.materialType], async ([active, source, materialType], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
   sourceHandlers.value = [];
-  loadingHandlers.value = active && !!name && !importedHandlers;
-  if (!active || !name) return;
+  loadingHandlers.value = active && !!source && !source.local;
+  if (!active || !source) return;
   loadError.value = '';
   emit('select');
-  if (importedHandlers) {
-    sourceHandlers.value = importedHandlers.get(name) ?? [];
+  if (source.local) {
+    sourceHandlers.value = props.sourceHandlersByTitle?.get(source.name) ?? [];
     return;
   }
   try {
-    const people = await listPptTitleHandlers(name, materialType);
+    const people = await listPptTitleHandlers(source.name, materialType);
     if (current) sourceHandlers.value = people;
   } catch {
     if (current) loadError.value = '来源经办人加载失败，请重新选择标题。';
@@ -101,9 +108,10 @@ watch([open, sourceTitle, () => props.materialType, () => props.sourceHandlersBy
           placement="bottom-start" :fallback-placements="['top-start', 'bottom-end', 'top-end']"
           popper-class="ppt-title-handler-source-dropdown" no-match-text="没有匹配的来源标题"
           :disabled="saving" :loading="loadingSources" :no-data-text="keyword ? '没有匹配的来源标题' : '当前材料类型暂无其他已配置经办人的标题'">
-          <el-option v-for="name in visibleSources" :key="name" :label="name" :value="name" :title="name" />
+          <el-option v-for="source in visibleSources" :key="source.label" :label="source.label" :value="source.label" :title="source.label" />
         </el-select>
       </div>
+      <el-alert v-if="sourceWarning" :title="sourceWarning" type="warning" :closable="false" />
       <el-alert v-if="loadError || error" :title="loadError || error" :type="noticeType ?? 'error'" :closable="false" />
       <section v-if="sourceTitle && !loadError" class="reuse-preview" aria-labelledby="handler-preview-title">
         <h3 id="handler-preview-title">经办人预览</h3>
@@ -125,7 +133,7 @@ watch([open, sourceTitle, () => props.materialType, () => props.sourceHandlersBy
     <template #footer>
       <el-button :disabled="saving" @click="open = false">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="loadingHandlers || !newHandlers.length"
-        @click="emit('apply', sourceTitle, newHandlers)">
+        @click="selectedSource && emit('apply', selectedSource.name, newHandlers)">
         {{ newHandlers.length ? `追加 ${newHandlers.length} 位经办人` : '追加经办人' }}
       </el-button>
     </template>

@@ -267,13 +267,12 @@ function titleHandlerIds(title: string) {
   return [...new Set([...(savedTitleHandlers.value.get(key) ?? []), ...(handlerChoices.value.get(key) ?? [])])];
 }
 
-/** 打开时汇总其他页面的最新名单，并保留本次材料未出现的预设标题。 */
+/** 汇总本次上传其他页面的最新名单，参数配置由弹窗独立加载。 */
 function openHandlerReuse(row: ReviewRow) {
   if (busy.value || !usesTitleHandlers(row)) return;
   const target = titleKey(row.title);
   const people = new Map(reviewPeople.value.map(person => [person.userId, person]));
   const sources = new Map<string, PptPerson[]>();
-  const represented = new Set([target]);
   for (const page of reviewRows.value) {
     // 多个原页可以匹配同一预设标题，只排除当前页，保留其他页供核对。
     if (page.page === row.page || !usesTitleHandlers(page)) continue;
@@ -285,12 +284,6 @@ function openHandlerReuse(row: ReviewRow) {
     const shared = key === target ? ' · 共用当前名单' : '';
     const matched = original.includes(key) ? '' : ` · 预设：${key}`;
     sources.set(`P${page.page} · ${original}${matched}${shared}`, members);
-    represented.add(key);
-  }
-  for (const [title, ids] of savedTitleHandlers.value) {
-    if (represented.has(title) || !ids.length) continue;
-    const members = ids.map(id => people.get(id)).filter((person): person is PptPerson => !!person);
-    if (members.length) sources.set(`预设 · ${title}`, members);
   }
   reuseSourceHandlers.value = sources;
   reuseHandlerTitle.value = target;
@@ -1446,9 +1439,10 @@ onMounted(async () => {
         <p v-else class="review-handler-list-empty" role="status">暂无经办人</p>
       </div>
     </el-dialog>
-    <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :source-handlers-by-title="reuseSourceHandlers"
+    <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :material-type="materialType"
+      :source-handlers-by-title="reuseSourceHandlers"
       :existing-ids="reuseExistingIds" :saving="busy"
-      note="可按原页标题或预设标题搜索。同一标题的页面共用经办人，新增人员随导入一起保存。"
+      :note="`可搜索本次上传的页面和「${materialType || '历史默认'}」参数配置中的标题。经办人自动去重，随导入一起保存。`"
       @apply="addReusedHandlers" />
     <el-dialog v-model="recognitionEditorOpen" title="配置识别方式" class="ppt-dialog" width="min(680px, 94vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">

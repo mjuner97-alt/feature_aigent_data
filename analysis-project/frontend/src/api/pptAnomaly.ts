@@ -223,7 +223,7 @@ export async function savePptTitleDetails(title: string, details: PptTitleDetail
 /** 读取标题对应的部门经办人配置。 */
 export async function listPptTitleHandlers(title: string, materialType = '') {
   const query = new URLSearchParams({ title, materialType });
-  return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers?${query}`, { headers: headers() }));
+  return parse<PptPerson[]>(await fetch(`${base}/keyword-config/title-handlers?${query}`, { headers: headers(), cache: 'no-store' }));
 }
 /** 通过新增或删除接口维护标题经办人。 */
 export async function updatePptTitleHandler(title: string, userId: string, method: 'POST' | 'DELETE', materialType = '') {
@@ -234,7 +234,7 @@ export async function updatePptTitleHandler(title: string, userId: string, metho
 }
 /** 搜索可复用经办人的标题配置。 */
 export async function listPptTitleHandlerSources(materialType = '') {
-  return parse<string[]>(await fetch(`${base}/keyword-config/title-handler-sources?${new URLSearchParams({ materialType })}`, { headers: headers() }));
+  return parse<string[]>(await fetch(`${base}/keyword-config/title-handler-sources?${new URLSearchParams({ materialType })}`, { headers: headers(), cache: 'no-store' }));
 }
 /** 将来源标题的经办人复用到目标标题。 */
 export async function reusePptTitleHandlers(title: string, sourceTitle: string, materialType = '') {
