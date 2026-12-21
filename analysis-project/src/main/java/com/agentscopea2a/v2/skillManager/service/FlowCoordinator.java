@@ -1282,12 +1282,16 @@ public class FlowCoordinator {
         );
         String output = scriptExecTool.executeForFlow(scriptId, params);
         String text = output == null ? "" : output;
-        // 成败判定与 ScriptDebugService 一致:stdout 带 exit= 非 0,或出现拒绝执行/启动失败字样
-        java.util.regex.Matcher exit = java.util.regex.Pattern.compile("\\bexit=(-?\\d+)").matcher(text);
-        if (exit.find() && Integer.parseInt(exit.group(1)) != 0) {
-            throw new IllegalStateException("ScriptFailed exit=" + exit.group(1) + ": " + summarizeScriptFailure(text));
+        return checkedScriptOutput(text);
+    }
+
+    /** 已启动的脚本以进程退出码为准，缺陷描述中的“启动失败”等业务文字不能改变节点状态。 */
+    static String checkedScriptOutput(String text) {
+        Integer exit = ScriptExecOutputExtractor.exitCode(text);
+        if (exit != null && exit != 0) {
+            throw new IllegalStateException("ScriptFailed exit=" + exit + ": " + summarizeScriptFailure(text));
         }
-        if (text.contains("拒绝执行") || text.contains("启动失败")) {
+        if (exit == null && ScriptExecOutputExtractor.isLaunchFailure(text)) {
             throw new IllegalStateException("ScriptRejected: " + summarizeScriptFailure(text));
         }
         // Python 节点写入汇总报告时只保留 stdout 的有效中间内容，去掉

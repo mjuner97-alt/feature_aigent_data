@@ -10,6 +10,33 @@ package com.agentscopea2a.v2.hooks;
  */
 public final class ScriptExecOutputExtractor {
 
+    private static final java.util.regex.Pattern EXIT_HEADER = java.util.regex.Pattern.compile(
+            "(?m)^\\[script_exec\\]\\h+scriptId=\\S+\\h+exit=(-?\\d+)\\b");
+    private static final java.util.regex.Pattern LAUNCH_FAILURE = java.util.regex.Pattern.compile(
+            "script_exec (?:拒绝执行|启动失败)[:：]");
+
+    /**
+     * 识别执行器在进程启动前返回的拒绝或启动失败提示。
+     * @param output 没有进程退出码的原始返回文本
+     * @return 仅当文本以执行器的错误前缀开头时返回 true
+     */
+    public static boolean isLaunchFailure(String output) {
+        // 无执行头的模拟报告也可能引用完整报错，不能在正文中搜索错误关键词。
+        return LAUNCH_FAILURE.matcher(output).lookingAt();
+    }
+
+    /**
+     * 读取执行器写入的退出码，超时或中断时头部前可能有提示行。
+     * @param output 脚本执行器返回的完整文本
+     * @return 进程退出码，未返回执行头时为 null
+     */
+    public static Integer exitCode(String output) {
+        // 正文可能包含其他脚本的执行记录，只在 stdout 之前识别协议头。
+        int end = output.indexOf(STDOUT_MARKER);
+        var header = EXIT_HEADER.matcher(output).region(0, end < 0 ? output.length() : end);
+        return header.find() ? Integer.valueOf(header.group(1)) : null;
+    }
+
     /** Markers emitted by ScriptExecTool.formatResult(). */
     private static final String STDOUT_MARKER = "─── stdout ";
     private static final String STDERR_MARKER = "─── stderr ";
