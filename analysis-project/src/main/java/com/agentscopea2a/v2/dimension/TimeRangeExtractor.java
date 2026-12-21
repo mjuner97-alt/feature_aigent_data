@@ -20,7 +20,8 @@ import java.util.regex.Pattern;
  *   <li>同月省略区间「10月1日到15日」/ 双省月「5日到10日」→ {@code DATE:a~b}</li>
  *   <li>临近交付N周内 → {@code R-n}、T-X → {@code T-n}（里程碑透传锚点，不解析日期）</li>
  *   <li>未来/今后/下N周 → {@code NEXT:nw}；近N周 → {@code AMBIGUOUS:WEEKS:n}、
- *       近N个月 → {@code AMBIGUOUS:MONTHS:n}（歧义反问，拍板⑤；2026-11-17 近N月换轨）</li>
+ *       近N个月 → {@code AMBIGUOUS:MONTHS:n}（歧义反问，拍板⑤；2026-11-17 近N月换轨；
+ *       2026-12-21 前方紧邻历史/未来类方向词时直接出 LAST/NEXT，免反问）</li>
  *   <li>近N天 → {@code LAST:nd}（历史不含今天口径；中文数字/阿拉伯数字均命中，2026-10-27 补）</li>
  *   <li>裸日期 [年]M月D(日|号) → {@code DATE:d~d} 单日（start=end，缺年补当前年，
  *       后接"投产"让位给投产日参数不出 timeRange，docs/202611/裸日期单日时间范围识别方案.md）</li>
@@ -97,7 +98,8 @@ public final class TimeRangeExtractor {
     /** 未来/今后/下 N周 → NEXT:{n}w（含今天，today ~ today+7n）。 */
     private static final Pattern NEXT_WEEKS = Pattern.compile("(?:未来|今后|下)\\s*(" + CN_NUM + ")\\s*周");
 
-    /** 近 N周 → AMBIGUOUS:WEEKS:{n}（方向歧义，执行链路反问，不做假设；含"近一周"，拍板按业务表追问逻辑）。 */
+    /** 近 N周 → AMBIGUOUS:WEEKS:{n}（方向歧义，执行链路反问，不做假设；含"近一周"，拍板按业务表追问逻辑）。
+     *  2026-12-21 方向前置词消歧：紧邻前方（仅隔空白）已明示 历史/未来 类方向词时直接定 LAST/NEXT，不再反问。 */
     private static final Pattern LAST_WEEKS = Pattern.compile("近\\s*(" + CN_NUM + ")\\s*周");
 
     /** 近 N天 → LAST:{n}d（2026-10-27 新增：词表只配了 近7天/近30天 封闭词，近58天 类漏识；
@@ -106,7 +108,8 @@ public final class TimeRangeExtractor {
 
     /** 近 N个月 → AMBIGUOUS:MONTHS:{n}（方向歧义反问，2026-11-17 换轨：原归版本键
      *  LAST:nV 按版本个数推，现归 timeRange，历史/未来执行链路反问；(?!\s*个?版) 让位
-     *  "近x个月版本/近x个月个版本"连写形态归版本键（拍板⑷）。 */
+     *  "近x个月版本/近x个月个版本"连写形态归版本键（拍板⑷）。
+     *  2026-12-21 同 WEEKS：前方紧邻方向词时直接消歧，不出 AMBIGUOUS。 */
     private static final Pattern LAST_MONTHS =
             Pattern.compile("近\\s*(" + CN_NUM + ")\\s*个月(?!\\s*个?版)");
 
@@ -197,13 +200,46 @@ public final class TimeRangeExtractor {
             addRegexSpans(question, NEXT_WEEKS,
                     m -> weeks(m.group(1), 1) == null ? null : "NEXT:" + weeks(m.group(1), 1) + "w", spans);
             addRegexSpans(question, LAST_WEEKS,
-                    m -> weeks(m.group(1), 1) == null ? null : "AMBIGUOUS:WEEKS:" + weeks(m.group(1), 1), spans);
+                    m -> weeks(m.group(1), 1) == null ? null
+                            : directionAwareAmbiguous(question, m, weeks(m.group(1), 1), "w", "AMBIGUOUS:WEEKS:"),
+                    spans);
             addRegexSpans(question, LAST_DAYS,
                     m -> weeks(m.group(1), 1) == null ? null : "LAST:" + weeks(m.group(1), 1) + "d", spans);
             addRegexSpans(question, LAST_MONTHS,
-                    m -> weeks(m.group(1), 1) == null ? null : "AMBIGUOUS:MONTHS:" + weeks(m.group(1), 1), spans);
+                    m -> weeks(m.group(1), 1) == null ? null
+                            : directionAwareAmbiguous(question, m, weeks(m.group(1), 1), "M", "AMBIGUOUS:MONTHS:"),
+                    spans);
         }
         return spans;
+    }
+
+    /** 未来方向词（与 TimeRangeResolver.resolveAmbiguousReply 的回复词集对齐，行为闭环一致）。 */
+    private static final List<String> FUTURE_WORDS = List.of("未来", "往后", "接下来", "今后", "以后");
+
+    /** 历史方向词（同上，与 resolveAmbiguousReply 对齐）。 */
+    private static final List<String> PAST_WORDS = List.of("历史", "往前", "之前", "过去", "前面", "先前");
+
+    /**
+     * 2026-12-21 "近N周/近N个月" 方向前置词消歧：命中"近…"且其前方紧邻（仅允许空白）
+     * 已明示方向的方向词时，直接出 LAST/NEXT 锚点，不再出 AMBIGUOUS 反问。
+     * 用户原话「历史近一周计划变动需求项明细」不该被追问历史还是未来。
+     * 只看前方——"近一周变动历史"的"历史"是名词修饰，不消歧；方向词与"近"之间有
+     * 标点等分隔时维持反问（保守不猜）。
+     */
+    private static String directionAwareAmbiguous(String question, Matcher m, int n,
+                                                  String unit, String ambiguousPrefix) {
+        String before = question.substring(0, m.start()).stripTrailing();
+        for (String w : FUTURE_WORDS) {
+            if (before.endsWith(w)) {
+                return "NEXT:" + n + unit;
+            }
+        }
+        for (String w : PAST_WORDS) {
+            if (before.endsWith(w)) {
+                return "LAST:" + n + unit;
+            }
+        }
+        return ambiguousPrefix + n;
     }
 
     /** 周数（中文/阿拉伯）解析，n < min 视为无效返回 null（整段跳过）。 */

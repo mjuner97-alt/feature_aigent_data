@@ -208,6 +208,41 @@ class TimeRangeExtractorTest {
     }
 
     @Test
+    void directionWordBeforeNearWeeksResolvesDirectly() {
+        // 2026-12-21 方向前置词消歧：用户已明示历史/未来时不再反问
+        assertEquals(List.of("LAST:1w"),
+                TimeRangeExtractor.extract("杭州三部历史近一周计划变动需求项明细", SEED_ALIASES));
+        assertEquals(List.of("NEXT:1w"),
+                TimeRangeExtractor.extract("未来近一周的缺陷趋势", SEED_ALIASES));
+        // 仅隔空白也算紧邻
+        assertEquals(List.of("LAST:3w"),
+                TimeRangeExtractor.extract("过去 近3周的缺陷", SEED_ALIASES));
+        assertEquals(List.of("NEXT:2w"),
+                TimeRangeExtractor.extract("接下来近两周的工时", SEED_ALIASES));
+    }
+
+    @Test
+    void directionWordBeforeNearMonthsResolvesDirectly() {
+        assertEquals(List.of("LAST:2M"),
+                TimeRangeExtractor.extract("往前近两个月的达标率", SEED_ALIASES));
+        assertEquals(List.of("NEXT:3M"),
+                TimeRangeExtractor.extract("今后近3个月的投产情况", SEED_ALIASES));
+    }
+
+    @Test
+    void directionWordNotAdjacentStillAmbiguous() {
+        // 无方向词维持反问
+        assertEquals(List.of("AMBIGUOUS:WEEKS:1"),
+                TimeRangeExtractor.extract("近一周的工时", SEED_ALIASES));
+        // 方向词在"近N周"后方是名词修饰（变动历史），不消歧
+        assertEquals(List.of("AMBIGUOUS:WEEKS:1"),
+                TimeRangeExtractor.extract("近一周变动历史", SEED_ALIASES));
+        // 方向词与"近"之间有标点分隔，保守不猜
+        assertEquals(List.of("AMBIGUOUS:MONTHS:3"),
+                TimeRangeExtractor.extract("历史，近3个月的缺陷", SEED_ALIASES));
+    }
+
+    @Test
     void invalidWeekNumbersSkipped() {
         assertTrue(TimeRangeExtractor.extract("近0周的缺陷", SEED_ALIASES).isEmpty());
         assertEquals(List.of("LAST:30d"), TimeRangeExtractor.extract("近30天的缺陷", SEED_ALIASES));
