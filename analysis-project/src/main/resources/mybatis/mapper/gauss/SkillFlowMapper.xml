@@ -873,7 +873,9 @@
         <if test="!allowAuto">
           AND (e.script_rerun IS TRUE OR e.trigger_type IS NULL OR e.trigger_type &lt;&gt; 'AUTO_METRIC')
         </if>
-        ORDER BY COALESCE(t.sort_order, 2147483647) ASC,
+        <!-- 已过期的执行使用独立恢复线程池，避免前 100 个普通排队节点占满候选集。 -->
+        ORDER BY CASE WHEN n.status = 'RUNNING' THEN 0 ELSE 1 END,
+                 COALESCE(t.sort_order, 2147483647) ASC,
                  e.created_at ASC, e.id ASC, n.id ASC LIMIT 100
     </select>
 

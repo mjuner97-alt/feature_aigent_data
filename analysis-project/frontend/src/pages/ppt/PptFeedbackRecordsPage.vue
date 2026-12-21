@@ -10,7 +10,9 @@ import { feedbackPageTitle } from '../../components/ppt/feedbackPageTitle';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 
 /** 反馈列表中的一条原始事项记录。 */
-type Page = PptFeedbackRecord['page'] & { configurableTitle: string | null; recipientNames: string[]; recipientIds: string[] };
+type Page = PptFeedbackRecord['page'] & {
+  configurableTitle: string | null; recipientNames: string[]; recipientIds: string[]; completedIds: string[];
+};
 const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
 const removedFromRecognition = (page: Page) => page.status === 'NOT_MATCHED';
 
@@ -56,6 +58,9 @@ async function loadOriginalTitles(row: Recipient, expanded: Recipient[]) {
   }
 }
 const loading = ref(false);
+const recentWeek = ref(true);
+const mineOnly = ref(true);
+let requestId = 0;
 const error = ref('');
 const batch = ref<number>();
 const version = ref<number>();
@@ -85,6 +90,7 @@ const recipients = computed(() => {
     noFeedbackNotifiedAt } of records.value) {
     const page = { ...recordPage, configurableTitle,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
+      completedIds: recordPage.recipient && recordPage.recipientCompleted ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
         ? `${recipientName}（${recordPage.recipient}）` : recordPage.recipient] : [] };
     const departmentNames = [...new Set(departments.map(name => name.trim()).filter(Boolean))];
@@ -119,6 +125,8 @@ const recipients = computed(() => {
         ...previous, status: page.status ?? previous.status,
         recipientNames: [...new Set([...previous.recipientNames, ...page.recipientNames])],
         recipientIds: [...new Set([...previous.recipientIds, ...page.recipientIds])],
+        // 同一经办人可能对应多条通知，分子和分母都按账号去重。
+        completedIds: [...new Set([...previous.completedIds, ...page.completedIds])],
         notifiedAt: latest([previous.notifiedAt, page.notifiedAt]),
         feedbackAt: latest([previous.feedbackAt, page.feedbackAt]),
         noticeKind: previous.noticeKind ?? page.noticeKind,
@@ -245,16 +253,29 @@ function closeVersionAssignments(changed: boolean) {
   if (changed) void load();
 }
 
+/** 切换人员或时间范围时清除依赖原记录集的筛选项，两个范围彼此独立。 */
+function changeRange() {
+  if (mineOnly.value) progress.value = undefined;
+  batch.value = undefined;
+  version.value = undefined;
+  department.value = undefined;
+  records.value = [];
+  void load();
+}
+
 /** 读取反馈记录并构建批次、版本及接收人的汇总展示。 */
 async function load() {
+  const id = ++requestId;
   loading.value = true;
   error.value = '';
   try {
-    records.value = await listFeedbackRecords();
+    const result = await listFeedbackRecords(recentWeek.value, mineOnly.value);
+    // 快速切换时，较慢的全量请求不能覆盖最新选择。
+    if (id === requestId) records.value = result;
   } catch {
-    error.value = '反馈记录加载失败，请重试。';
+    if (id === requestId) error.value = '反馈记录加载失败，请重试。';
   } finally {
-    loading.value = false;
+    if (id === requestId) loading.value = false;
   }
 }
 
@@ -264,7 +285,19 @@ onMounted(load);
 <template>
   <section class="records-page">
     <PptListFilterBar class="records-filters">
-      <template #leading><h2>反馈记录</h2></template>
+      <template #leading>
+        <div class="records-heading">
+          <h2>反馈记录</h2>
+          <el-radio-group v-model="mineOnly" aria-label="反馈范围" @change="changeRange">
+            <el-radio-button :value="true" title="仅显示我还需要反馈的事项">我的</el-radio-button>
+            <el-radio-button :value="false">全部</el-radio-button>
+          </el-radio-group>
+        </div>
+      </template>
+      <el-select class="ppt-filter-select" v-model="recentWeek" aria-label="材料上传时间" @change="changeRange">
+        <el-option label="近一周" :value="true" title="按材料上传时间，含今天及前六天" />
+        <el-option label="全部时间" :value="false" />
+      </el-select>
       <el-select class="ppt-filter-select" filterable v-model="batch" clearable placeholder="全部批次" aria-label="批次" @change="version = undefined">
         <el-option v-for="[id, name] in batches" :key="id" :label="name" :value="id" />
         <el-option v-if="batch && !hasSelectedBatch" label="当前批次" :value="batch" />
@@ -275,7 +308,7 @@ onMounted(load);
       <el-select class="ppt-filter-select" filterable v-model="department" clearable placeholder="全部部门" aria-label="部门">
         <el-option v-for="name in departments" :key="name" :label="name" :value="name" />
       </el-select>
-      <el-select class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
+      <el-select v-if="!mineOnly" class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
         <el-option label="未完成" value="pending" />
         <el-option label="已完成" value="done" />
         <el-option label="待分派" value="unassigned" />
@@ -286,7 +319,7 @@ onMounted(load);
     <el-alert v-if="error" :title="error" type="error" :closable="false">
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
-    <el-table v-loading="loading" :data="visible" row-key="key" empty-text="暂无匹配的反馈记录"
+    <el-table v-loading="loading" :data="visible" row-key="key" :empty-text="mineOnly ? '当前筛选范围内没有需要我反馈的事项' : '暂无匹配的反馈记录'"
       :row-class-name="feedbackRowClass"
       @expand-change="loadOriginalTitles">
       <el-table-column type="expand" width="42">
@@ -304,9 +337,11 @@ onMounted(load);
             <el-table-column label="通知时间" min-width="175">
               <template #default="{ row: item }">{{ notificationTime(item.notifiedAt) }}</template>
             </el-table-column>
-            <el-table-column label="反馈状态" width="100">
+            <el-table-column label="反馈状态" width="140">
               <template #default="{ row: item }">
-                {{ feedbackStatusOrder[feedbackStatusRank(item)] }}
+                <span v-if="item.status === 'PENDING_FEEDBACK' && item.recipientIds.length && item.recipientCompleted != null"
+                  title="已反馈经办人数 / 全部经办人数">待反馈（{{ item.completedIds.length }}/{{ item.recipientIds.length }}）</span>
+                <template v-else>{{ feedbackStatusOrder[feedbackStatusRank(item)] }}</template>
               </template>
             </el-table-column>
             <el-table-column label="反馈时间" min-width="135">
@@ -340,9 +375,9 @@ onMounted(load);
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column label="反馈进度" width="92" align="center">
+      <el-table-column :label="mineOnly ? '我的待反馈' : '反馈进度'" width="104" align="center">
         <template #default="{ row }">
-          {{ row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
+          {{ mineOnly ? `${row.total} 项` : row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
         </template>
       </el-table-column>
       <el-table-column label="分析结果通知时间" width="166" align="center">
@@ -393,6 +428,7 @@ onMounted(load);
 .records-page { padding: clamp(12px, 2vw, 24px); container-type: inline-size; }
 h2 { margin: 0; color: #142441; font-size: 24px; }
 .records-filters { --ppt-filter-width: 156px; margin-bottom: 12px; }
+.records-heading { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .batch-name { display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
 .records-page time { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 13px; }
 @container (max-width: 1150px) {

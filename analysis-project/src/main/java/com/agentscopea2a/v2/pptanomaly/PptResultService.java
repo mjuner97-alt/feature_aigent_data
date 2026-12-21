@@ -190,7 +190,8 @@ public class PptResultService {
             List<String> values = mapper.readValue(json, new TypeReference<List<String>>() {});
             return values == null ? List.of() : values.stream().filter(java.util.Objects::nonNull).distinct().toList();
         } catch (IOException e) {
-            throw new IllegalStateException("无法读取反馈部门", e);
+            // 事项已完成可见性筛选，异常的展示字段不应阻断其他事项的导出。
+            return List.of();
         }
     }
 }

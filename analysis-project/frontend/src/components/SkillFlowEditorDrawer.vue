@@ -314,26 +314,18 @@ async function searchSkills(query: string) {
   }
 }
 
-let scriptSearchSeq = 0;
-async function searchScripts(query = '') {
-  const seq = ++scriptSearchSeq;
+let scriptLoadSeq = 0;
+async function loadScripts() {
+  const seq = ++scriptLoadSeq;
   scriptLoading.value = true;
   try {
-    const results = await listAllEnabledEntries(query);
-    if (seq !== scriptSearchSeq) return;
-    const selectedIds = new Set(form.value.nodes.map((node) => node.scriptId));
-    const resultIds = new Set(results.map((script) => script.scriptId));
-    scripts.value = [
-      ...scripts.value.filter((script) => selectedIds.has(script.scriptId) && !resultIds.has(script.scriptId)),
-      ...results,
-    ];
+    const results = await listAllEnabledEntries();
+    // 快速切换编辑对象时，忽略上一次打开窗口的迟到响应。
+    if (seq === scriptLoadSeq) scripts.value = results;
   } catch {
-    if (seq === scriptSearchSeq) {
-      const selectedIds = new Set(form.value.nodes.map((node) => node.scriptId));
-      scripts.value = scripts.value.filter((script) => selectedIds.has(script.scriptId));
-    }
+    if (seq === scriptLoadSeq) scripts.value = [];
   } finally {
-    if (seq === scriptSearchSeq) scriptLoading.value = false;
+    if (seq === scriptLoadSeq) scriptLoading.value = false;
   }
 }
 
@@ -745,7 +737,7 @@ function removeTrigger(index: number) {
 }
 
 async function loadOptions() {
-  await searchScripts('');
+  await loadScripts();
   if (!showReportProcesses) return;
   reportProcessLoading.value = true;
   try {
@@ -963,6 +955,8 @@ async function load() {
   // once; previously the detail request waited for the complete script and
   // metric registries, making opening an edit with many nodes feel frozen.
   const sourcePromise = sourceId != null ? getSkillFlow(sourceId) : Promise.resolve(null);
+  // 新建、编辑和复制共用脚本列表，加载时不阻塞流程详情展示。
+  void loadOptions().catch(() => {});
   // Render the saved flow as soon as its detail arrives. Option registries are
   // auxiliary data and should not block opening the editor.
   const sourceResult = await Promise.allSettled([sourcePromise]);
@@ -992,7 +986,6 @@ async function load() {
       syncOutlineRows();
       loading.value = false;
       // Complete option lists and secondary labels after the editor is visible.
-      void loadOptions().catch(() => {});
       void ensureSelectedSkills((flow.nodes || []).map((node) => node.skillId ?? 0));
       if (isCopy.value) {
         copySourceName.value = flow.name;
@@ -1498,7 +1491,6 @@ defineExpose({ isDirty });
                       @drag-end="finishDrag"
                       @script-change="onScriptSelected(node)"
                       @script-params-change="onScriptParamsChange(node, $event)"
-                      @search-scripts="searchScripts"
                     />
                     <div class="chapter-node-actions">
                       <button class="btn" title="新建一个 Python 节点并放到该章节" @click="addOutlineNode(row)"

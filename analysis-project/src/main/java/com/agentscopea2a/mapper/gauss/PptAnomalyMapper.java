@@ -240,7 +240,7 @@ public interface PptAnomalyMapper {
                              String recipient, Long findingId, Integer pageNo, String title, String section,
                              String findingDepartments,
                              String status, String noticeKind, java.time.LocalDateTime notifiedAt,
-                             java.time.LocalDateTime feedbackAt) {}
+                             java.time.LocalDateTime feedbackAt, boolean recipientCompleted) {}
     /** 读取通知表实际列名，兼容历史表结构中的通知时间字段。 */
     List<String> feedbackNoticeColumns();
     /**
@@ -249,10 +249,13 @@ public interface PptAnomalyMapper {
      * @param admin 是否查询完整事项及材料类型的配置部门
      * @param notices 通知记录表是否可查询
      * @param hasNoticeTime 通知记录表是否含发送时间
+     * @param since 版本上传时间下限（含），为空时查询全部
+     * @param mineOnly 仅查询认证号对应的个人待反馈事项
      * @return 反馈事项及符合查询范围的部门占位行
      */
     List<FeedbackRecordRow> feedbackRecords(@Param("user") String user, @Param("admin") boolean admin,
-                                            @Param("notices") boolean notices, @Param("hasNoticeTime") boolean hasNoticeTime);
+                                            @Param("notices") boolean notices, @Param("hasNoticeTime") boolean hasNoticeTime,
+                                            @Param("since") java.time.LocalDateTime since, @Param("mineOnly") boolean mineOnly);
 
     /** PPT 原始文件名和数据库保存的文件路径。 */
     record StoredFile(String name, String path) {}
@@ -498,6 +501,22 @@ public interface PptAnomalyMapper {
 
     /** 补齐经办人关联，保留已有记录及其反馈完成时间。 */
     int addAssignmentHandler(@Param("id") long id, @Param("user") String user);
+
+    /**
+     * 批量补齐关联并保存事项内的展示顺序，保留个人反馈完成时间。
+     * @param id 事项主键
+     * @param handlers 非空且去重的经办人账号列表，按展示顺序排列
+     * @return 插入或更新的关联数
+     */
+    int saveHandlerOrder(@Param("id") long id, @Param("handlers") List<String> handlers);
+
+    /**
+     * 为两稿间唯一匹配的事项批量继承仍在岗的经办人顺序。
+     * @param id 新稿版本主键
+     * @param previous 上一稿版本主键
+     * @return 继承序号的关联数
+     */
+    int carryHandlerOrder(@Param("id") long id, @Param("previous") long previous);
 
     /** 清除旧版单人负责人记录，并将补齐经办人的事项转为待反馈。 */
     int prepareFindingHandlerChange(@Param("id") long id);

@@ -91,12 +91,20 @@ public class PptAnomalyController {
     /** 当前版本的板块负责人分派请求。 */
     public record SectionAssignment(String section, String userId) {}
 
-    /** 按当前用户权限查询反馈任务、通知时间和反馈时间。 */
+    /**
+     * 按上传时间和用户权限查询反馈记录。
+     * @param userId 当前登录账号
+     * @param recentWeek 是否仅查询含今天在内的最近七天，省略时兼容原有全量查询
+     * @param mineOnly 是否只查询当前账号尚需反馈的事项
+     * @return 当前用户可见的反馈记录
+     */
     @GetMapping("/feedback-records")
     public List<PptAnomalyService.FeedbackRecord> feedbackRecords(
-            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId,
+            @RequestParam(defaultValue = "false") boolean recentWeek,
+            @RequestParam(defaultValue = "false") boolean mineOnly) {
         requireUser(userId);
-        return service.feedbackRecords(userId, canViewAllFeedback(userId));
+        return service.feedbackRecords(userId, canViewAllFeedback(userId), recentWeek, mineOnly);
     }
 
     /** 按反馈事项的可见范围读取原页标题。 */
@@ -316,9 +324,10 @@ public class PptAnomalyController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
         if (request.findingId() != null) requireProductDepartment(userId, people);
-        service.adjustAssignment(versionId, request.findingId(), request.page(), request.department(),
-                request.handlers(), request.expectedHandlers(), userId);
-        notifier.queueAssignmentNotices();
+        if (service.adjustAssignment(versionId, request.findingId(), request.page(), request.department(),
+                request.handlers(), request.expectedHandlers(), userId)) {
+            notifier.queueAssignmentNotices();
+        }
         return Map.of("status", "SAVED");
     }
 
@@ -338,9 +347,10 @@ public class PptAnomalyController {
             @RequestBody FindingHandlersRequest request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        service.adjustFindingHandlers(versionId, findingId, request.expectedDepartment(), request.expectedHandlers(),
-                request.handlers(), userId);
-        notifier.queueAssignmentNotices();
+        if (service.adjustFindingHandlers(versionId, findingId, request.expectedDepartment(), request.expectedHandlers(),
+                request.handlers(), userId)) {
+            notifier.queueAssignmentNotices();
+        }
         return Map.of("status", "SAVED");
     }
 

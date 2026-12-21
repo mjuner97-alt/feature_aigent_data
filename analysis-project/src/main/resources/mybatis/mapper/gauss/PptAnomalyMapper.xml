@@ -631,8 +631,19 @@
             SELECT f.version_id, f.id AS finding_id, handler.user_id AS recipient
             FROM digital_qa_ppt_finding f
             JOIN digital_qa_ppt_finding_recipient handler ON handler.finding_id=f.id
-            WHERE f.status &lt;&gt; 'DELETED'
-            <if test="admin">
+            <choose>
+                <when test="mineOnly">
+                    <!-- 按本人是否仍需反馈筛选事项，保留全部经办人行以计算真实进度。 -->
+                    WHERE f.status='PENDING_FEEDBACK'
+                      AND EXISTS (
+                          SELECT 1 FROM digital_qa_ppt_finding_recipient mine
+                          WHERE mine.finding_id=f.id AND mine.user_id=#{user}
+                      )
+                      AND <include refid="handlerFeedbackPending"><property name="handler" value="#{user}"/></include>
+                </when>
+                <otherwise>WHERE f.status &lt;&gt; 'DELETED'</otherwise>
+            </choose>
+            <if test="admin and !mineOnly">
                 UNION ALL
                 SELECT f.version_id, f.id, NULL AS recipient
                 FROM digital_qa_ppt_finding f
@@ -671,13 +682,14 @@
                      OR (n.kind='RESOLVED' AND n.assignment_revision=0))
         </if>
         WHERE v.status='ANALYZED'
+          <if test="since != null">AND v.uploaded_at &gt;= #{since}</if>
           <!-- 当前任务取最新已识别版本，退出事项可跨版本查看原反馈。 -->
           AND (f.status='NOT_MATCHED' OR NOT EXISTS (
               SELECT 1 FROM digital_qa_ppt_material_version newer
               WHERE newer.batch_id=v.batch_id AND newer.status='ANALYZED' AND newer.version_no &gt; v.version_no
           ))
         <if test="!admin">AND r.recipient=#{user}</if>
-        <if test="admin">
+        <if test="admin and !mineOnly">
             UNION ALL
             <!-- 部门行独立于识别事项，生成空结果的版本也能出现在反馈记录中。 -->
             SELECT b.id, b.name, v.id, v.version_no, v.file_name,
@@ -693,21 +705,29 @@
                 FROM digital_qa_ppt_department_settings
                 WHERE length(TRIM(department)) &gt; 0
             ) d ON d.material_type_id=t.id
-            WHERE v.status='ANALYZED' AND NOT EXISTS (
+            WHERE v.status='ANALYZED'
+              <!-- 无需反馈的部门也按同一上传时间范围展示。 -->
+              <if test="since != null">AND v.uploaded_at &gt;= #{since}</if>
+              AND NOT EXISTS (
                 SELECT 1 FROM digital_qa_ppt_material_version newer
                 WHERE newer.batch_id=v.batch_id AND newer.status='ANALYZED' AND newer.version_no &gt; v.version_no
             )
         </if>
         )
         SELECT r.batch_id, r.batch_name, r.version_id, r.version_no, r.file_name, r.recipient, r.finding_id,
-               r.page_no, r.title, r.section, r.finding_departments, r.status, r.notice_kind, r.notified_at, r.feedback_at
+               r.page_no, r.title, r.section, r.finding_departments, r.status, r.notice_kind, r.notified_at, r.feedback_at,
+               (r.status='PENDING_FEEDBACK' AND h.feedback_completed_at IS NOT NULL) AS recipient_completed
         FROM feedback_rows r
+        <!-- 按事项和账号匹配个人完成标记，保留尚未登记反馈的历史负责人。 -->
+        LEFT JOIN digital_qa_ppt_finding_handler h
+          ON h.finding_id=r.finding_id AND h.user_id=r.recipient
         JOIN (
             SELECT batch_id, MAX(uploaded_at) AS uploaded_at
             FROM digital_qa_ppt_material_version
             GROUP BY batch_id
         ) latest_upload ON latest_upload.batch_id=r.batch_id
-        ORDER BY latest_upload.uploaded_at DESC NULLS LAST, r.batch_id DESC, r.version_no DESC, r.recipient, r.page_no,
+        ORDER BY latest_upload.uploaded_at DESC NULLS LAST, r.batch_id DESC, r.version_no DESC,
+                 h.sort_order NULLS LAST, r.recipient, r.page_no,
                  r.finding_departments
     </select>
     <!-- 汇总各批次最新版本、文件名称及识别状态。 -->
@@ -1264,7 +1284,9 @@
 
     <!-- 按配置顺序读取事项经办人。 -->
     <select id="assignmentHandlers" resultType="string">
-        SELECT user_id FROM digital_qa_ppt_finding_recipient WHERE finding_id=#{id} ORDER BY user_id
+        SELECT r.user_id FROM digital_qa_ppt_finding_recipient r
+        LEFT JOIN digital_qa_ppt_finding_handler h ON h.finding_id=r.finding_id AND h.user_id=r.user_id
+        WHERE r.finding_id=#{id} ORDER BY h.sort_order NULLS LAST, r.user_id
     </select>
 
     <!-- 批量读取可见事项中已反馈的经办人。 -->
@@ -1337,6 +1359,32 @@
         )
     </select>
 
+    <!-- 利用事项和账号的复合主键批量保存顺序，不覆盖已完成反馈的时间。 -->
+    <insert id="saveHandlerOrder">
+        INSERT INTO digital_qa_ppt_finding_handler(finding_id,user_id,sort_order) VALUES
+        <foreach collection="handlers" item="user" index="pos" separator=",">
+            (#{id},#{user},#{pos})
+        </foreach>
+        ON DUPLICATE KEY UPDATE sort_order=CASE digital_qa_ppt_finding_handler.user_id
+            <foreach collection="handlers" item="user" index="pos">
+                WHEN #{user} THEN CAST(#{pos} AS INTEGER)
+            </foreach>
+        END
+    </insert>
+
+    <!-- 新稿分派完成后仅复制双方都有的账号序号，不因排序恢复已移除人员。 -->
+    <update id="carryHandlerOrder">
+        <include refid="inheritFindingPairs"/>
+        UPDATE digital_qa_ppt_finding_handler dest SET sort_order=src.sort_order
+        FROM inherit_candidates pair
+        JOIN digital_qa_ppt_finding_handler src ON src.finding_id=pair.prior_id
+        JOIN digital_qa_ppt_finding target ON target.id=pair.finding_id
+        WHERE pair.candidate_count=1 AND pair.destination_count=1
+          AND target.assignment_revision=0 AND target.status='PENDING_FEEDBACK'
+          AND dest.finding_id=pair.finding_id AND dest.user_id=src.user_id
+          AND src.sort_order IS NOT NULL AND dest.sort_order IS NULL
+    </update>
+
     <!-- 补齐经办人关联，保留已有记录及其反馈完成时间。 -->
     <insert id="addAssignmentHandler">
         INSERT INTO digital_qa_ppt_finding_handler(finding_id,user_id)
@@ -1389,8 +1437,9 @@
         SELECT r.finding_id, r.user_id
         FROM digital_qa_ppt_finding_recipient r
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
+        LEFT JOIN digital_qa_ppt_finding_handler h ON h.finding_id=r.finding_id AND h.user_id=r.user_id
         WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
-        ORDER BY r.finding_id, r.user_id
+        ORDER BY r.finding_id, h.sort_order NULLS LAST, r.user_id
     </select>
 
     <!-- 详情仅返回可见事项的经办人，仍通过视图兼容旧版单人负责人。 -->
@@ -1398,10 +1447,11 @@
         SELECT r.finding_id,r.user_id
         FROM digital_qa_ppt_finding_recipient r
         JOIN digital_qa_ppt_finding f ON f.id=r.finding_id
+        LEFT JOIN digital_qa_ppt_finding_handler h ON h.finding_id=r.finding_id AND h.user_id=r.user_id
         WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
           AND f.id IN
           <foreach collection="findingIds" item="findingId" open="(" separator="," close=")">#{findingId}</foreach>
-        ORDER BY r.finding_id,r.user_id
+        ORDER BY r.finding_id,h.sort_order NULLS LAST,r.user_id
     </select>
 
     <!-- 按识别序号查询指定版本的事项。 -->
@@ -1541,8 +1591,10 @@
         SELECT f.id,s.page_no,f.title,
                <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department,
                f.anomaly_keyword AS keywords,f.source_text,f.content_fingerprint AS fingerprint,f.status,f.assignment_revision,
-               (SELECT string_agg(h.user_id,chr(31) ORDER BY h.user_id)
-                  FROM digital_qa_ppt_finding_recipient h WHERE h.finding_id=f.id) AS handler_ids,
+               (SELECT string_agg(h.user_id,chr(31) ORDER BY a.sort_order NULLS LAST,h.user_id)
+                  FROM digital_qa_ppt_finding_recipient h
+                  LEFT JOIN digital_qa_ppt_finding_handler a ON a.finding_id=h.finding_id AND a.user_id=h.user_id
+                  WHERE h.finding_id=f.id) AS handler_ids,
                <!-- 最新反馈和分派记录参与预览修订校验。 -->
                (SELECT MAX(r.id) FROM digital_qa_ppt_finding_feedback r
                   WHERE r.finding_id=f.id AND r.assignment_revision=f.assignment_revision) AS feedback_id,

@@ -71,7 +71,6 @@ const emit = defineEmits<{
   (e: 'drag-end'): void;
   (e: 'script-change'): void;
   (e: 'script-params-change', value: { value: Record<string, unknown> | null; error: string }): void;
-  (e: 'search-scripts', query: string): void;
   (e: 'search-metrics', query: string): void;
   (e: 'set-metrics', value: number[]): void;
 }>();
@@ -234,9 +233,27 @@ watch(
 
 const scriptOptionsOpen = ref(false);
 const selectedScript = computed(() => props.scripts.find((script) => script.scriptId === props.node.scriptId));
-const scriptOptions = computed(() =>
-  scriptOptionsOpen.value ? props.scripts : selectedScript.value ? [selectedScript.value] : []
-);
+const scriptQuery = ref('');
+
+/** 每张卡片独立筛选，避免其他节点的已选脚本混入搜索结果。 */
+function filterScripts(query: string) {
+  scriptQuery.value = query.trim().toLowerCase();
+}
+
+function onScriptDropdownChange(open: boolean) {
+  scriptOptionsOpen.value = open;
+  if (!open) scriptQuery.value = '';
+}
+
+const scriptOptions = computed(() => {
+  // 收起时只渲染回显所需的选项，避免多节点同时挂载完整列表。
+  if (!scriptOptionsOpen.value) return selectedScript.value ? [selectedScript.value] : [];
+  const query = scriptQuery.value;
+  if (!query) return props.scripts;
+  return props.scripts.filter((script) =>
+    [script.name, script.scriptId, script.description].some((field) => field?.toLowerCase().includes(query))
+  );
+});
 </script>
 
 <template>
@@ -280,15 +297,13 @@ const scriptOptions = computed(() =>
           v-model="node.scriptId"
           popper-class="script-select-dropdown"
           filterable
-          remote
-          reserve-keyword
-          :remote-method="(query: string) => emit('search-scripts', query)"
+          :filter-method="filterScripts"
           :loading="scriptLoading"
           placeholder="请选择脚本"
           clearable
           style="width: 100%"
           @change="emit('script-change')"
-          @visible-change="scriptOptionsOpen = $event"
+          @visible-change="onScriptDropdownChange"
           ><el-option v-for="script in scriptOptions" :key="script.scriptId" :value="script.scriptId" :label="script.name"
             ><template #default
               ><div class="script-option"

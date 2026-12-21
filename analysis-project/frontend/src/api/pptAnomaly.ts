@@ -118,11 +118,13 @@ export interface PptFeedbackRecord {
     batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
     recipient: string | null; findingId: number | null; pageNo: number | null; title: string | null; section: string | null;
     status: string | null; noticeKind: string | null; notifiedAt: string | null; feedbackAt: string | null;
+    recipientCompleted: boolean;
   };
 }
-/** 读取当前用户权限范围内的反馈记录。 */
-export async function listFeedbackRecords() {
-  return parse<PptFeedbackRecord[]>(await fetch(`${base}/feedback-records`, { headers: headers() }));
+/** 按上传时间和个人待反馈范围读取记录，全部范围仍受当前账号权限限制。 */
+export async function listFeedbackRecords(recentWeek: boolean, mineOnly: boolean) {
+  const query = new URLSearchParams({ recentWeek: String(recentWeek), mineOnly: String(mineOnly) });
+  return parse<PptFeedbackRecord[]>(await fetch(`${base}/feedback-records?${query}`, { headers: headers() }));
 }
 /** 仅在指定部门时追加用于接口查询的部门参数。 */
 function departmentQuery(department?: string) {

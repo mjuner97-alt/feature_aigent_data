@@ -41,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -48,6 +49,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Skill Flow 执行协调器(后台工作线程的心脏):
@@ -93,6 +96,13 @@ public class FlowCoordinator {
     private final ExecutorService recoveryWorkers;
     /** 工作容量信号量:池子满时 scan 不再认领新节点,避免认领后无处执行。 */
     private final Semaphore workerPermits;
+    // 提交回调串行扫描，批量入队时最多再排一次，避免每个事件占用一个数据库连接。
+    private final AtomicBoolean dispatchPending = new AtomicBoolean();
+    private final ExecutorService dispatchWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "skill-flow-dispatch");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final FlowCompletionService completionService;
     private final FlowNodeClaimService claimService;
     private final NodeAttemptCompletionService attemptCompletionService;
@@ -251,15 +261,53 @@ public class FlowCoordinator {
      */
     private void expireExhaustedNodes(LocalDateTime now) {
         for (SkillFlowNodeExecution node : mapper.selectExpiredExhaustedNodes(now, schedulerGuard.isAllowed())) {
-            if (attemptCompletionService.expireExhausted(node, now)) advance(node.getFlowExecutionId());
+            try {
+                if (attemptCompletionService.expireExhausted(node, now)) advance(node.getFlowExecutionId());
+            } catch (RuntimeException e) {
+                // 单个流程收尾失败不能阻断其余超时节点和本轮重试扫描。
+                log.error("Long task expiry failed: nodeId={}, flowExecutionId={}", node.getId(), node.getFlowExecutionId(), e);
+            }
         }
     }
 
-    /** 正常路径：流程事务提交后立即派发；定时 scan 仅作为恢复兜底。 */
+    /** 流程提交后在独立线程派发，避免认领事务复用已提交但尚未解绑的数据库连接。 */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onFlowQueued(FlowQueuedEvent event) {
         log.info("Long task dispatch requested: executionId={}", event.flowExecutionId());
-        dispatchRunnableNodes();
+        dispatchAsync();
+    }
+
+    /** 合并同时提交的唤醒请求，扫描开始后新到的请求仍可触发下一轮。 */
+    private void dispatchAsync() {
+        if (!dispatchPending.compareAndSet(false, true)) return;
+        try {
+            dispatchWorker.execute(() -> {
+                dispatchPending.set(false);
+                try {
+                    dispatchRunnableNodes();
+                } catch (RuntimeException e) {
+                    log.error("Long task dispatch failed, will retry on scheduled scan", e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            dispatchPending.set(false);
+            log.warn("Long task dispatch rejected during shutdown", e);
+        }
+    }
+
+    /** 重跑期间先提交节点重置操作，再让工作线程认领，避免读到上次尝试的状态。 */
+    private void dispatchAfterCommit() {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            dispatchRunnableNodes();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            /** 仅在提交成功时派发，回滚时保留原节点状态。 */
+            @Override
+            public void afterCommit() {
+                dispatchAsync();
+            }
+        });
     }
 
     private void dispatchRunnableNodes() {
@@ -292,7 +340,16 @@ public class FlowCoordinator {
             // 普通池满时继续检查本批候选，后面的失联节点仍可由恢复线程池接管。
             if (!expiredAttempt && !workerPermits.tryAcquire()) continue;
             // 原子抢占:把节点标记为本 worker 认领并写入新租约;失败说明被其他实例/线程抢先,让出许可
-            if (claimService.claim(node.getId(), workerId, now.plusSeconds(SkillFlowProperties.LEASE_SECONDS), now)) {
+            boolean claimed;
+            try {
+                claimed = claimService.claim(node.getId(), workerId, now.plusSeconds(SkillFlowProperties.LEASE_SECONDS), now);
+            } catch (RuntimeException e) {
+                // 数据库异常时没有工作线程接手释放许可，不能让一次认领失败耗尽后续调度容量。
+                if (!expiredAttempt) workerPermits.release();
+                log.error("Long task claim failed: nodeId={}, flowExecutionId={}", node.getId(), node.getFlowExecutionId(), e);
+                continue;
+            }
+            if (claimed) {
                 // claimNode increments attempt_count in the database. Keep the
                 // object passed to the worker in sync before the parameter
                 // snapshot is frozen; otherwise freezeNodeScriptParams uses
@@ -551,26 +608,29 @@ public class FlowCoordinator {
             }
             String resultJson = json(Map.of("text", result));
             stage = "PERSIST_RESULT";
-            completeAudit(audit, FlowNodeAttemptStatus.SUCCESS, false, null, null, started);
-            nodeLogService.record(
-                flow,
-                node,
-                audit,
-                json(scriptParams == null ? Map.of() : scriptParams),
-                result,
-                null
-            );
             if (
                 attemptCompletionService.completeSuccess(
                     node,
                     attempt,
                     attemptLeaseOwner,
                     resultJson,
-                    LocalDateTime.now(clock)
+                    LocalDateTime.now(clock),
+                    audit
                 )
             ) {
                 stage = "ADVANCE_FLOW";
-                advance(flow.getId());
+                // 节点已经提交，流程推进和日志异常不能再把本次尝试当作执行失败处理。
+                try {
+                    advance(flow.getId());
+                } catch (RuntimeException advanceError) {
+                    log.error("Failed to advance completed node: flowId={}, nodeId={}", flowExecutionId, nodeId, advanceError);
+                }
+                try {
+                    nodeLogService.record(flow, node, audit, json(scriptParams == null ? Map.of() : scriptParams),
+                            audit.getStatus() == FlowNodeAttemptStatus.SUCCESS ? result : null, null);
+                } catch (RuntimeException logError) {
+                    log.error("Failed to log completed node: nodeId={}", nodeId, logError);
+                }
             } else {
                 log.info("Ignoring stale success for node {} attempt {}", nodeId, attempt);
             }
@@ -727,7 +787,7 @@ public class FlowCoordinator {
             }
         }
         // 完成节点后立即尝试调度，避免依赖事件丢失时只能等待下一轮扫描。
-        dispatchRunnableNodes();
+        dispatchAfterCommit();
         // 全部节点终态:抢占汇总权(claimExecutionForSummary 保证只汇总一次)后收尾
         nodes = safeNodes(mapper.selectNodeExecutions(flow.getId()));
         if (
@@ -910,10 +970,6 @@ public class FlowCoordinator {
         mapper.updateExecution(flow);
         // 重新计算流程状态并放行满足依赖条件的节点。
         advance(flowId);
-        // 立即扫描一次，尽快认领刚刚重新入队的节点。
-        dispatchRunnableNodes();
-        // 延迟再扫一次，兜底处理事务提交可见性或旧 worker 尚未释放许可的竞态。
-        scheduleRetryDispatch();
     }
 
     /**
@@ -950,8 +1006,6 @@ public class FlowCoordinator {
         mapper.updateExecution(flow);
         // 先推进一次状态，再立即扫描；即使首轮 worker 许可暂时不足，定时扫描也能继续认领。
         advance(flowId);
-        dispatchRunnableNodes();
-        scheduleRetryDispatch();
         return failed.size();
     }
 
@@ -1118,7 +1172,7 @@ public class FlowCoordinator {
         flow.setStartedAt(null);
         flow.setCompletedAt(null);
         mapper.updateExecution(flow);
-        scheduleRetryDispatch();
+        dispatchAfterCommit();
     }
 
     private static void requireRetryableAutomaticExecution(SkillFlowExecution flow) {
@@ -1144,19 +1198,6 @@ public class FlowCoordinator {
         node.setErrorMessage(null);
         node.setResultJson(null);
         clearLease(node);
-    }
-
-    /** 重试请求返回后再补一次扫描，覆盖事务提交可见性和旧 worker 释放许可的竞态。 */
-    private void scheduleRetryDispatch() {
-        recoveryWorkers.submit(() -> {
-            try {
-                Thread.sleep(200L);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            dispatchRunnableNodes();
-        });
     }
 
     /** 跨天兜底:数据日期已过但还在等指标的执行,整体判 METRIC_TIMEOUT 失败并通知。 */
@@ -1244,10 +1285,10 @@ public class FlowCoordinator {
         // 成败判定与 ScriptDebugService 一致:stdout 带 exit= 非 0,或出现拒绝执行/启动失败字样
         java.util.regex.Matcher exit = java.util.regex.Pattern.compile("\\bexit=(-?\\d+)").matcher(text);
         if (exit.find() && Integer.parseInt(exit.group(1)) != 0) {
-            throw new IllegalStateException("ScriptFailed exit=" + exit.group(1) + ": " + abbreviate(text));
+            throw new IllegalStateException("ScriptFailed exit=" + exit.group(1) + ": " + summarizeScriptFailure(text));
         }
         if (text.contains("拒绝执行") || text.contains("启动失败")) {
-            throw new IllegalStateException("ScriptRejected: " + abbreviate(text));
+            throw new IllegalStateException("ScriptRejected: " + summarizeScriptFailure(text));
         }
         // Python 节点写入汇总报告时只保留 stdout 的有效中间内容，去掉
         // ScriptExecTool 的 stdout/stderr 包络，避免把执行协议和错误尾部拼进报告。
@@ -1268,9 +1309,18 @@ public class FlowCoordinator {
         }
     }
 
-    /** 错误信息截断:脚本输出可能很长,异常消息里只保留开头部分。 */
-    private static String abbreviate(String text) {
-        return text.length() <= 500 ? text : text.substring(0, 500) + "…(截断)";
+    /** 保留脚本执行头和异常末尾，避免大段报告正文挤掉 Python 回溯的最后一行。 */
+    static String summarizeScriptFailure(String text) {
+        final int limit = 500;
+        if (text.length() <= limit) return text;
+
+        String separator = "\n…（已省略中间输出）…\n";
+        int head = 140;
+        int tail = text.length() - (limit - head - separator.length());
+        // 切分时避开 UTF-16 代理对，防止含表情的脚本输出在持久化时产生乱码。
+        if (Character.isHighSurrogate(text.charAt(head - 1))) head--;
+        if (Character.isLowSurrogate(text.charAt(tail))) tail++;
+        return text.substring(0, head) + separator + text.substring(tail);
     }
 
     /**
@@ -1399,6 +1449,7 @@ public class FlowCoordinator {
 
     @PreDestroy
     void shutdown() {
+        dispatchWorker.shutdown();
         workers.shutdown();
         recoveryWorkers.shutdown();
     }

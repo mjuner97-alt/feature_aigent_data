@@ -45,6 +45,19 @@ final class PptFeedbackLayout {
         current.forEach(handler -> slots.putIfAbsent(handler, ""));
     }
 
+    /** 仅用当前经办人的位置进行重排，按账号取回内容，避免历史说明或附件错位。 */
+    Map<String, String> reorder(Map<String, String> slots, List<String> handlers) {
+        append(slots, handlers);
+        var active = java.util.Set.copyOf(handlers);
+        var order = handlers.iterator();
+        var result = new LinkedHashMap<String, String>();
+        for (String key : slots.keySet()) {
+            String account = active.contains(key) ? order.next() : key;
+            result.put(account, slots.get(account));
+        }
+        return result;
+    }
+
     /** 序列化带格式前缀的有序分栏，复用现有反馈字段。 */
     String encode(Map<String, String> slots) {
         try {

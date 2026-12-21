@@ -5,7 +5,6 @@ import org.springframework.web.util.HtmlUtils;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /** 首次通知及循环提醒共用的部门经办人分析进度表。 */
 final class PptFeedbackMailTable {
@@ -16,7 +15,8 @@ final class PptFeedbackMailTable {
                          List<PptAnomalyMapper.ResultHandler> handlers, Map<String, String> names, boolean showPending) {
         var items = new LinkedHashMap<Long, PptAnomalyMapper.FindingRow>();
         findings.forEach(item -> items.putIfAbsent(item.id(), item));
-        var rows = new TreeMap<String, Map<Long, PptAnomalyMapper.FindingRow>>();
+        // 多事项可能有不同的人员顺序，部门汇总以首次出现为准。
+        var rows = new LinkedHashMap<String, Map<Long, PptAnomalyMapper.FindingRow>>();
         var assigned = new java.util.HashSet<Long>();
         for (var handler : handlers) {
             var item = items.get(handler.findingId());
