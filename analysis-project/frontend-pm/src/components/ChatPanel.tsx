@@ -23,6 +23,9 @@ import type { SubagentPlanState } from '../types/sessionState';
 import ToolCallBlock from './ToolCallBlock';
 import ActivityFeed from './ActivityFeed';
 import Markdown from './Markdown';
+import IFormDialog from './IFormDialog';
+import { listEnabled } from '../api/iform';
+import type { IformFormConfig } from '../types/iform';
 
 type Role = 'user' | 'assistant' | 'system';
 
@@ -101,7 +104,24 @@ const S: Record<string, React.CSSProperties> = {
   },
   composer: {
     borderTop: '1px solid #e2e8f0', padding: '18px 28px',
-    display: 'flex', gap: 12, background: '#ffffff',
+    display: 'flex', gap: 12, background: '#ffffff', flexWrap: 'wrap',
+  },
+  iformRow: { flexBasis: '100%', marginBottom: -6, position: 'relative' },
+  iformBtn: {
+    padding: '5px 14px', background: '#f1f5f9', color: '#334155',
+    border: '1px solid #cbd5e1', borderRadius: 8, cursor: 'pointer',
+    fontSize: '0.85rem', fontWeight: 500,
+  },
+  iformMenu: {
+    position: 'absolute', top: '34px', left: 0, zIndex: 900,
+    background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 8,
+    boxShadow: '0 8px 24px rgba(15,23,42,0.12)', minWidth: 220,
+    padding: '4px 0', maxHeight: 280, overflowY: 'auto',
+  },
+  iformMenuItem: {
+    display: 'block', width: '100%', textAlign: 'left', padding: '7px 14px',
+    background: 'transparent', border: 'none', cursor: 'pointer',
+    fontSize: '0.88rem', color: '#0f172a',
   },
   textarea: {
     flex: 1, padding: '12px 16px',
@@ -191,6 +211,20 @@ export default function ChatPanel({
 
   const canSend = useMemo(() => !busy && input.trim().length > 0, [busy, input]);
 
+  // 分析表单入口 (拍板⑥): 输入框上方下拉列出 enabled iform, 选中弹 IFormDialog。
+  // iform.enabled=false 时后端 404 → 静默降级为不显示入口。
+  const [iforms, setIforms] = useState<IformFormConfig[]>([]);
+  const [iformMenuOpen, setIformMenuOpen] = useState(false);
+  const [iformDialogScriptId, setIformDialogScriptId] = useState('');
+  const [iformDialogOpen, setIformDialogOpen] = useState(false);
+  useEffect(() => {
+    let stale = false;
+    listEnabled()
+      .then(list => { if (!stale) setIforms(list); })
+      .catch(() => { if (!stale) setIforms([]); });
+    return () => { stale = true; };
+  }, []);
+
   // Expose interrupt handle to parent
   useEffect(() => {
     if (!registerInterruptHandle) return;
@@ -209,7 +243,7 @@ export default function ChatPanel({
     await sendMessage(text);
   }
 
-  async function sendMessage(text: string) {
+  async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }) {
     // Resolve conversationId: use existing, or mint a fresh one for the first send
     let convId = conversationId;
     if (!convId) {
@@ -248,6 +282,7 @@ export default function ChatPanel({
       input: text,
       conversationId: convId,
       user_id: userId,
+      ...(iform ? { scriptId: iform.scriptId, iformParams: iform.params } : {}),
     };
 
     // Stalled-stream watchdog: if no SSE event arrives for 90s, assume the
@@ -595,6 +630,30 @@ export default function ChatPanel({
         </div>
       </div>
       <div style={S.composer}>
+        {iforms.length > 0 && (
+          <div style={S.iformRow}>
+            <button style={S.iformBtn} onClick={() => setIformMenuOpen(v => !v)}>
+              分析表单 ▾
+            </button>
+            {iformMenuOpen && (
+              <div style={S.iformMenu}>
+                {iforms.map(cfg => (
+                  <button
+                    key={cfg.scriptId}
+                    style={S.iformMenuItem}
+                    onClick={() => {
+                      setIformMenuOpen(false);
+                      setIformDialogScriptId(cfg.scriptId);
+                      setIformDialogOpen(true);
+                    }}
+                  >
+                    {cfg.title}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <textarea
           ref={inputRef}
           style={S.textarea}
@@ -613,6 +672,16 @@ export default function ChatPanel({
         >
           {busy ? '…' : '发送'}
         </button>
+        <IFormDialog
+          scriptId={iformDialogScriptId}
+          open={iformDialogOpen}
+          onClose={() => setIformDialogOpen(false)}
+          onSendToChat={(sid, params, summary) => {
+            setIformDialogOpen(false);
+            setIformMenuOpen(false);
+            void sendMessage(summary, { scriptId: sid, params });
+          }}
+        />
       </div>
     </div>
   );

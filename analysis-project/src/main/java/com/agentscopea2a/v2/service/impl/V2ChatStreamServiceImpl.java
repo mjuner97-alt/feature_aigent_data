@@ -114,6 +114,8 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     private volatile com.agentscopea2a.v2.probe.ProbeEvidenceStore probeEvidenceStore;
     /** 满足度判定器 (docs/202612 方案 §4, PROBE_SUCCESS 轮渲染后裁决); flag OFF 不装配。 */
     private volatile com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge;
+    /** iform 弹窗表单配置服务 (2026/12/15 方案A: chat 请求带 scriptId 时直执行); optional 注入。 */
+    private volatile com.agentscopea2a.v2.iform.IformFormConfigService iformFormConfigService;
 
     /** tool_call_start 事件的 toolInput JSON 序列化用; ObjectMapper 读写线程安全。 */
     private static final com.fasterxml.jackson.databind.ObjectMapper EVENT_JSON =
@@ -170,6 +172,12 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     public void setProbeSatisfactionJudge(
             com.agentscopea2a.v2.probe.ProbeSatisfactionJudge probeSatisfactionJudge) {
         this.probeSatisfactionJudge = probeSatisfactionJudge;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setIformFormConfigService(
+            com.agentscopea2a.v2.iform.IformFormConfigService iformFormConfigService) {
+        this.iformFormConfigService = iformFormConfigService;
     }
 
     /**
@@ -355,6 +363,11 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
         String userId = req.getUserId();
         String conversationId = req.getConversationId();
 
+        // iform 弹窗表单直执行轨（2026/12/15 方案A）：chat 请求携带 scriptId 结构化载荷时
+        // 跳过 NLP 维度管线（clarify 消费/登记、planAll），参数经 normalizeSubmit 白名单
+        // 重过滤后走 runDirectExecution 复用 script_exec SSE 渲染。
+        boolean iformExec = StringUtils.isNotBlank(req.getScriptId());
+
         // 构造调用键：同一 (userId, conversationId) 只允许一个进行中的流式调用
         String callKey = callKey(userId, conversationId);
         InFlightCall inFlight = new InFlightCall();
@@ -371,13 +384,13 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
         // ── P3 歧义反问状态机（docs/dimension-alias-config-plan.md §6，确定性短路）──
         // 上一轮登记了待确认歧义 → 本轮回复先做确定性匹配（序号/候选名），命中则把
         // 口语词替换为标准名作为本轮问题；未命中丢弃 pending，按普通问题放行。
-        String clarifiedQuestion = dimensionStateManager.consumeClarification(text);
+        String clarifiedQuestion = iformExec ? null : dimensionStateManager.consumeClarification(text);
         if (clarifiedQuestion != null) {
             req.setQuestion(clarifiedQuestion);
             text = clarifiedQuestion;
         }
         // 本轮问题仍含同维度一对多歧义 → 登记 pending，后续短路反问（不启 agent）
-        String clarifyPrompt = dimensionStateManager.startClarificationIfAmbiguous(text);
+        String clarifyPrompt = iformExec ? null : dimensionStateManager.startClarificationIfAmbiguous(text);
 
         ToolCallCollector collector = new ToolCallCollector(text);
 
@@ -472,6 +485,36 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
             cleanup.run();
         });
         emitter.onError(e -> cleanup.run());
+
+        if (iformExec) {
+            // iform 直执行：normalizeSubmit（enabled gate + 启用表单校验 + 白名单重过滤 +
+            // fixed 注入）→ runDirectExecution 复用 script_exec SSE 渲染通道。
+            try {
+                if (iformFormConfigService == null) {
+                    throw new IllegalStateException("iform 功能未装配");
+                }
+                var sub = iformFormConfigService.normalizeSubmit(req.getScriptId(), req.getIformParams());
+                DirectSkillExecutor.DirectExecutionPlan plan = new DirectSkillExecutor.DirectExecutionPlan(
+                        DirectSkillExecutor.DimensionExtraction.empty(),
+                        sub.config().title(), req.getScriptId(), sub.params());
+                log.info("iform direct-exec via chat: sessionId={} scriptId={} params={}",
+                        conversationId, req.getScriptId(), sub.params().keySet());
+                Mono.fromRunnable(() -> runDirectExecution(streamCtx, strategy, plan, cleanup))
+                        .subscribeOn(Schedulers.boundedElastic())
+                        .subscribe();
+            } catch (Exception e) {
+                log.warn("iform direct-exec rejected: sessionId={} scriptId={}: {}",
+                        conversationId, req.getScriptId(), e.getMessage());
+                try {
+                    strategy.sendError(streamCtx, e);
+                } catch (Exception se) {
+                    log.warn("发送 iform 直执行错误事件失败: sessionId={}", conversationId);
+                }
+                emitter.complete();
+                cleanup.run();
+            }
+            return emitter;
+        }
 
         if (clarifyPrompt != null) {
             // 歧义短路轮：不启 agent（零 token、不写 ResponseCache），直接经 "done" 事件

@@ -147,8 +147,7 @@ public class PersonLedgerRepository {
     private volatile long dictExpireAt;
     private volatile long dictNextRetryAt;
 
-    private final Object roleLock = new Object();
-    // Q4 角色字典（岗位角色内置维度方案 §4.1），同 nameDictionary 的 TTL+退避模式
+    private final Object roleLock = new Object();    // Q4 角色字典（岗位角色内置维度方案 §4.1），同 nameDictionary 的 TTL+退避模式
     private volatile Set<String> roleDictionary;
     private volatile long roleDictExpireAt;
     private volatile long roleDictNextRetryAt;
@@ -471,6 +470,11 @@ public class PersonLedgerRepository {
             }
         }
     }
+
+    /**
+     * Q10 部门字典已删（2026/12/15）：台账 DISTINCT 部门与杭研标准部门枚举不匹配，
+     * iform 研发部/部门层级字典改用 VersionPlanAnchorResolver.standardDeptNames()。
+     */
 
     /**
      * Q5-Q7 维度真值字典（维度值台账真值校验方案 §4.1，2026/10/27）：全表 DISTINCT

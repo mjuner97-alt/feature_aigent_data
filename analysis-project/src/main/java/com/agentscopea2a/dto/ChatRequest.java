@@ -16,6 +16,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.Map;
+
 /**
  * Inbound payload for {@code POST /ai/chat}.
  *
@@ -55,4 +57,9 @@ public class ChatRequest {
 
     @com.fasterxml.jackson.annotation.JsonAlias("input")
     private String question;
+
+    /** iform 弹窗表单直执行载荷：非空时 chat 管线跳过 LLM/planAll，按 scriptId 直接执行脚本。 */
+    private String scriptId;
+
+    private Map<String, Object> iformParams;
 }

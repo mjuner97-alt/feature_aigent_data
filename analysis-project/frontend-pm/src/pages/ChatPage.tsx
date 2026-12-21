@@ -12,7 +12,7 @@
 import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import ChatPanel from '../components/ChatPanel';
-import { getOrCreateUserId, rememberSession } from '../components/SessionsSidebar';
+import { getOrCreateUserId, rememberSession, rememberUserId } from '../components/SessionsSidebar';
 
 export default function ChatPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -23,6 +23,12 @@ export default function ChatPage() {
   // random id so each browser keeps a stable identity across reloads.
   const urlUserId = searchParams.get('userId');
   const userId = urlUserId || getOrCreateUserId();
+
+  // URL userId 同步进 localStorage：iform api 的 X-User-Id 读 localStorage，
+  // 不同步的话弹窗表单默认值会按旧的随机 id 查台账（查不到 → 统计对象空）。
+  React.useEffect(() => {
+    if (urlUserId) rememberUserId(urlUserId);
+  }, [urlUserId]);
 
   // conversationId: URL ?session= > state (minted by ChatPanel on first send)
   const [conversationId, setConversationId] = useState<string | null>(

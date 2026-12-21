@@ -17,6 +17,7 @@ const nav = [
   { to: '/script-registry/overlap', label: '重叠检测' },
   { to: '/script-registry/dimension-alias', label: '维度同义词' },
   { to: '/script-registry/dimension-key', label: '维度键字典' },
+  { to: '/script-registry/iform', label: 'Python 脚本分析配置' },
 ];
 </script>
 

@@ -60,6 +60,18 @@
       </div>
     </div>
     <div class="chat-composer" :style="S.composer">
+      <div v-if="iforms.length > 0" :style="S.iformRow">
+        <el-dropdown trigger="click" @command="openIform">
+          <button :style="S.iformBtn">分析表单 ▾</button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="cfg in iforms" :key="cfg.scriptId" :command="cfg.scriptId">
+                {{ cfg.title }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
       <textarea
         ref="inputRef"
         :style="S.textarea"
@@ -78,6 +90,11 @@
       >
         {{ busy ? '…' : '发送' }}
       </button>
+      <IFormDialog
+        v-model="iformDialogVisible"
+        :script-id="activeIformScriptId"
+        @send-to-chat="handleIformSendToChat"
+      />
     </div>
   </div>
 </template>
@@ -90,6 +107,9 @@ import type { SubagentPlanState } from '../types/sessionState';
 import ToolCallBlock from './ToolCallBlock.vue';
 import ActivityFeed from './ActivityFeed.vue';
 import Markdown from './Markdown.vue';
+import IFormDialog from './IFormDialog.vue';
+import { listEnabled } from '../api/iform';
+import type { IformFormConfig } from '../types/iform';
 
 type Role = 'user' | 'assistant' | 'system';
 
@@ -117,6 +137,26 @@ const props = defineProps<{
   onSubagentPlanChange?: (plans: Record<string, SubagentPlanState>, todoCounts: Record<string, number>) => void;
   onStreamDone?: () => void;
 }>();
+
+// 分析表单入口 (拍板⑥): 输入框上方下拉列出 enabled iform, 选中弹 IFormDialog。
+// iform.enabled=false 时后端 404 → 静默降级为不显示入口。
+const iforms = ref<IformFormConfig[]>([]);
+const iformDialogVisible = ref(false);
+const activeIformScriptId = ref('');
+
+listEnabled().then(list => { iforms.value = list; }).catch(() => { iforms.value = []; });
+
+function openIform(scriptId: string) {
+  activeIformScriptId.value = scriptId;
+  iformDialogVisible.value = true;
+}
+
+// 方案A 拍板 (2026/12/15): 弹窗提交改走 chat 直执行轨 — 关弹窗, 以 {scriptId, iformParams}
+// 发送, 摘要文本作本轮 question 渲染成用户气泡。
+function handleIformSendToChat(scriptId: string, params: Record<string, unknown>, summary: string) {
+  iformDialogVisible.value = false;
+  void sendMessage(summary, { scriptId, params });
+}
 
 const emit = defineEmits<{
   (e: 'conversation-id', id: string): void;
@@ -185,7 +225,7 @@ async function handleSend() {
   await sendMessage(text);
 }
 
-async function sendMessage(text: string) {
+async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }) {
   let convId = props.conversationId;
   if (!convId) {
     convId = (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -221,6 +261,7 @@ async function sendMessage(text: string) {
     question: text,
     conversationId: convId,
     user_id: props.userId,
+    ...(iform ? { scriptId: iform.scriptId, iformParams: iform.params } : {}),
   };
 
   try {
@@ -401,7 +442,9 @@ const S = {
   subagentLabel: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, paddingBottom: 6, borderBottom: '1px solid #c7d2fe', fontSize: '0.78rem', color: '#4338ca', fontWeight: 600, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
   subagentDot: { width: 6, height: 6, borderRadius: '50%', background: '#6366f1', flexShrink: 0 },
   system: { alignSelf: 'center', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', fontStyle: 'italic' },
-  composer: { borderTop: '1px solid #e2e8f0', padding: '18px 28px', display: 'flex', gap: 12, background: '#ffffff' },
+  composer: { borderTop: '1px solid #e2e8f0', padding: '18px 28px', display: 'flex', gap: 12, background: '#ffffff', flexWrap: 'wrap' },
+  iformRow: { flexBasis: '100%', marginBottom: -6 },
+  iformBtn: { padding: '5px 14px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, cursor: 'pointer', fontSize: '0.85rem', fontWeight: 500 },
   textarea: { flex: 1, padding: '12px 16px', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 10, color: '#0f172a', fontSize: '0.95rem', resize: 'none', minHeight: 48, maxHeight: 200, lineHeight: 1.55 },
   send: { padding: '0 24px', background: 'linear-gradient(135deg,#6366f1 0%,#8b5cf6 100%)', color: '#ffffff', border: 'none', borderRadius: 10, cursor: 'pointer', fontSize: '0.95rem', fontWeight: 600, boxShadow: '0 2px 6px rgba(99,102,241,0.35), inset 0 1px 0 rgba(255,255,255,0.18)' },
   sendDisabled: { background: '#e2e8f0', color: '#94a3b8', cursor: 'not-allowed', boxShadow: 'none' },
