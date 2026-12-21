@@ -18,6 +18,7 @@ final class PptMaterialIgnoreRule {
 
     private PptMaterialIgnoreRule() {}
 
+    /** 根据忽略规则标记不参与识别的页面。 */
     static List<PptAnomalyMapper.PageAssignment> markSkipped(List<PptAnomalyMapper.PageAssignment> pages,
                                                             Set<Integer> ignored) {
         if (ignored.isEmpty()) return pages;
@@ -26,6 +27,7 @@ final class PptMaterialIgnoreRule {
                         "NO_SCAN", page.excluded()) : page).toList();
     }
 
+    /** 计算当前忽略规则覆盖的页面集合。 */
     static Set<Integer> ignoredPages(List<PptAnomalyMapper.PageAssignment> pages, Map<Integer, String> originalTitles,
                                      Map<Integer, String> pageTexts, Map<Integer, Integer> chapters,
                                      List<? extends PptAnomalyMapper.IgnoreRule> rules) {
@@ -47,6 +49,7 @@ final class PptMaterialIgnoreRule {
         return result;
     }
 
+    /** 判断页面内容是否命中忽略规则。 */
     private static boolean matchesPage(PptAnomalyMapper.IgnoreRule rule, String title,
                                        String originalTitle, String pageText, Integer chapter) {
         if (!rule.enabled()) return false;
@@ -60,15 +63,18 @@ final class PptMaterialIgnoreRule {
         return "PAGE".equals(rule.ruleScope()) && matchesChapter(rule.ruleValue(), chapter);
     }
 
+    /** 判断页面的章节编号是否命中规则。 */
     private static boolean matchesChapter(String value, Integer chapter) {
         try { return chapter != null && Integer.parseInt(value) == chapter; }
         catch (NumberFormatException e) { return false; }
     }
 
+    /** 识别仅包含章节编号的规则输入。 */
     static boolean isStandaloneChapterNumber(String text) {
         return STANDALONE_NUMBER.matcher(text).matches();
     }
 
+    /** 提取可用于归属或忽略规则的章节编号。 */
     static Integer chapterNumber(String title) {
         if (title == null) return null;
         var match = CHAPTER.matcher(title);
@@ -78,6 +84,7 @@ final class PptMaterialIgnoreRule {
         catch (NumberFormatException e) { return chineseNumber(value); }
     }
 
+    /** 将章节文本中的中文数字转换为序号。 */
     private static Integer chineseNumber(String value) {
         int total = 0, current = 0;
         for (char c : value.toCharArray()) {

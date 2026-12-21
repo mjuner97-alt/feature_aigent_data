@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 查看事项反馈及选定经办位置的历史修订。 */
 import { onBeforeUnmount, ref } from 'vue';
 import { feedbackAttachmentUrl, feedbackEdits, type FeedbackNote } from '../../api/pptAnomaly';
 import { decodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
@@ -34,6 +35,7 @@ const comparisonRows = props.conflict?.rows.map(row => {
   };
 });
 
+/** 读取目标事项和反馈位置的历史记录。 */
 async function loadHistory() {
   try {
     const edits = await feedbackEdits(props.findingId, props.department);

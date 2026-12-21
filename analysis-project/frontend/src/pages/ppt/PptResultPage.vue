@@ -61,6 +61,7 @@ const handlerText = (handlers: PptResultHandler[]) => handlers.map(person => {
   return person.departments?.length ? `${identity}-${person.departments.join('、')}` : identity;
 }).join('、') || '待分配';
 
+/** 从报告目录滚动至选中的 PPT 页面。 */
 function jumpTo(id: string) {
   const target = document.getElementById(id);
   target?.scrollIntoView({ block: 'start' });

@@ -10,10 +10,13 @@ import { feedbackPageTitle } from '../../components/ppt/feedbackPageTitle';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 
 /** 反馈列表中的一条原始事项记录。 */
-type Page = PptFeedbackRecord['page'] & { configurableTitle: string | null; recipientNames: string[]; recipientIds: string[] };
+type Page = PptFeedbackRecord['page'] & {
+  configurableTitle: string | null; recipientNames: string[]; recipientIds: string[]; completedIds: string[];
+};
 const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
 const removedFromRecognition = (page: Page) => page.status === 'NOT_MATCHED';
 
+/** 为反馈状态排序提供稳定的优先级。 */
 function feedbackStatusRank(page: Page) {
   if (removedFromRecognition(page)) return 3;
   if (page.recipient === null || page.status === 'UNASSIGNED') return 0;
@@ -23,7 +26,8 @@ function feedbackStatusRank(page: Page) {
 /** 按版本和责任部门聚合，人员只作为通知对象，不拆分反馈任务。 */
 type Recipient = {
   key: string; batchId: number; batchName: string; versionId: number; versionNo: number; fileName: string;
-  departments: string[]; pages: Page[]; analysisNotificationAt: string | null;
+  departments: string[]; pages: Page[]; analysisNotificationAt: string | null; configuredDepartment: boolean;
+  noFeedbackNotifiedAt: string | null;
 };
 
 const router = useRouter();
@@ -37,6 +41,7 @@ const records = ref<PptFeedbackRecord[]>([]);
 const originalTitles = ref(new Map<number, Record<number, string> | null>());
 const loadingTitles = new Set<number>();
 
+/** 加载原稿页标题供反馈记录展示。 */
 async function loadOriginalTitles(row: Recipient, expanded: Recipient[]) {
   const id = row.versionId;
   if (!row.pages.length || !expanded.some(item => item.key === row.key)
@@ -53,6 +58,9 @@ async function loadOriginalTitles(row: Recipient, expanded: Recipient[]) {
   }
 }
 const loading = ref(false);
+const recentWeek = ref(true);
+const mineOnly = ref(true);
+let requestId = 0;
 const error = ref('');
 const batch = ref<number>();
 const version = ref<number>();
@@ -78,9 +86,11 @@ const departments = computed(() => [...new Set(records.value.flatMap(record => r
 
 const recipients = computed(() => {
   const groups = new Map<string, Recipient>();
-  for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes } of records.value) {
+  for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes,
+    noFeedbackNotifiedAt } of records.value) {
     const page = { ...recordPage, configurableTitle,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
+      completedIds: recordPage.recipient && recordPage.recipientCompleted ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
         ? `${recipientName}（${recordPage.recipient}）` : recordPage.recipient] : [] };
     const departmentNames = [...new Set(departments.map(name => name.trim()).filter(Boolean))];
@@ -90,14 +100,17 @@ const recipients = computed(() => {
       const analysisNotificationAt = typeof sentAt === 'string' ? sentAt : null;
       const group = groups.get(key);
       if (group) {
-        group.pages.push(page);
+        if (page.findingId !== null) group.pages.push(page);
+        else group.configuredDepartment = true;
         group.analysisNotificationAt = latest([group.analysisNotificationAt, analysisNotificationAt]);
+        group.noFeedbackNotifiedAt = latest([group.noFeedbackNotifiedAt, noFeedbackNotifiedAt ?? null]);
       }
       else groups.set(key, {
         key, batchId: page.batchId, batchName: page.batchName, versionId: page.versionId, versionNo: page.versionNo,
         fileName: page.fileName, departments: departmentName ? [departmentName] : [],
         pages: page.findingId === null ? [] : [page],
-        analysisNotificationAt,
+        analysisNotificationAt, configuredDepartment: page.findingId === null,
+        noFeedbackNotifiedAt: noFeedbackNotifiedAt ?? null,
       });
     }
   }
@@ -112,6 +125,8 @@ const recipients = computed(() => {
         ...previous, status: page.status ?? previous.status,
         recipientNames: [...new Set([...previous.recipientNames, ...page.recipientNames])],
         recipientIds: [...new Set([...previous.recipientIds, ...page.recipientIds])],
+        // 同一经办人可能对应多条通知，分子和分母都按账号去重。
+        completedIds: [...new Set([...previous.completedIds, ...page.completedIds])],
         notifiedAt: latest([previous.notifiedAt, page.notifiedAt]),
         feedbackAt: latest([previous.feedbackAt, page.feedbackAt]),
         noticeKind: previous.noticeKind ?? page.noticeKind,
@@ -125,28 +140,36 @@ const recipients = computed(() => {
     const completed = currentPages.filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     return {
       ...group, pages: [...pages.values()], detailPages, total: currentPages.length, completed,
+      noFeedback: group.configuredDepartment && currentPages.length === 0,
       archived: detailPages.length - currentPages.length,
       hasNotice: group.pages.some(page => page.noticeKind),
       unassigned: currentPages.some(page => page.recipient === null),
       unassignedTitles: [...new Set(group.pages
         .filter(page => !removedFromRecognition(page) && page.recipient === null && page.configurableTitle)
         .map(page => page.configurableTitle!))],
-      notifiedAt: latest(group.pages.map(page => page.notifiedAt)),
+      notifiedAt: currentPages.length === 0 && group.configuredDepartment
+        ? group.noFeedbackNotifiedAt : latest(group.pages.map(page => page.notifiedAt)),
     };
   });
 });
 const filtered = computed(() => recipients.value.filter(row =>
-  row.total > 0
+  (row.total > 0 || row.noFeedback)
   && (!batch.value || row.batchId === batch.value) && (!version.value || row.versionId === version.value)
   && (!department.value || row.departments.includes(department.value))
   && (!progress.value
     || (progress.value === 'unassigned' && row.unassigned)
-    || (progress.value === 'archived' && row.archived > 0)
-    || (progress.value === 'done' && row.completed === row.total)
+    || (progress.value === 'archived' && !row.noFeedback && row.archived > 0)
+    || (progress.value === 'done' && row.total > 0 && row.completed === row.total)
+    || (progress.value === 'none' && row.noFeedback)
     || (progress.value === 'pending' && row.completed < row.total)),
 ));
 const visible = computed(() => filtered.value.slice((pageNumber.value - 1) * pageSize, pageNumber.value * pageSize));
 watch(filtered, () => { pageNumber.value = 1; });
+
+/** 配置部门没有当前事项时，隐藏展开入口。 */
+function feedbackRowClass({ row }: { row: { noFeedback: boolean } }) {
+  return row.noFeedback ? 'feedback-row-without-items' : '';
+}
 
 /** 从多个通知或反馈时间中选取最新时间。 */
 function latest(values: Array<string | null>) {
@@ -172,6 +195,7 @@ function openDetail(row: Recipient) {
   else emptyVersion.value = row;
 }
 
+/** 带上版本和部门范围打开反馈详情。 */
 function openDepartmentDetail(versionId: number, department: string) {
   void router.push({
     path: '/ppt-anomaly/overview',
@@ -216,27 +240,42 @@ watch(archivedPage, async (page, _, onCleanup) => {
   }
 });
 
+/** 打开当前版本的经办人配置弹窗。 */
 function openVersionAssignments(row: Page) {
   versionAssignments.value = {
     versionId: row.versionId, versionNo: row.versionNo, section: row.section, pageNo: row.pageNo,
   };
 }
 
+/** 关闭版本分派弹窗并清除当前目标。 */
 function closeVersionAssignments(changed: boolean) {
   versionAssignments.value = undefined;
   if (changed) void load();
 }
 
+/** 切换人员或时间范围时清除依赖原记录集的筛选项，两个范围彼此独立。 */
+function changeRange() {
+  if (mineOnly.value) progress.value = undefined;
+  batch.value = undefined;
+  version.value = undefined;
+  department.value = undefined;
+  records.value = [];
+  void load();
+}
+
 /** 读取反馈记录并构建批次、版本及接收人的汇总展示。 */
 async function load() {
+  const id = ++requestId;
   loading.value = true;
   error.value = '';
   try {
-    records.value = await listFeedbackRecords();
+    const result = await listFeedbackRecords(recentWeek.value, mineOnly.value);
+    // 快速切换时，较慢的全量请求不能覆盖最新选择。
+    if (id === requestId) records.value = result;
   } catch {
-    error.value = '反馈记录加载失败，请重试。';
+    if (id === requestId) error.value = '反馈记录加载失败，请重试。';
   } finally {
-    loading.value = false;
+    if (id === requestId) loading.value = false;
   }
 }
 
@@ -246,7 +285,19 @@ onMounted(load);
 <template>
   <section class="records-page">
     <PptListFilterBar class="records-filters">
-      <template #leading><h2>反馈记录</h2></template>
+      <template #leading>
+        <div class="records-heading">
+          <h2>反馈记录</h2>
+          <el-radio-group v-model="mineOnly" aria-label="反馈范围" @change="changeRange">
+            <el-radio-button :value="true" title="仅显示我还需要反馈的事项">我的</el-radio-button>
+            <el-radio-button :value="false">全部</el-radio-button>
+          </el-radio-group>
+        </div>
+      </template>
+      <el-select class="ppt-filter-select" v-model="recentWeek" aria-label="材料上传时间" @change="changeRange">
+        <el-option label="近一周" :value="true" title="按材料上传时间，含今天及前六天" />
+        <el-option label="全部时间" :value="false" />
+      </el-select>
       <el-select class="ppt-filter-select" filterable v-model="batch" clearable placeholder="全部批次" aria-label="批次" @change="version = undefined">
         <el-option v-for="[id, name] in batches" :key="id" :label="name" :value="id" />
         <el-option v-if="batch && !hasSelectedBatch" label="当前批次" :value="batch" />
@@ -257,21 +308,23 @@ onMounted(load);
       <el-select class="ppt-filter-select" filterable v-model="department" clearable placeholder="全部部门" aria-label="部门">
         <el-option v-for="name in departments" :key="name" :label="name" :value="name" />
       </el-select>
-      <el-select class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
+      <el-select v-if="!mineOnly" class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
         <el-option label="未完成" value="pending" />
         <el-option label="已完成" value="done" />
         <el-option label="待分派" value="unassigned" />
+        <el-option label="无需反馈" value="none" />
         <el-option label="已移出" value="archived" />
       </el-select>
     </PptListFilterBar>
     <el-alert v-if="error" :title="error" type="error" :closable="false">
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
-    <el-table v-loading="loading" :data="visible" row-key="key" empty-text="暂无匹配的反馈记录"
+    <el-table v-loading="loading" :data="visible" row-key="key" :empty-text="mineOnly ? '当前筛选范围内没有需要我反馈的事项' : '暂无匹配的反馈记录'"
+      :row-class-name="feedbackRowClass"
       @expand-change="loadOriginalTitles">
-      <el-table-column type="expand">
+      <el-table-column type="expand" width="42">
         <template #default="{ row }">
-          <el-table class="page-details" :data="row.detailPages" row-key="findingId" size="small" empty-text="暂无反馈任务">
+          <el-table v-if="!row.noFeedback" class="page-details" :data="row.detailPages" row-key="findingId" size="small" empty-text="暂无反馈任务">
             <el-table-column label="页面" min-width="180">
               <template #default="{ row: item }">
                 P{{ item.pageNo }} · {{ feedbackPageTitle(originalTitles.get(row.versionId)?.[item.pageNo], item.title) }}
@@ -284,9 +337,11 @@ onMounted(load);
             <el-table-column label="通知时间" min-width="175">
               <template #default="{ row: item }">{{ notificationTime(item.notifiedAt) }}</template>
             </el-table-column>
-            <el-table-column label="反馈状态" width="100">
+            <el-table-column label="反馈状态" width="140">
               <template #default="{ row: item }">
-                {{ feedbackStatusOrder[feedbackStatusRank(item)] }}
+                <span v-if="item.status === 'PENDING_FEEDBACK' && item.recipientIds.length && item.recipientCompleted != null"
+                  title="已反馈经办人数 / 全部经办人数">待反馈（{{ item.completedIds.length }}/{{ item.recipientIds.length }}）</span>
+                <template v-else>{{ feedbackStatusOrder[feedbackStatusRank(item)] }}</template>
               </template>
             </el-table-column>
             <el-table-column label="反馈时间" min-width="135">
@@ -305,30 +360,37 @@ onMounted(load);
           </el-table>
         </template>
       </el-table-column>
-      <el-table-column prop="batchName" label="批次" width="112" show-overflow-tooltip />
-      <el-table-column prop="fileName" label="文件名" min-width="260" show-overflow-tooltip />
-      <el-table-column label="部门" min-width="145" show-overflow-tooltip>
+      <el-table-column prop="batchName" label="批次" min-width="236">
+        <template #default="{ row }"><span class="batch-name">{{ row.batchName }}</span></template>
+      </el-table-column>
+      <el-table-column prop="fileName" label="文件名" min-width="180" show-overflow-tooltip />
+      <el-table-column label="部门" min-width="140" show-overflow-tooltip>
         <template #default="{ row }">{{ row.departments.join('、') || '—' }}</template>
       </el-table-column>
-      <el-table-column label="通知时间" width="172" align="center">
-        <template #default="{ row }">{{ notificationTime(row.notifiedAt) }}</template>
-      </el-table-column>
-      <el-table-column label="反馈进度" width="92" align="center">
+      <el-table-column label="通知时间" width="166" align="center">
         <template #default="{ row }">
-          {{ row.completed }}/{{ row.total }}
+          <time v-if="row.notifiedAt" :datetime="row.notifiedAt" :title="notificationTime(row.notifiedAt)">
+            {{ notificationTime(row.notifiedAt).slice(0, 16) }}<span class="seconds">{{ notificationTime(row.notifiedAt).slice(16) }}</span>
+          </time>
+          <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column label="分析结果通知时间" width="172" align="center">
+      <el-table-column :label="mineOnly ? '我的待反馈' : '反馈进度'" width="104" align="center">
         <template #default="{ row }">
-          <time v-if="row.analysisNotificationAt" class="analysis-notification-time" :datetime="row.analysisNotificationAt">
-            {{ notificationTime(row.analysisNotificationAt) }}
+          {{ mineOnly ? `${row.total} 项` : row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
+        </template>
+      </el-table-column>
+      <el-table-column label="分析结果通知时间" width="166" align="center">
+        <template #default="{ row }">
+          <time v-if="row.analysisNotificationAt" :datetime="row.analysisNotificationAt" :title="notificationTime(row.analysisNotificationAt)">
+            {{ notificationTime(row.analysisNotificationAt).slice(0, 16) }}<span class="seconds">{{ notificationTime(row.analysisNotificationAt).slice(16) }}</span>
           </time>
           <span v-else>—</span>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="84" align="center" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" @click="openDetail(row)">详情</el-button>
+          <el-button v-if="!row.noFeedback" link type="primary" @click="openDetail(row)">详情</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -363,11 +425,17 @@ onMounted(load);
 </template>
 
 <style scoped>
-.records-page { padding: clamp(12px, 2vw, 24px); }
+.records-page { padding: clamp(12px, 2vw, 24px); container-type: inline-size; }
 h2 { margin: 0; color: #142441; font-size: 24px; }
 .records-filters { --ppt-filter-width: 156px; margin-bottom: 12px; }
-.analysis-notification-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.records-heading { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.batch-name { display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
+.records-page time { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 13px; }
+@container (max-width: 1150px) {
+  .seconds { display: none; }
+}
 .page-details { padding-inline: 12px; box-sizing: border-box; }
+.records-page :deep(.feedback-row-without-items .el-table__expand-icon) { display: none; }
 .archived-feedback { overflow-wrap: anywhere; white-space: pre-wrap; }
 .archived-feedback :deep(img) { display: block; max-width: 100%; height: auto; margin: 8px 0; }
 .el-pagination { margin-top: 12px; justify-content: flex-end; }

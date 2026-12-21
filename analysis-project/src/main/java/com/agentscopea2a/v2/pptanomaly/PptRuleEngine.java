@@ -47,6 +47,9 @@ public class PptRuleEngine {
             service.inheritPreviousVersion(versionId, source);
         }
         persistence.markAnalyzed(versionId);
+        // 队列记录随识别快照一起提交，后台线程在提交成功后处理。
+        notifier.enqueueSupervisorReports(versionId);
+        notifier.enqueueNoFeedbackNotices(versionId);
         notifier.notifyVersionAfterCommit(versionId);
         return persistence.findingCount(versionId);
     }

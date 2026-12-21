@@ -39,6 +39,10 @@ import com.agentscopea2a.v2.skillManager.mapper.SkillDependencyMetricMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -84,6 +88,7 @@ public class SkillManageService {
     private final com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService;
     /** B1 EXECUTABLE 增量注册管道（ObjectProvider：注册器不可用时引用添加不受影响）。 */
     private final ObjectProvider<SkillExecutableAssetRegistrar> executableAssetRegistrarProvider;
+    private final TransactionTemplate nested;
 
     /** 检索 body 缓存:retrieval_name -> content,60s TTL(与 SkillVectorIndex 缓存节奏一致)。 */
     private static final long BODY_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(60);
@@ -99,7 +104,11 @@ public class SkillManageService {
                               ObjectProvider<SkillManageBridge> bridgeProvider,
                               ObjectProvider<com.agentscopea2a.v2.governance.SkillDescriptionSimilarityService> similarityServiceProvider,
                               com.agentscopea2a.v2.auth.service.AdminRoleService adminRoleService,
-                              ObjectProvider<SkillExecutableAssetRegistrar> executableAssetRegistrarProvider) {
+                              ObjectProvider<SkillExecutableAssetRegistrar> executableAssetRegistrarProvider,
+                              @Qualifier("gaussCustomerTransactionManager") PlatformTransactionManager transactions) {
+        // Gauss requires rollback to a savepoint before continuing after a failed statement.
+        nested = new TransactionTemplate(transactions);
+        nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
         this.skillMapper = skillMapper;
         this.metricMapper = metricMapper;
         this.mockOrgService = mockOrgService;
@@ -585,10 +594,11 @@ public class SkillManageService {
             // 写入 skill_reference(creator=userId, target_skill_id=skillId)
             // sourceSkillId/targetSkillId 都填 skillId:本系统里"引用"即"把别人/维度的 skill 纳入我使用的",
             // 不存在 skill 之间互相引用的语义,故 source 与 target 同值。
-            skillMapper.insertSkillReference(SkillReference.builder()
+            nested.executeWithoutResult(tx -> skillMapper.insertSkillReference(SkillReference.builder()
                     .sourceSkillId(skillId).targetSkillId(skillId).creator(userId)
-                    .createdAt(LocalDateTime.now()).build());
+                    .createdAt(LocalDateTime.now()).build()));
         } catch (DuplicateKeyException e) {
+            if (!skillMapper.existsReferenceByCreatorTarget(userId, skillId)) throw e;
             log.debug("concurrent reference race, idempotent: skill={} user={}", skillId, userId);
         }
         // 引用不复制文件:检索层通过 skill_reference 表感知引用关系
@@ -1067,14 +1077,16 @@ public class SkillManageService {
             return; // 幂等
         }
         try {
-            skillMapper.insertSkillFileReference(SkillFileReference.builder()
+            nested.executeWithoutResult(tx -> skillMapper.insertSkillFileReference(SkillFileReference.builder()
                     .skillId(skillId)
                     .fileId(fileId)
                     .referenceType(referenceType == null ? "ATTACHMENT" : referenceType)
                     .createdAt(LocalDateTime.now())
-                    .build());
+                    .build()));
         } catch (DuplicateKeyException e) {
+            if (!skillMapper.existsSkillFileReference(skillId, fileId)) throw e;
             log.debug("concurrent file reference race, idempotent: skill={} file={}", skillId, fileId);
+            return;
         }
         // B1 EXECUTABLE 增量注册管道（前案 §4-B1 / 本方案 P2'）：PYTHON/SQL 附件引用时
         // best-effort 注册到 script_registry/sql_registry（幂等），进入 SkillToolReferenceScanner
@@ -1083,30 +1095,27 @@ public class SkillManageService {
             try {
                 var registrar = executableAssetRegistrarProvider.getIfAvailable();
                 if (registrar != null) {
-                    var result = registrar.registerIfExecutable(skillName(skillId), file);
+                    var result = nested.execute(tx -> {
+                        Skill detail = skillMapper.selectById(skillId);
+                        String name = detail == null || detail.getName() == null || detail.getName().isBlank()
+                                ? "skill_" + skillId : detail.getName();
+                        var registration = registrar.registerIfExecutable(name, file);
+                        if (registration != null && "FAILED".equals(registration.status())) {
+                            tx.setRollbackOnly();
+                        }
+                        return registration;
+                    });
                     if (result != null) {
                         log.info("addFileReference: executable asset {} -> {}", result.assetId(), result.status());
                     }
                 }
             } catch (Exception e) {
-                log.warn("addFileReference: executable asset registration failed skill={} file={}: {}",
-                        skillId, fileId, e.getMessage());
+                log.warn("addFileReference: executable asset registration failed skill={} file={}",
+                        skillId, fileId, e);
             }
         }
     }
 
-    /** skill 名（B1 注册 ID 用），取不到回退 skillId 字面量。 */
-    private String skillName(Long skillId) {
-        try {
-            var detail = get(skillId);
-            if (detail != null && detail.getName() != null && !detail.getName().isBlank()) {
-                return detail.getName();
-            }
-        } catch (Exception ignored) {
-            // fall through
-        }
-        return "skill_" + skillId;
-    }
 
     /**
      * Skill 取消引用一个文件。

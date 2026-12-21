@@ -2,6 +2,7 @@
 /** 反馈富文本编辑器，处理草稿、截图、表格、历史反馈及提交事件。 */
 
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { ElMessage } from 'element-plus';
 import type { PptFinding } from '../../types/pptAnomaly';
 import {
   feedbackHistory, feedbackAttachmentUrl, feedbackReuseAttachmentUrl, toPptTitleDetails,
@@ -22,7 +23,6 @@ const props = defineProps<{
   department?: string;
   shared?: boolean;
   showDetailLinks?: boolean;
-  savePerHandler?: boolean;
   requiresDraftToSave?: boolean;
 }>();
 const emit = defineEmits<{ draft: [FeedbackDraft]; save: [baseRevision: string] }>();
@@ -44,6 +44,7 @@ const reuseHasContent = ref(false);
 const reuseApplying = ref(false);
 const reuseError = ref('');
 let reuseRequest: AbortController | undefined;
+let reuseWarning: ReturnType<typeof ElMessage.warning> | undefined;
 const maxBytes = 16 * 1024;
 const maxImages = 3;
 const tablePicker = ref(false);
@@ -65,6 +66,7 @@ function registerImage(file: File) {
 
 // 组件销毁时释放截图临时地址，避免长期占用浏览器内存。
 onBeforeUnmount(() => {
+  reuseWarning?.close();
   editRequest?.abort();
   reuseRequest?.abort();
   for (const { url } of images.values()) URL.revokeObjectURL(url);
@@ -72,6 +74,7 @@ onBeforeUnmount(() => {
 watch(() => props.finding.id, closeReuse);
 watch(() => props.draft?.baseRevision, revision => {
   if (revision !== undefined) baseRevision.value = revision;
+  else reuseWarning?.close();
 });
 
 // 切换事项时恢复反馈内容，并取消上一事项尚未完成的图片读取。
@@ -110,7 +113,7 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
     const note = history.current;
     if (!note) return;
     const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name, props.department));
-    // 当前分栏只显示已保存的反馈，上一版反馈通过复用入口读取。
+    // 当前分栏只显示已保存的反馈，历史稿内容通过复用入口读取。
     if (!element) {
       displayedFeedback.value = feedback;
       return;
@@ -130,6 +133,7 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
   }
 }, { immediate: true, flush: 'post' });
 
+/** 将反馈保存格式拆成编辑器可以展示的片段。 */
 function feedbackFragment(feedback: ReturnType<typeof unpackFeedback>, attachmentUrl: (name: string) => string) {
   const content = document.createElement('template');
   content.innerHTML = feedback.html;
@@ -165,6 +169,7 @@ async function editableFeedback(content: DocumentFragment, signal: AbortSignal) 
   return content;
 }
 
+/** 打开历史来源选择器并初始化本次复用状态。 */
 function openReuse() {
   const element = editor.value;
   if (!element || editorDisabled.value) return;
@@ -173,12 +178,14 @@ function openReuse() {
   reuseOpen.value = true;
 }
 
+/** 关闭反馈复用面板并清理目标。 */
 function closeReuse() {
   reuseRequest?.abort();
   reuseOpen.value = false;
   reuseApplying.value = false;
 }
 
+/** 将选中的历史反馈内容合并到当前草稿。 */
 async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
   const element = editor.value;
   if (!options.length || !element || editorDisabled.value || reuseApplying.value) return;
@@ -219,10 +226,12 @@ async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
     activeCell.value = undefined;
     capture();
     closeReuse();
+    reuseWarning?.close();
+    reuseWarning = ElMessage.warning({ message: '历史反馈已填入，尚未保存。请点击「保存」后生效。', duration: 5000, showClose: true });
     await nextTick();
     element.focus();
   } catch {
-    if (!controller.signal.aborted) reuseError.value = '上一版反馈或截图加载失败，请重试。';
+    if (!controller.signal.aborted) reuseError.value = '历史反馈或截图加载失败，请重试。';
   } finally {
     if (!controller.signal.aborted) reuseApplying.value = false;
   }
@@ -293,6 +302,7 @@ function rememberCaret() {
   }
 }
 
+/** 移除反馈草稿中指定的表格片段。 */
 function removeTablePart(part: 'row' | 'column') {
   const element = editor.value;
   const cell = activeCell.value;
@@ -560,15 +570,14 @@ function insertTable() {
       </div>
     </div>
     <div v-if="canEdit" class="feedback-actions">
-      <span v-if="draft" class="draft-status" role="status">待提交</span>
+      <span v-if="draft" class="draft-status" role="status">尚未保存，点击「保存」后生效</span>
       <el-button v-if="editing" size="small" plain type="primary" :disabled="editorDisabled"
-        @click="openReuse">复用上一版反馈</el-button>
+        @click="openReuse">复用历史反馈</el-button>
       <el-button v-if="!editing" size="small" :disabled="saving || loadingFeedback || loadFailed"
         @click="startEditing">编辑</el-button>
-      <el-button v-if="savePerHandler" type="primary" size="small"
+      <el-button type="primary" size="small"
         :disabled="saving || loadingFeedback || loadFailed || !baseRevision || (requiresDraftToSave && !draft)"
         @click="emit('save', baseRevision)">保存</el-button>
-      <slot v-else name="save-action" />
     </div>
     <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :original-title="originalTitle" :has-content="reuseHasContent"
       :applying="reuseApplying" :apply-error="reuseError" @close="closeReuse" @use="usePreviousFeedback" />
@@ -609,7 +618,7 @@ function insertTable() {
 .composer-editing:focus-within { border-color: #2563eb; box-shadow: 0 0 0 2px #dbeafe; }
 .feedback-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .feedback-actions .el-button { margin: 0; }
-.draft-status { display: inline-flex; align-items: center; min-height: 24px; color: #80520c; font-size: 13px; }
+.draft-status { margin-right: auto; padding: 5px 10px; border-radius: 5px; background: #fff4d9; color: #874409; font-size: 13px; font-weight: 600; }
 .tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px; background: #f8fafc; align-items: center; border-bottom: 1px solid #e3e9f2; }
 .tool { position: relative; background: #fff; color: #344054; border: 1px solid #d0d5dd; border-radius: 4px; padding: 4px 8px; font: inherit; cursor: pointer; }
 .tool input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }

@@ -4,10 +4,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
-import { ElMessage, ElMessageBox } from 'element-plus';
+import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
-import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
+import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
 import { isPptRecognitionMode, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes } from '../../api/pptAnomaly';
 import type { PptBatchSummary, PptVersion } from '../../types/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
@@ -47,8 +47,15 @@ const mode = ref<'new' | 'existing'>('new');
 const fixedBatch = ref(false);
 const batchId = ref<number>();
 const batchName = ref('');
-const materialTypes = ref<{ name: string }[]>([]);
+const materialTypes = ref<PptMaterialTypeOption[]>([]);
 const materialType = ref('');
+const notificationFields = computed(() => materialTypes.value.find(item => item.name === materialType.value)?.notificationFields);
+const cloudDocFeedback = ref(false);
+const newsUrl = ref('');
+const detailUrl = ref('');
+const contactImage = ref<File>();
+const contactImageInput = ref<HTMLInputElement>();
+const contactImageError = ref('');
 const versionName = ref<'初稿' | '终稿'>('初稿');
 const batchSearch = ref('');
 const materialTypeFilter = ref('');
@@ -56,11 +63,45 @@ const file = ref<File>();
 const previewPdf = ref<File>();
 const pptFileInput = ref<HTMLInputElement>();
 const previewPdfInput = ref<HTMLInputElement>();
+/** 读取本次选择的文件，并允许再次选择同一文件。 */
 function readSelectedFile(event: Event) {
   const input = event.target as HTMLInputElement;
   const selected = input.files?.[0];
   input.value = '';
   return selected;
+}
+
+/** 清空上传表单的通知附加信息和云文档反馈选项。 */
+function clearNotificationExtras() {
+  cloudDocFeedback.value = false;
+  newsUrl.value = '';
+  detailUrl.value = '';
+  clearContactImage();
+}
+
+/** 清空材料联系人图片、校验信息与文件控件状态。 */
+function clearContactImage() {
+  contactImage.value = undefined;
+  contactImageError.value = '';
+}
+
+// 切换批次或材料类型时清空附加信息，避免把上一种材料的通知选项带进新版本。
+watch([mode, batchId, materialType], clearNotificationExtras);
+
+/** 检查上传图片并更新联系人附件。 */
+function selectContactImage(event: Event) {
+  const selected = readSelectedFile(event);
+  if (!selected) return;
+  clearContactImage();
+  if (selected.size === 0) {
+    contactImageError.value = '材料联系人图片不能为空';
+    return;
+  }
+  if (selected.size > 512 * 1024) {
+    contactImageError.value = '材料联系人图片不能超过 512 KB';
+    return;
+  }
+  contactImage.value = selected;
 }
 const reviewTarget = ref<number>();
 const reviewError = ref('');
@@ -80,6 +121,7 @@ type ReviewRow = {
   originalTitle: string;
   title: string;
   section: string;
+  departmentRouted?: boolean;
   defaultRecognitionMode: PptRecognitionMode | '';
   recognitionMethod: RecognitionMethod;
   recognition?: PptImportRecognition | null;
@@ -95,6 +137,7 @@ const reviewPreviewLoading = ref(false);
 const reviewPreviewError = ref('');
 const reviewPreviewCache = new Map<number, string>();
 let reviewPreviewRequest: AbortController | undefined;
+/** 释放导入核对页的预览资源。 */
 function resetReviewPreviews() {
   reviewPreviewRequest?.abort();
   reviewPreviewRequest = undefined;
@@ -143,6 +186,7 @@ const reviewList = ref<HTMLUListElement>();
 const ownerChoices = ref(new Map<string, string>());
 const savedTitleHandlers = ref(new Map<string, string[]>());
 const handlerChoices = ref(new Map<string, string[]>());
+const handlerPickerPage = ref<number>();
 const handlerListOpen = ref(false);
 const handlerListTitle = ref('');
 const handlerListKey = computed(() => titleKey(handlerListTitle.value));
@@ -151,13 +195,20 @@ const handlerListDepartments = computed(() => new Map(reviewPeople.value.map(per
 const reuseHandlersOpen = ref(false);
 const reuseHandlerTitle = ref('');
 const reuseExistingIds = computed(() => new Set(titleHandlerIds(reuseHandlerTitle.value)));
+const reuseSourceHandlers = shallowRef(new Map<string, PptPerson[]>());
 const boardEditorOpen = ref(false);
 const editingRow = ref<ReviewRow>();
-const unassignedRows = computed(() => reviewRows.value.filter(row => !row.skip && !row.section));
-const assigningUnassigned = ref(false);
-const boardMode = ref<'existing' | 'board'>('existing');
-const existingBoard = ref('');
+const chapterMode = ref(false);
+const noBoardMode = ref(false);
+const titlePresetMode = computed(() => !chapterMode.value && !noBoardMode.value);
+const canCreateBoard = computed(() => titlePresetMode.value && canMaintainDefaults.value);
+const creatingBoard = ref(false);
 const boardName = ref('');
+const newBoards = ref(new Set<string>());
+const unassignedRows = computed(() => reviewRows.value.filter(row =>
+  !row.skip && !usesDepartmentAssignment(row) && !row.section));
+const assigningUnassigned = ref(false);
+const existingBoard = ref('');
 const boardContactIds = ref<string[]>([]);
 /** 每个选人控件独立管理请求，避免关闭另一个下拉框时清空正在搜索的结果。 */
 function createPersonSearch() {
@@ -194,36 +245,71 @@ const { options: matchingHandlers, loading: handlerLoading,
   failed: handlerSearchFailed, search: searchHandlers } = createPersonSearch();
 const { options: matchingEditorContacts, loading: editorContactLoading,
   failed: editorContactSearchFailed, search: searchEditorContacts } = createPersonSearch();
-const boardOptions = computed(() => [...new Set([
-  ...reviewSections.value, ...reviewRows.value.map(row => row.section).filter(Boolean),
-])]);
-const draftSection = computed(() => boardMode.value === 'existing' ? existingBoard.value : boardName.value.trim());
-const duplicateBoard = computed(() => boardMode.value === 'board' && boardOptions.value.includes(draftSection.value));
+const boardOptions = computed(() => [...reviewSections.value, ...newBoards.value]);
+const draftSection = computed(() => creatingBoard.value ? boardName.value.trim() : existingBoard.value);
+const duplicateBoard = computed(() => creatingBoard.value && boardOptions.value.includes(draftSection.value));
 const draftContact = computed(() => configuredContacts.value.get(draftSection.value)
   || (reviewRows.value.some(row => row !== editingRow.value && row.section === draftSection.value)
     ? ownerChoices.value.get(draftSection.value) : undefined));
-const canApplyBoard = computed(() => !!draftSection.value && !duplicateBoard.value
-  && (boardMode.value === 'board' || boardOptions.value.includes(draftSection.value))
-  && (!!draftContact.value || boardContactIds.value.length > 0));
-function boardContactId(section: string) {
-  return configuredContacts.value.get(section) || ownerChoices.value.get(section);
-}
+const canApplyBoard = computed(() => creatingBoard.value
+  ? canCreateBoard.value && !!draftSection.value && !duplicateBoard.value
+  : boardOptions.value.includes(draftSection.value));
 
+/** 生成比较导入标题与配置标题所用的匹配键。 */
 function titleKey(title: string) {
   const value = title.trim();
   return savedTitleHandlers.value.has(value) ? value : value.replace(titlePrefix, '').trim();
 }
 
+/** 读取当前标题在导入草稿中的经办人名单。 */
 function titleHandlerIds(title: string) {
   const key = titleKey(title);
   return [...new Set([...(savedTitleHandlers.value.get(key) ?? []), ...(handlerChoices.value.get(key) ?? [])])];
 }
 
+/** 汇总本次上传其他页面的最新名单，参数配置由弹窗独立加载。 */
+function openHandlerReuse(row: ReviewRow) {
+  if (busy.value || !usesTitleHandlers(row)) return;
+  const target = titleKey(row.title);
+  const people = new Map(reviewPeople.value.map(person => [person.userId, person]));
+  const sources = new Map<string, PptPerson[]>();
+  for (const page of reviewRows.value) {
+    // 多个原页可以匹配同一预设标题，只排除当前页，保留其他页供核对。
+    if (page.page === row.page || !usesTitleHandlers(page)) continue;
+    const key = titleKey(page.title);
+    const members = titleHandlerIds(page.title).map(id => people.get(id))
+      .filter((person): person is PptPerson => !!person);
+    if (!members.length) continue;
+    const original = page.originalTitle.trim() || page.title;
+    const shared = key === target ? ' · 共用当前名单' : '';
+    const matched = original.includes(key) ? '' : ` · 预设：${key}`;
+    sources.set(`P${page.page} · ${original}${matched}${shared}`, members);
+  }
+  reuseSourceHandlers.value = sources;
+  reuseHandlerTitle.value = target;
+  reuseHandlersOpen.value = true;
+}
+
+/** 按认证号追加经办人，沿用导入草稿，确认导入时统一保存。 */
+function addReusedHandlers(_sourceTitle: string, people: PptPerson[]) {
+  if (busy.value || !reuseHandlersOpen.value || !selectedReviewRow.value
+      || !usesTitleHandlers(selectedReviewRow.value) || selectedHandlerTitle.value !== reuseHandlerTitle.value) return;
+  const title = reuseHandlerTitle.value;
+  const additions = people.filter(person => !reuseExistingIds.value.has(person.userId));
+  reviewPeople.value = [...new Map([...reviewPeople.value, ...additions].map(person => [person.userId, person])).values()];
+  handlerChoices.value.set(title, [...new Set([
+    ...(handlerChoices.value.get(title) ?? []), ...additions.map(person => person.userId),
+  ])]);
+  reuseHandlersOpen.value = false;
+}
+
+/** 打开当前标题的经办人维护面板。 */
 function openHandlerList(title: string) {
   handlerListTitle.value = title;
   handlerListOpen.value = true;
 }
 
+/** 从导入草稿移除一个经办人。 */
 function removeDraftHandler(userId: string) {
   if (busy.value) return;
   const title = handlerListKey.value;
@@ -264,28 +350,7 @@ const handlerDropdownOptions: Partial<Options> = {
   ],
 };
 
-function openHandlerReuse(title: string) {
-  if (busy.value) return;
-  reuseHandlerTitle.value = titleKey(title);
-  reuseHandlersOpen.value = true;
-}
-
-function addReusedHandlers(_sourceTitle: string, people: PptPerson[]) {
-  const title = reuseHandlerTitle.value;
-  if (!title || busy.value) return;
-  const existing = reuseExistingIds.value;
-  const known = new Map(reviewPeople.value.map(person => [person.userId, person]));
-  const additions = new Set<string>();
-  for (const person of people) {
-    if (existing.has(person.userId)) continue;
-    additions.add(person.userId);
-    known.set(person.userId, person);
-  }
-  reviewPeople.value = [...known.values()];
-  handlerChoices.value.set(title, [...(handlerChoices.value.get(title) ?? []), ...additions]);
-  reuseHandlersOpen.value = false;
-}
-
+/** 组装经办人选择控件可用的候选项。 */
 function handlerOptions(ids: string[]) {
   const options = new Map(matchingHandlers.value.map(person => [person.userId, person]));
   for (const id of ids) {
@@ -295,24 +360,42 @@ function handlerOptions(ids: string[]) {
   return [...options.values()];
 }
 
+/** 根据导入页的识别和跳过状态生成显示值。 */
 function pageStatus(row: ReviewRow) {
   if (row.pendingRecognition?.has(row.title.trim())) return { key: 'pending', label: '待重新匹配规则' };
   if (row.skip) return { key: 'skipped', label: '已跳过' };
   if (!reviewRecognitionMode(row)) return { key: 'pending', label: '待确认扫描规则' };
+  if (usesDepartmentAssignment(row)) return { key: 'ready', label: '按部门分派' };
   if (!row.section) return { key: 'pending', label: '待分配板块' };
-  if (!boardContactId(row.section)) return { key: 'pending', label: '待补联系人' };
+  if (row.departmentRouted) return { key: 'ready', label: '按部门分派' };
+  if (usesTitleHandlers(row) && !titleHandlerIds(row.title).length) {
+    return { key: 'pending', label: '待分派经办人', optional: true };
+  }
   return { key: 'ready', label: '可识别' };
 }
 
+/** 无板块材料和已按部门分派的非章节页无需选择板块。 */
+function usesDepartmentAssignment(row: ReviewRow) {
+  return noBoardMode.value || (!chapterMode.value && row.departmentRouted === true);
+}
+
+/** 标题预设下，实际按标题分派且参与识别的页面可配置标题经办人。 */
+function usesTitleHandlers(row: ReviewRow) {
+  return titlePresetMode.value && !row.skip && !usesDepartmentAssignment(row) && !!titleKey(row.title);
+}
+
+/** 将识别方式转换为选择控件支持的值。 */
 function selectableRecognitionMode(mode: string): PptRecognitionMode | '' {
   return isPptRecognitionMode(mode) ? mode : mode === 'RULE_CONFLICT' ? '' : 'FULL';
 }
 
+/** 读取当前核对页采用的识别方式。 */
 function reviewRecognitionMode(row: ReviewRow) {
   return row.recognitionMethod === 'rules' && row.recognition
     ? selectableRecognitionMode(row.recognition.ruleMode) : row.defaultRecognitionMode;
 }
 
+/** 汇总列表中展示的页面识别设置。 */
 function reviewRecognitionSummary(row: ReviewRow) {
   if (row.pendingRecognition?.has(row.title.trim())) return '待重新匹配当前页';
   const mode = reviewRecognitionMode(row);
@@ -320,17 +403,21 @@ function reviewRecognitionSummary(row: ReviewRow) {
   return `${method} · ${mode ? pptRecognitionModes[mode] : '待确认范围'}`;
 }
 
+/** 更新核对页选用的页面识别规则来源。 */
 function setRecognitionMethod(row: ReviewRow, method: RecognitionMethod) {
   row.recognitionMethod = method;
   setReviewSkip(row, reviewRecognitionMode(row) === 'NO_SCAN');
 }
 
+/** 在变更页面标题后同步依赖标题的识别配置。 */
 function changeReviewTitle(row: ReviewRow, title: string) {
   if (row.title.trim() !== title.trim()) {
     const refreshed = row.refreshedRecognition?.get(title.trim());
     if (refreshed) {
       applyRefreshedRecognition(row, refreshed);
-    } else if (row.recognition) {
+    } else if (title.trim()) {
+      (row.pendingRecognition ??= new Set()).add(title.trim());
+    } else {
       row.recognition = undefined;
       row.recognitionMethod = 'default';
       row.defaultRecognitionMode = 'FULL';
@@ -340,13 +427,17 @@ function changeReviewTitle(row: ReviewRow, title: string) {
   row.title = title;
 }
 
+/** 应用导入预览返回的页面标题候选项。 */
 function selectTitleCandidate(row: ReviewRow, index: number) {
   const match = row.titleMatch;
   if (!match) return;
   const candidate = match.candidates[index];
   row.titleCandidateIndex = index;
   row.title = candidate?.title ?? match.originalTitle;
-  row.section = candidate?.section ?? '';
+  if (!chapterMode.value && !usesDepartmentAssignment(row)) {
+    const section = candidate?.section ?? '';
+    row.section = boardOptions.value.includes(section) ? section : '';
+  }
   const refreshed = row.refreshedRecognition?.get(row.title.trim());
   if (refreshed) {
     applyRefreshedRecognition(row, refreshed);
@@ -366,6 +457,7 @@ const recognitionLoading = ref(false);
 const recognitionError = ref('');
 const recognitionSaved = ref(false);
 
+/** 将重新加载的识别配置应用到当前核对页。 */
 function applyRefreshedRecognition(row: ReviewRow, result: PptImportRecognitionPreview) {
   const keepSkipped = row.skip && reviewRecognitionMode(row) !== 'NO_SCAN';
   row.recognition = result.recognition;
@@ -374,6 +466,7 @@ function applyRefreshedRecognition(row: ReviewRow, result: PptImportRecognitionP
   row.skip = keepSkipped || reviewRecognitionMode(row) === 'NO_SCAN';
 }
 
+/** 打开当前核对页的识别设置编辑器。 */
 function openRecognitionEditor(row: ReviewRow) {
   const title = row.title.trim();
   if (busy.value || !title || !canMaintainDefaults.value) return;
@@ -386,12 +479,14 @@ function openRecognitionEditor(row: ReviewRow) {
   if (!recognitionSaved.value) void loadRecognitionSettings();
 }
 
+/** 根据用户选择处理远端规则与当前草稿的冲突。 */
 function resolveRecognitionConflict(row: ReviewRow, mode: unknown) {
   if (typeof mode !== 'string' || !isPptRecognitionMode(mode)) return;
   row.defaultRecognitionMode = mode;
   setRecognitionMethod(row, 'default');
 }
 
+/** 载入核对页的识别及标题规则。 */
 async function loadRecognitionSettings() {
   const target = recognitionTarget.value;
   if (!target) return;
@@ -410,6 +505,7 @@ async function loadRecognitionSettings() {
   }
 }
 
+/** 重新获取指定页的最新识别规则。 */
 async function refreshPageRecognition(row: ReviewRow, title: string) {
   const result = await previewPptImportRecognition({
     file: reviewTarget.value ? undefined : file.value, versionId: reviewTarget.value,
@@ -417,9 +513,24 @@ async function refreshPageRecognition(row: ReviewRow, title: string) {
   });
   row.pendingRecognition?.delete(title);
   (row.refreshedRecognition ??= new Map()).set(title, result);
-  applyRefreshedRecognition(row, result);
+  // 用户可能已编辑为另一个标题，只把返回结果应用到仍匹配的草稿。
+  if (row.title.trim() === title) applyRefreshedRecognition(row, result);
 }
 
+/** 标题编辑结束后重新匹配识别方式。 */
+async function refreshEditedTitle(row: ReviewRow) {
+  const title = row.title.trim();
+  if (!row.pendingRecognition?.has(title)) return;
+  try {
+    await refreshPageRecognition(row, title);
+  } catch (cause) {
+    if (row.title.trim() === title) {
+      ElMessage.warning(pptSourceErrorMessage(cause, '标题识别方式匹配失败，请重新进入标题框后重试'));
+    }
+  }
+}
+
+/** 刷新引用同一标题的页面识别设置。 */
 async function refreshTitleRecognition(title: string) {
   const failures = new Map<string, number[]>();
   for (const row of reviewRows.value) {
@@ -436,6 +547,7 @@ async function refreshTitleRecognition(title: string) {
   return failures;
 }
 
+/** 校验识别编辑器后同步对应页面草稿。 */
 async function saveRecognitionSettings() {
   const target = recognitionTarget.value;
   if (!target || busy.value) return;
@@ -469,9 +581,9 @@ async function saveRecognitionSettings() {
 }
 
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
-const missingContactCount = computed(() => pendingRows.value.filter(row => row.section && !boardContactId(row.section)).length);
-const missingHandlerCount = computed(() => reviewRows.value.filter(row => !row.skip && titleKey(row.title) && !titleHandlerIds(row.title).length).length);
-const canConfirm = computed(() => reviewLoaded.value && !pendingRows.value.length);
+const missingHandlerCount = computed(() => reviewRows.value.filter(
+  row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
+const canConfirm = computed(() => reviewLoaded.value && pendingRows.value.every(row => pageStatus(row).optional));
 const reviewFilters = computed(() => {
   const skippedCount = reviewRows.value.filter(row => row.skip).length;
   return [
@@ -486,14 +598,17 @@ const visibleReviewRows = computed(() => {
   const term = reviewSearch.value.trim().toLowerCase();
   const pageNumber = /^(?:p\s*|第\s*)?(\d+)(?:\s*页)?$/i.exec(term);
   return reviewRows.value.filter(row => {
+    // 多选期间保留正在编辑的页面，避免选中第一人就切到下一页。
     const included = reviewFilter.value === 'untitled' ? !row.skip && !row.title.trim()
-      : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key;
+      : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key
+        || (reviewFilter.value === 'pending' && handlerPickerPage.value === row.page);
     return included && (!term || (pageNumber ? row.page === Number(pageNumber[1])
       : row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
         || row.originalTitle.toLowerCase().includes(term)));
   });
 });
 const selectedReviewRow = computed(() => visibleReviewRows.value.find(row => row.page === selectedPage.value));
+watch(selectedPage, () => { handlerPickerPage.value = undefined; });
 const selectedHandlerTitle = computed(() => titleKey(selectedReviewRow.value?.title ?? ''));
 const savedHandlersForReview = computed(() => savedTitleHandlers.value.get(selectedHandlerTitle.value) ?? []);
 const draftHandlersForReview = computed(() => handlerChoices.value.get(selectedHandlerTitle.value) ?? []);
@@ -543,18 +658,15 @@ watch([selectedPage, reviewList, reviewFilter, reviewSearch], () => {
   if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
 }, { flush: 'post' });
 
-/** 打开板块和联系人选择窗口，具备全局维护权限时可新建板块。 */
-function openBoardEditor(row: ReviewRow, assignUnassigned = false, createBoard = false) {
-  if (createBoard && !canMaintainDefaults.value) return;
+/** 选择已有板块，或在有全局维护权限时暂存一个新板块。 */
+function openBoardEditor(row: ReviewRow, assignUnassigned = false, create = false) {
+  if (create && (!canCreateBoard.value || row.skip || usesDepartmentAssignment(row))) return;
   editingRow.value = row;
   assigningUnassigned.value = assignUnassigned;
-  const title = row.title.replace(titlePrefix, '').trim();
-  const section = row.section || title;
-  const exists = boardOptions.value.includes(section);
-  boardMode.value = canMaintainDefaults.value && (createBoard || (row.section && !exists)) ? 'board' : 'existing';
-  existingBoard.value = exists ? section : '';
-  boardName.value = !createBoard && boardMode.value === 'board' ? row.section : '';
-  boardContactIds.value = createBoard ? [] : ownerChoices.value.get(section)?.split(',') ?? [];
+  creatingBoard.value = create;
+  boardName.value = '';
+  existingBoard.value = boardOptions.value.includes(row.section) ? row.section : '';
+  boardContactIds.value = create ? [] : ownerChoices.value.get(existingBoard.value)?.split(',') ?? [];
   void searchEditorContacts('');
   boardEditorOpen.value = true;
 }
@@ -565,10 +677,15 @@ function applyBoard() {
   if (!row || !canApplyBoard.value) return;
   const previousSection = row.section;
   const section = draftSection.value;
-  if (!draftContact.value) ownerChoices.value.set(section, boardContactIds.value.join(','));
+  if (creatingBoard.value) newBoards.value.add(section);
+  if (chapterMode.value && !draftContact.value) {
+    if (boardContactIds.value.length) ownerChoices.value.set(section, boardContactIds.value.join(','));
+    else ownerChoices.value.delete(section);
+  }
   const rows = assigningUnassigned.value ? unassignedRows.value : [row];
   for (const item of rows) item.section = section;
-  if (previousSection !== section && !reviewRows.value.some(item => item.section === previousSection)) {
+  if (previousSection !== section && !newBoards.value.has(previousSection)
+      && !reviewRows.value.some(item => item.section === previousSection)) {
     ownerChoices.value.delete(previousSection);
   }
   boardEditorOpen.value = false;
@@ -579,11 +696,13 @@ function boardContactName(userId: string) {
   return contactNames.value.get(userId) || reviewPeople.value.find(person => person.userId === userId)?.name || userId;
 }
 
+/** 组成板块联系人在核对页面的显示文字。 */
 function boardContactLabel(userId: string) {
   const name = boardContactName(userId);
   return name === userId ? userId : `${name}（${userId}）`;
 }
 
+/** 更新导入核对页选中的联系人。 */
 function selectReviewContacts(ids: string[]) {
   const row = selectedReviewRow.value;
   if (!row) return;
@@ -598,7 +717,7 @@ function boardContactNames(userIds: string) {
 
 const selectedBatch = computed(() => batches.value.find(batch => batch.id === batchId.value));
 /** 选择已有批次时，导入类型必须跟随批次保存的材料类型。 */
-watch([mode, batchId], () => {
+watch([mode, () => selectedBatch.value?.materialType], () => {
   if (mode.value === 'existing') {
     materialType.value = selectedBatch.value?.materialType || '';
   } else {
@@ -613,7 +732,8 @@ function matches(batch: PptBatchSummary, search: string) {
 const matchingBatches = computed(() => batches.value.filter(batch => matches(batch, batchSearch.value)));
 const visible = computed(() => batches.value.filter(batch => matches(batch, query.value)
   && (!materialTypeFilter.value || batch.materialType === materialTypeFilter.value)));
-const canSubmit = computed(() => !!file.value && !!materialType.value && (mode.value === 'new' ? !!batchName.value.trim() : batchId.value !== undefined));
+const canSubmit = computed(() => !!file.value && !contactImageError.value
+  && (mode.value === 'new' ? !!batchName.value.trim() && !!materialType.value : !!selectedBatch.value));
 const batchNameTaken = computed(() => mode.value === 'new' && !!batchName.value.trim()
   && batches.value.some(batch => batch.name.trim() === batchName.value.trim()));
 /** 将材料上传时间格式化为分钟精度，空时间显示占位符。 */
@@ -636,6 +756,7 @@ async function refresh() {
     loading.value = false;
   }
 }
+/** 读取可上传和筛选的材料类型。 */
 async function loadMaterialTypes() {
   materialTypes.value = await listPptMaterialTypes().catch(() => []);
 }
@@ -673,6 +794,7 @@ function openUpload(batch?: PptBatchSummary) {
   uploadError.value = '';
   file.value = undefined;
   previewPdf.value = undefined;
+  clearNotificationExtras();
   batchName.value = '';
   versionName.value = '初稿';
   batchSearch.value = '';
@@ -687,14 +809,20 @@ function openUpload(batch?: PptBatchSummary) {
 /** 加载解析预览并组合待确认的页面板块归属。 */
 async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
   reviewLoaded.value = false;
+  reuseHandlersOpen.value = false;
+  newBoards.value.clear();
   reviewError.value = '';
   try {
     const [review, people] = await Promise.all([load(), listPptPeople()]);
     const known = new Map(people.map(person => [person.userId, person]));
+    chapterMode.value = review.chapterMode;
+    noBoardMode.value = review.noBoardMode;
     const handlers = Object.entries(review.titleHandlers ?? {});
     for (const [, members] of handlers) {
       for (const person of members) {
-        known.set(person.userId, { userId: person.userId, name: person.name, department: person.depts.join('、') });
+        known.set(person.userId, {
+          userId: person.userId, name: person.name, department: person.depts.join('、'),
+        });
       }
     }
     reviewPeople.value = [...known.values()];
@@ -712,7 +840,9 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         page: page.page,
         originalTitle: titleMatch?.originalTitle ?? page.title ?? '',
         title: page.title ?? '',
-        section: page.section ?? '',
+        section: noBoardMode.value || ((!page.departmentRouted || chapterMode.value) && boardOptions.value.includes(page.section ?? ''))
+          ? page.section ?? '' : '',
+        departmentRouted: page.departmentRouted,
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
         recognitionMethod: useRules ? 'rules' : 'default',
         recognition,
@@ -745,23 +875,37 @@ async function confirmReview() {
   const selectedBatchId = batchId.value;
   busy.value = true;
   reviewError.value = '';
+  // 保存导入快照和跨稿反馈匹配共用一次遮罩，避免处理期间重复操作。
+  const recognitionMask = ElLoading.service({
+    lock: true, text: '正在识别中，请稍等…', background: 'rgba(255, 255, 255, 0.88)',
+  });
   try {
     const assignments: PptImportAssignment[] = reviewRows.value.map(row => {
-      const section = row.section.trim();
-      const owner = row.skip || configuredContacts.value.has(section) ? null : ownerChoices.value.get(section) || null;
-      // 页面归属随版本保存，新建板块和记住默认联系人需要全局维护权限。
-      return { page: row.page, title: row.title, recognitionMode: reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined),
+      const departmentAssignment = usesDepartmentAssignment(row);
+      const section = departmentAssignment ? '' : row.section.trim();
+      const owner = !chapterMode.value || row.skip || departmentAssignment || configuredContacts.value.has(section)
+        ? null : ownerChoices.value.get(section) || null;
+      // 页面归属随版本保存，只有具备全局维护权限时才维护默认联系人。
+      const recognitionMode = row.skip && departmentAssignment ? 'NO_SCAN' : reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined);
+      return { page: row.page, title: row.title, recognitionMode,
         useDefaultRecognition: row.recognition && row.recognitionMethod === 'default' ? true : undefined,
         refreshRecognition: reviewTarget.value && row.refreshedRecognition?.has(row.title.trim()) ? true : undefined,
         section, owner, rememberOwner: canMaintainDefaults.value && !!owner, skip: row.skip, remember: false,
-        handlers: row.skip ? undefined : titleHandlerIds(row.title),
-        createBoard: canMaintainDefaults.value && !row.skip && !reviewSections.value.includes(section) };
+        handlers: usesTitleHandlers(row) ? titleHandlerIds(row.title) : undefined,
+        createBoard: canCreateBoard.value && !row.skip && newBoards.value.has(section) ? true : undefined };
     });
     if (target) {
       await confirmPptImport(target, assignments);
     } else if (selectedFile && (mode.value === 'new' || selectedBatchId !== undefined)) {
       const batch = mode.value === 'new' ? { batchName: batchName.value.trim() } : { batchId: selectedBatchId! };
-      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value, materialType.value);
+      // 已有批次由服务端读取其材料类型，避免上传表单覆盖批次配置。
+      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
+        mode.value === 'new' ? materialType.value : undefined, {
+        cloudDocFeedback: notificationFields.value?.feedbackAddress && cloudDocFeedback.value,
+        newsUrl: notificationFields.value?.newsAddress ? newsUrl.value.trim() : undefined,
+        detailUrl: notificationFields.value?.detailAddress ? detailUrl.value.trim() : undefined,
+        contactImage: notificationFields.value?.materialContact ? contactImage.value : undefined,
+      });
     } else {
       return;
     }
@@ -772,6 +916,7 @@ async function confirmReview() {
     reviewError.value = cause instanceof Error && cause.message !== 'Failed to fetch'
       ? cause.message : '保存失败，请检查网络连接后再保存。';
   } finally {
+    recognitionMask.close();
     busy.value = false;
   }
 }
@@ -784,7 +929,8 @@ async function submit() {
   busy.value = true;
   uploadError.value = '';
   try {
-    await loadReview(() => previewPptImport(selectedFile, mode.value === 'existing' ? batchId.value : undefined, previewPdf.value, materialType.value));
+    await loadReview(() => previewPptImport(selectedFile, mode.value === 'existing' ? batchId.value : undefined,
+      previewPdf.value, mode.value === 'new' ? materialType.value : undefined));
     if (!reviewLoaded.value) uploadError.value = reviewError.value;
   } finally {
     busy.value = false;
@@ -792,9 +938,10 @@ async function submit() {
 }
 
 /** 打开已上传但尚未识别版本的导入确认窗口。 */
-async function openPendingVersion(id: number) {
+async function openPendingVersion(id: number, type: string | null) {
   if (busy.value) return;
   reviewTarget.value = id;
+  materialType.value = type ?? '';
   file.value = undefined;
   previewPdf.value = undefined;
   dialog.value = true;
@@ -816,6 +963,7 @@ async function download(version: PptVersion) {
   }
 }
 
+/** 显示批次删除确认并在成功后刷新列表。 */
 async function confirmDeleteBatch(batch: PptBatchSummary) {
   if (deletingBatchId.value !== undefined) return;
   deletingBatchId.value = batch.id;
@@ -882,7 +1030,7 @@ onMounted(async () => {
         <el-table-column label="操作" min-width="350">
           <template #default="{ row }">
             <el-button v-if="row.versionId && row.status !== 'ANALYZED'"
-              link type="primary" :disabled="busy" @click="openPendingVersion(row.versionId)">配置并识别</el-button>
+              link type="primary" :disabled="busy" @click="openPendingVersion(row.versionId, row.materialType)">配置并识别</el-button>
             <el-button v-if="row.versionId" link type="primary" @click="openHistory(row)">查看历史版本</el-button>
             <!-- 暂时隐藏批次列表中的调整经办人入口。
             <el-button v-if="row.versionId && row.status === 'ANALYZED'" link type="primary"
@@ -966,9 +1114,8 @@ onMounted(async () => {
             <el-radio-button value="existing" :disabled="!batches.length">加入已有批次</el-radio-button>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="材料类型" required>
-          <el-select v-model="materialType" filterable clearable
-            :disabled="mode === 'existing' && !!selectedBatch?.materialType" placeholder="选择材料类型">
+        <el-form-item v-if="mode === 'new'" label="材料类型" required>
+          <el-select v-model="materialType" filterable clearable placeholder="选择材料类型">
             <el-option v-for="item in materialTypes" :key="item.name" :label="item.name" :value="item.name" />
           </el-select>
         </el-form-item>
@@ -984,11 +1131,41 @@ onMounted(async () => {
           </el-select>
           <div v-if="selectedBatch?.fileName" class="last-upload">最近上传 {{ selectedBatch.fileName }} · {{ dateText(selectedBatch.uploadedAt) }}</div>
         </el-form-item>
+        <el-form-item v-if="mode === 'existing' && selectedBatch" label="材料类型">
+          <span>{{ selectedBatch.materialType || '历史默认' }}</span>
+        </el-form-item>
         <el-form-item label="稿件类型">
           <el-radio-group v-model="versionName" aria-label="稿件类型">
             <el-radio-button value="初稿">初稿</el-radio-button>
             <el-radio-button value="终稿">终稿</el-radio-button>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.feedbackAddress">
+          <el-checkbox v-model="cloudDocFeedback" class="cloud-feedback-option">
+            <span class="cloud-feedback-title">通过云文档反馈</span>
+            <span class="cloud-feedback-hint">勾选后，通知会附上收件部门已配置的云文档链接。</span>
+          </el-checkbox>
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.newsAddress" label="网讯地址（选填）">
+          <el-input v-model="newsUrl" maxlength="1024" placeholder="填写网讯地址" />
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.detailAddress" label="明细地址（选填）">
+          <el-input v-model="detailUrl" maxlength="1024" placeholder="填写明细地址" />
+        </el-form-item>
+        <el-form-item v-if="notificationFields?.materialContact" label="材料联系人（选填）" :error="contactImageError">
+          <div>
+            <input ref="contactImageInput" type="file" accept="image/png,image/jpeg" hidden :disabled="busy"
+              @change="selectContactImage" />
+            <div class="file-picker-row">
+              <button type="button" class="file-picker-button" aria-label="选择材料联系人图片"
+                :disabled="busy" @click="contactImageInput?.click()">选择图片</button>
+              <span v-if="contactImage" class="file-picker-name">{{ contactImage.name }}</span>
+              <el-button v-if="contactImage || contactImageError" link type="danger" @click="clearContactImage">
+                {{ contactImage ? '移除' : '清除' }}
+              </el-button>
+            </div>
+            <div class="file-hint">支持 PNG、JPEG，最大 512 KB 和 400 万像素。</div>
+          </div>
         </el-form-item>
         <el-form-item label="PPT 文件">
           <div class="file-picker" :class="{ 'has-file': file }">
@@ -1107,7 +1284,8 @@ onMounted(async () => {
                   <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
                     <el-input id="ppt-review-title" :model-value="selectedReviewRow.title" maxlength="512" placeholder="无标题，可留空"
-                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)" />
+                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)"
+                      @blur="refreshEditedTitle(selectedReviewRow)" />
                   </label>
                   <div class="review-field">
                     <div class="review-field-heading">
@@ -1127,18 +1305,23 @@ onMounted(async () => {
                       <el-option v-for="[value, label] in pptManualRecognitionOptions" :key="value" :label="label" :value="value" />
                     </el-select>
                   </div>
-                  <div class="review-field">
+                  <div v-if="!usesDepartmentAssignment(selectedReviewRow)" class="review-field">
                     <div class="review-field-heading">
                       <label id="ppt-review-board-label">所属板块</label>
-                      <el-button v-if="canMaintainDefaults" link type="primary" :disabled="busy || selectedReviewRow.skip"
+                      <el-button v-if="canCreateBoard && !selectedReviewRow.skip" link type="primary" :disabled="busy"
                         @click="openBoardEditor(selectedReviewRow, false, true)">新建板块</el-button>
                     </div>
                     <el-select v-model="selectedReviewRow.section" filterable placeholder="选择已有板块"
+                      no-data-text="请先在参数配置中维护板块"
                       aria-labelledby="ppt-review-board-label" :disabled="busy || selectedReviewRow.skip">
                       <el-option v-for="section in boardOptions" :key="section" :label="section" :value="section" />
                     </el-select>
                   </div>
-                  <div v-if="selectedReviewRow.section && !selectedReviewRow.skip" :key="selectedReviewRow.section"
+                  <p v-if="noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip" class="review-field-hint">
+                    所属板块：{{ selectedReviewRow.section }}
+                  </p>
+                  <div v-if="!noBoardMode && selectedReviewRow.section && !selectedReviewRow.skip
+                    && (chapterMode || selectedBoardContacts)" :key="selectedReviewRow.section"
                     class="review-field review-contact">
                     <label id="ppt-review-contact-label">板块联系人</label>
                     <PptBoardContactList v-if="selectedBoardContacts" :user-ids="selectedBoardContacts"
@@ -1156,14 +1339,14 @@ onMounted(async () => {
                           :label="boardContactLabel(person.userId)" :value="person.userId" />
                       </el-select>
                       <p v-if="selectedContactIds.length" class="review-field-hint" aria-live="polite">已选择 {{ selectedContactIds.length }} 位联系人</p>
-                      <small v-else>请至少选择一位板块联系人。</small>
+                      <small v-else>可补充板块联系人。</small>
                     </template>
                   </div>
-                  <div v-if="titleKey(selectedReviewRow.title) && !selectedReviewRow.skip" :key="`handlers-${titleKey(selectedReviewRow.title)}`"
+                  <div v-if="usesTitleHandlers(selectedReviewRow)" :key="`handlers-${selectedHandlerTitle}`"
                     class="review-field review-contact review-title-handlers">
                     <div class="review-field-heading">
                       <label id="ppt-review-handlers-label">标题经办人</label>
-                      <el-button link type="primary" :disabled="busy" @click="openHandlerReuse(selectedReviewRow.title)">
+                      <el-button link type="primary" :disabled="busy" @click="openHandlerReuse(selectedReviewRow)">
                         复用其他标题经办人
                       </el-button>
                     </div>
@@ -1181,7 +1364,7 @@ onMounted(async () => {
                       :disabled="busy" :remote-method="searchHandlers" :loading="handlerLoading"
                       :no-data-text="handlerSearchFailed ? '搜索失败，请重试' : '未找到经办人'"
                       @update:model-value="handlerChoices.set(selectedHandlerTitle, $event)"
-                      @visible-change="(open: boolean) => { if (!open) searchHandlers(''); }">
+                      @visible-change="(open: boolean) => { handlerPickerPage = open ? selectedPage : undefined; if (!open) searchHandlers(''); }">
                       <template #tag>
                         <div v-if="draftHandlersForReview.length" class="review-handler-selection">
                           <button type="button" class="review-handler-count review-handler-first" aria-haspopup="dialog"
@@ -1225,7 +1408,6 @@ onMounted(async () => {
         <div class="dialog-actions import-actions">
           <div v-if="reviewLoaded && pendingRows.length" class="review-blockers" role="status">
             <span v-if="unassignedRows.length">{{ unassignedRows.length }} 页待分配板块</span>
-            <span v-if="missingContactCount">{{ missingContactCount }} 页待补联系人</span>
             <span v-if="missingHandlerCount">{{ missingHandlerCount }} 页未配置经办人，可先导入</span>
           </div>
           <el-button v-if="!reviewTarget" :disabled="busy" @click="reviewLoaded = false">上一步</el-button>
@@ -1257,8 +1439,10 @@ onMounted(async () => {
         <p v-else class="review-handler-list-empty" role="status">暂无经办人</p>
       </div>
     </el-dialog>
-    <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :existing-ids="reuseExistingIds"
-      :saving="busy" note="将来源标题的经办人追加到当前标题，已有人员自动去重。名单随导入一起提交。"
+    <PptTitleHandlerReuseDialog v-model="reuseHandlersOpen" :title="reuseHandlerTitle" :material-type="materialType"
+      :source-handlers-by-title="reuseSourceHandlers"
+      :existing-ids="reuseExistingIds" :saving="busy"
+      :note="`可搜索本次上传的页面和「${materialType || '历史默认'}」参数配置中的标题。经办人自动去重，随导入一起保存。`"
       @apply="addReusedHandlers" />
     <el-dialog v-model="recognitionEditorOpen" title="配置识别方式" class="ppt-dialog" width="min(680px, 94vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">
@@ -1279,25 +1463,19 @@ onMounted(async () => {
         </el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="boardEditorOpen" :title="boardMode === 'board' ? '新建板块' : '分配板块'" class="ppt-dialog" width="min(480px, 92vw)"
+    <el-dialog v-model="boardEditorOpen" :title="creatingBoard ? '新建板块' : '分配板块'" class="ppt-dialog" width="min(480px, 92vw)"
       align-center append-to-body destroy-on-close :close-on-click-modal="false">
       <p class="board-editor-title">{{ assigningUnassigned ? '为未归属页面指定同一板块' : editingRow?.title || '无标题' }}</p>
       <el-form label-position="top" @submit.prevent="applyBoard">
-        <el-form-item label="板块归属">
-          <el-radio-group v-model="boardMode" @change="boardContactIds = []">
-            <el-radio-button value="existing">选择已有板块</el-radio-button>
-            <el-radio-button v-if="canMaintainDefaults" value="board">新建板块</el-radio-button>
-          </el-radio-group>
+        <el-form-item v-if="creatingBoard" label="板块名称" required :error="duplicateBoard ? '板块已存在，请选择已有板块' : ''">
+          <el-input v-model="boardName" maxlength="512" />
         </el-form-item>
-        <el-form-item v-if="boardMode === 'existing'" label="已有板块">
-          <el-select v-model="existingBoard" placeholder="选择板块" no-data-text="暂无已有板块" filterable @change="boardContactIds = []">
+        <el-form-item v-else label="已有板块">
+          <el-select v-model="existingBoard" placeholder="选择板块" no-data-text="请先在参数配置中维护板块" filterable @change="boardContactIds = []">
             <el-option v-for="section in boardOptions" :key="section" :value="section" :label="section" />
           </el-select>
         </el-form-item>
-        <el-form-item v-else label="新板块名称" :error="duplicateBoard ? '板块已存在，请选择已有板块' : undefined">
-          <el-input v-model="boardName" maxlength="512" placeholder="输入板块名称" />
-        </el-form-item>
-        <el-form-item v-if="draftSection && !duplicateBoard" label="板块联系人" required>
+        <el-form-item v-if="draftSection && (chapterMode || draftContact)" label="板块联系人">
           <PptBoardContactList v-if="draftContact" :user-ids="draftContact" :names="boardContactNames(draftContact)" />
           <el-select v-else v-model="boardContactIds" class="board-contact-picker" multiple
             :reserve-keyword="false"
@@ -1312,7 +1490,7 @@ onMounted(async () => {
               :label="boardContactLabel(person.userId)" :value="person.userId" />
           </el-select>
           <p v-if="!draftContact" class="board-contact-hint" aria-live="polite">
-            {{ boardContactIds.length ? `已选择 ${boardContactIds.length} 位联系人` : '至少选择一位联系人。' }}
+            {{ boardContactIds.length ? `已选择 ${boardContactIds.length} 位联系人` : '可补充板块联系人。' }}
           </p>
         </el-form-item>
         <div class="dialog-actions">
@@ -1517,6 +1695,33 @@ onMounted(async () => {
 .dialog-actions { justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e9eef6; }
 .dialog-actions :deep(.el-button) { min-height: 38px; margin-left: 0; border-radius: 8px; }
 .material-upload-form :deep(.el-form-item) { margin-bottom: 22px; }
+.cloud-feedback-option.el-checkbox {
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  min-height: 58px;
+  margin: 0;
+  padding: 10px 14px;
+  gap: 12px;
+  border: 1px solid #b5c9ed;
+  border-radius: 8px;
+  background: #f3f7ff;
+  white-space: normal;
+}
+.cloud-feedback-option:not(.is-disabled):hover,
+.cloud-feedback-option.is-checked {
+  border-color: #2855c4;
+  background: #e8f0ff;
+}
+.cloud-feedback-option:has(input:focus-visible) { outline: 2px solid #2855c4; outline-offset: 2px; }
+.cloud-feedback-option :deep(.el-checkbox__inner) { width: 18px; height: 18px; border-color: #7895c8; }
+.cloud-feedback-option :deep(.el-checkbox__input.is-checked .el-checkbox__inner) { border-color: #2855c4; background: #2855c4; }
+/* 沿用 Element Plus 的居中定位和选中动画，仅按 18px 方框放大对勾。 */
+.cloud-feedback-option :deep(.el-checkbox__inner::after) { width: 4px; height: 8px; border-width: 0 2px 2px 0; }
+.cloud-feedback-option :deep(.el-checkbox__label) { display: grid; gap: 3px; padding: 0; line-height: 1.4; }
+.cloud-feedback-title { color: #173b92; font-size: 15px; font-weight: 700; }
+.cloud-feedback-hint { color: #465b7c; font-size: 13px; }
+.cloud-feedback-option.is-disabled { opacity: .65; }
 .file-picker { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; padding: clamp(14px, 2.5vw, 22px); border: 1px dashed #a9bde2; border-radius: 10px; background: #f5f8ff; }
 .file-picker:focus-within, .file-picker.has-file { border-color: #2855c4; }
 .file-picker-body { flex: 1; min-width: 0; }

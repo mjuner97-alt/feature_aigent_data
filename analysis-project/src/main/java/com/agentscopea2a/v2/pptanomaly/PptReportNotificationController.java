@@ -129,6 +129,7 @@ public class PptReportNotificationController {
         service.saveReportRecipients(name, materialType, body.materialTypes(), to, cc);
     }
 
+    /** 删除选定的报告通知配置。 */
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@RequestParam String department, @RequestParam String materialType,

@@ -115,11 +115,10 @@ public class PptResultWordWriter {
         }
         var context = new Images(findingId, userId, files, new HashSet<>());
         var first = document.createParagraph();
-        text(first, "(").setColor(FEEDBACK_BLUE);
         var name = text(first, entry.label());
         name.setColor(FEEDBACK_BLUE);
         name.setBold(true);
-        text(first, "):").setColor(FEEDBACK_BLUE);
+        text(first, "：").setColor(FEEDBACK_BLUE);
         if (value.startsWith(HTML_PREFIX)) {
             var body = Jsoup.parseBodyFragment(value.substring(HTML_PREFIX.length())).body();
             body.select("script,style,iframe,object,svg").remove();
@@ -142,7 +141,11 @@ public class PptResultWordWriter {
         for (var node : nodes) {
             if (node instanceof Element element && element.tagName().equals("table")) {
                 if (element.selectFirst("tr") == null) continue;
-                if (first != null) first.setKeepNext(true);
+                if (first != null) {
+                    // 反馈以表格开头时，署名段落只有文字，POI 设置与下段同页前需要先初始化段落属性。
+                    if (!first.getCTP().isSetPPr()) first.getCTP().addNewPPr();
+                    first.setKeepNext(true);
+                }
                 first = null;
                 table(document, element, images);
                 inline = null;

@@ -1,20 +1,24 @@
 <script setup lang="ts">
+/** 按批次、版本及通知类型查询材料通知记录。 */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { useRoute, useRouter, type HistoryState } from 'vue-router';
 import { getPptSentMailPage, pptNotificationTypeLabels, type PptNotificationType, type PptSentMailPage } from '../../api/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
 
 const route = useRoute();
 const router = useRouter();
+const savedFilters = computed(() => route.path === '/ppt-anomaly/notifications'
+  ? router.options.history.state.pptNotificationFilters as HistoryState | undefined : undefined);
+/** 从路由参数中提取可用于筛选的数字 ID。 */
 function queryId(value: unknown) {
   if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return undefined;
   const id = Number(value);
   return Number.isSafeInteger(id) ? id : undefined;
 }
-const batchId = computed(() => queryId(route.query.batchId));
-const versionId = computed(() => batchId.value === undefined ? undefined : queryId(route.query.versionId));
+const batchId = computed(() => queryId(savedFilters.value?.batchId));
+const versionId = computed(() => batchId.value === undefined ? undefined : queryId(savedFilters.value?.versionId));
 const notificationType = computed(() => {
-  const value = route.query.notificationType;
+  const value = savedFilters.value?.notificationType;
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(pptNotificationTypeLabels, value)
     ? value as PptNotificationType : undefined;
 });
@@ -39,6 +43,7 @@ const filteredPeople = computed(() => {
 });
 let activeRequest: AbortController | undefined;
 
+/** 读取当前筛选条件下的列表数据。 */
 async function load(refreshFilters = false) {
   activeRequest?.abort();
   const request = new AbortController();
@@ -61,29 +66,38 @@ async function load(refreshFilters = false) {
   }
 }
 
+function replaceFilters(filters: HistoryState) {
+  return router.replace({ path: route.path, query: route.query, hash: route.hash, force: true,
+    state: { pptNotificationFilters: { ...savedFilters.value, ...filters } } });
+}
+
+/** 切换批次条件并重置依赖批次的版本筛选。 */
 function filterBatch(value: number | '' | undefined) {
-  void router.replace({ query: {
-    ...route.query, batchId: typeof value === 'number' ? String(value) : undefined, versionId: undefined,
-  } });
+  return replaceFilters({ batchId: typeof value === 'number' ? String(value) : undefined, versionId: undefined });
 }
 
+/** 按所选材料版本重新查询通知。 */
 function filterVersion(value: number | '' | undefined) {
-  void router.replace({ query: { ...route.query, versionId: typeof value === 'number' ? String(value) : undefined } });
+  return replaceFilters({ versionId: typeof value === 'number' ? String(value) : undefined });
 }
 
+/** 按通知类型更新通知记录筛选。 */
 function filterNotificationType(value: PptNotificationType | '' | undefined) {
-  void router.replace({ query: { ...route.query, notificationType: value || undefined } });
+  return replaceFilters({ notificationType: value || undefined });
 }
 
+/** 转换通知类型为可读标签。 */
 function notificationTypeLabel(type: PptNotificationType) {
   return pptNotificationTypeLabels[type] ?? pptNotificationTypeLabels.UNKNOWN;
 }
 
+/** 显示通知收件人的姓名或认证号。 */
 function recipientLabel(id: string) {
   const name = result.value?.names[id];
   return name && name !== id ? `${name}（${id}）` : id;
 }
 
+/** 展开被省略的收件人名单。 */
 function showRecipients(group: keyof typeof recipientGroups, ids: string[]) {
   fullListTitle.value = `${recipientGroups[group]}名单`;
   fullList.value = ids.map(id => ({ id, name: result.value?.names[id] || '—' }));

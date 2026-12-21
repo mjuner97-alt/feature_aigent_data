@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 维护指定标题的识别范围、识别方式与扫描规则。 */
 import { onMounted, ref } from 'vue';
 import { Plus } from '@element-plus/icons-vue';
 import { listPptTitleScanRules, pptManualRecognitionOptions, pptRecognitionModes as modes,
@@ -18,6 +19,7 @@ const rulesLoadError = ref('');
 const rulesValidationError = ref('');
 const originalRules = ref('[]');
 
+/** 将扫描规则编辑内容转换成保存格式。 */
 function serializeScanRules(): ScanRule[] {
   return scanRules.value.map(rule => ({
     ...rule,
@@ -25,6 +27,7 @@ function serializeScanRules(): ScanRule[] {
   }));
 }
 
+/** 增加一条可编辑的扫描规则。 */
 function addScanRule() {
   const names = new Set(scanRules.value.map(rule => rule.name));
   let number = 1;
@@ -33,6 +36,7 @@ function addScanRule() {
   scanRules.value.push({ name: ruleName(number), keywords: [''], mode: 'FULL' });
 }
 
+/** 读取标题作用域下可编辑的扫描规则。 */
 async function loadScanRules() {
   if (!props.originalTitle || rulesLoading.value || rulesReady.value) return;
   rulesLoading.value = true;
@@ -46,6 +50,7 @@ async function loadScanRules() {
   }
 }
 
+/** 检查扫描规则参数并返回对应的输入提示。 */
 function scanRuleError(rules: ScanRule[]) {
   const conditions = new Set<string>();
   for (const [index, rule] of rules.entries()) {
@@ -63,6 +68,7 @@ function scanRuleError(rules: ScanRule[]) {
   return '';
 }
 
+/** 根据标题与权限状态初始化规则编辑器。 */
 function initializeRules(result: ScanRule[]) {
   scanRules.value = result.map(rule => ({ ...rule, keywords: rule.keywords.split(/\r\n?|\n/) }));
   originalRules.value = JSON.stringify(serializeScanRules());
@@ -75,6 +81,7 @@ onMounted(() => {
   else void loadScanRules();
 });
 
+/** 生成经过校验、可用于提交的当前编辑内容。 */
 function prepareSave() {
   if (rulesLoading.value) return null;
   const rules = rulesReady.value ? (recognitionMethod.value === 'rules' ? serializeScanRules() : []) : undefined;

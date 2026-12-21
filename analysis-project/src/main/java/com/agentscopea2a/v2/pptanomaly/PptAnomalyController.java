@@ -91,12 +91,20 @@ public class PptAnomalyController {
     /** 当前版本的板块负责人分派请求。 */
     public record SectionAssignment(String section, String userId) {}
 
-    /** 按当前用户权限查询反馈任务、通知时间和反馈时间。 */
+    /**
+     * 按上传时间和用户权限查询反馈记录。
+     * @param userId 当前登录账号
+     * @param recentWeek 是否仅查询含今天在内的最近七天，省略时兼容原有全量查询
+     * @param mineOnly 是否只查询当前账号尚需反馈的事项
+     * @return 当前用户可见的反馈记录
+     */
     @GetMapping("/feedback-records")
     public List<PptAnomalyService.FeedbackRecord> feedbackRecords(
-            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId,
+            @RequestParam(defaultValue = "false") boolean recentWeek,
+            @RequestParam(defaultValue = "false") boolean mineOnly) {
         requireUser(userId);
-        return service.feedbackRecords(userId, canViewAllFeedback(userId));
+        return service.feedbackRecords(userId, canViewAllFeedback(userId), recentWeek, mineOnly);
     }
 
     /** 按反馈事项的可见范围读取原页标题。 */
@@ -199,14 +207,26 @@ public class PptAnomalyController {
                 history.current(), null, history.detailLinks(), history.baseRevision()) : history;
     }
 
-    @GetMapping("/findings/{findingId}/feedback-reuse")
-    public List<PptAnomalyService.FeedbackReuseOption> feedbackReuseOptions(@PathVariable long findingId,
+    /** 根据当前事项、标题关键词及登录用户权限返回可选历史版本及默认稿反馈。 */
+    @GetMapping("/findings/{findingId}/feedback-reuse/history")
+    public PptAnomalyService.FeedbackReuseHistory feedbackReuseHistory(@PathVariable long findingId,
             @RequestParam(required = false) String keyword,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.feedbackReuseOptions(findingId, keyword, userId);
+        return service.feedbackReuseHistory(findingId, keyword, userId);
     }
 
+    /** 根据当前事项、可选版本和标题关键词，返回登录用户可复用的同部门历史反馈。 */
+    @GetMapping("/findings/{findingId}/feedback-reuse")
+    public List<PptAnomalyService.FeedbackReuseOption> feedbackReuseOptions(@PathVariable long findingId,
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) Long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.feedbackReuseOptions(findingId, keyword, userId, versionId);
+    }
+
+    /** 校验复用权限后返回历史反馈预览。 */
     @GetMapping(value = "/findings/{findingId}/feedback-reuse/{sourceId}/preview", produces = MediaType.IMAGE_PNG_VALUE)
     public ResponseEntity<Resource> feedbackReusePreview(@PathVariable long findingId, @PathVariable long sourceId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -216,6 +236,7 @@ public class PptAnomalyController {
                 .body(service.feedbackReusePreview(findingId, sourceId, userId));
     }
 
+    /** 在复用权限范围内下载历史反馈附件。 */
     @GetMapping("/findings/{findingId}/feedback-reuse/{sourceId}/attachments/{name}")
     public ResponseEntity<Resource> feedbackReuseAttachment(@PathVariable long findingId, @PathVariable long sourceId,
             @PathVariable String name, @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -223,6 +244,7 @@ public class PptAnomalyController {
         return feedbackImage(service.feedbackReuseAttachment(findingId, sourceId, name, userId), name);
     }
 
+    /** 查询指定事项与反馈位置的历史修订。 */
     @GetMapping("/findings/{findingId}/feedback-edits")
     public List<PptAnomalyService.FeedbackEdit> feedbackEdits(@PathVariable long findingId,
             @RequestParam(required = false) String department,
@@ -282,6 +304,7 @@ public class PptAnomalyController {
     public record FindingAssignmentRequest(Long findingId, int page, String department, List<String> handlers,
             List<String> expectedHandlers) {}
 
+    /** 返回当前版本可分派的页面、部门和人员信息。 */
     @GetMapping("/versions/{versionId}/assignment-options")
     public PptAnomalyService.AssignmentOptions assignmentOptions(@PathVariable long versionId,
             @RequestParam(defaultValue = "false") boolean includeOriginalTitles,
@@ -295,30 +318,43 @@ public class PptAnomalyController {
         return service.assignmentOptions(versionId, includeOriginalTitles);
     }
 
+    /** 保存人工调整后的事项归属与经办人。 */
     @PutMapping("/versions/{versionId}/finding-assignment")
     public Map<String, String> adjustFinding(@PathVariable long versionId, @RequestBody FindingAssignmentRequest request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
         if (request.findingId() != null) requireProductDepartment(userId, people);
-        service.adjustAssignment(versionId, request.findingId(), request.page(), request.department(),
-                request.handlers(), request.expectedHandlers(), userId);
-        notifier.queueAssignmentNotices();
+        if (service.adjustAssignment(versionId, request.findingId(), request.page(), request.department(),
+                request.handlers(), request.expectedHandlers(), userId)) {
+            notifier.queueAssignmentNotices();
+        }
         return Map.of("status", "SAVED");
     }
 
     public record FindingHandlersRequest(String expectedDepartment, List<String> expectedHandlers, List<String> handlers) {}
 
+    @GetMapping("/versions/{versionId}/findings/{findingId}/board-handler-sources")
+    public Map<String, List<PptAnomalyService.BoardHandlerSourcePerson>> findingBoardHandlerSources(
+            @PathVariable long versionId, @PathVariable long findingId, @RequestParam String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.findingBoardHandlerSources(versionId, findingId, department, userId);
+    }
+
+    /** 仅更新事项经办人，并触发调整通知处理。 */
     @PutMapping("/versions/{versionId}/findings/{findingId}/handlers")
     public Map<String, String> adjustFindingHandlers(@PathVariable long versionId, @PathVariable long findingId,
             @RequestBody FindingHandlersRequest request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        service.adjustFindingHandlers(versionId, findingId, request.expectedDepartment(), request.expectedHandlers(),
-                request.handlers(), userId);
-        notifier.queueAssignmentNotices();
+        if (service.adjustFindingHandlers(versionId, findingId, request.expectedDepartment(), request.expectedHandlers(),
+                request.handlers(), userId)) {
+            notifier.queueAssignmentNotices();
+        }
         return Map.of("status", "SAVED");
     }
 
+    /** 执行事项删除并保留历史数据。 */
     @DeleteMapping("/versions/{versionId}/findings/{findingId}")
     public Map<String, String> deleteFinding(@PathVariable long versionId, @PathVariable long findingId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -351,7 +387,7 @@ public class PptAnomalyController {
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
             boolean departmentViewOnly, LocalDateTime notificationSentAt,
-            String viewerId, Map<Long, List<String>> completedHandlers) {}
+            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -364,6 +400,7 @@ public class PptAnomalyController {
         return feedbackDirectory(versionId, includeOriginalTitles, userId, recordOwner, scope);
     }
 
+    /** 读取当前账号可见的反馈目录和事项范围。 */
     private FeedbackDirectory feedbackDirectory(long versionId, boolean includeOriginalTitles,
                                                 String userId, String recordOwner, FeedbackScope scope) {
         var assigned = scope.assigned();
@@ -382,7 +419,8 @@ public class PptAnomalyController {
                 service.feedbackContacts(versionId, assigned, departmentFindings),
                 handlers, service.feedbackEditors(versionId, handlers),
                 service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
-                service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed);
+                service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed,
+                service.titleHandlerMaterialType(versionId));
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
@@ -390,6 +428,7 @@ public class PptAnomalyController {
                                  List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
                                  boolean departmentViewOnly) {}
 
+    /** 计算登录用户、共享部门链接和筛选条件共同允许的反馈范围。 */
     private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId,
                                         boolean allowDepartmentView) {
         requireUser(userId);
@@ -435,6 +474,7 @@ public class PptAnomalyController {
                 myPending, myAssigned, departmentViewOnly);
     }
 
+    /** 按所选可见范围导出分析 Word，并使用对应部门命名。 */
     @GetMapping("/versions/{versionId}/feedback-directory/word")
     public ResponseEntity<byte[]> exportFeedback(@PathVariable long versionId,
             @RequestParam(required = false) String recordOwner,
@@ -452,11 +492,18 @@ public class PptAnomalyController {
         var ids = items.stream().map(PptAnomalyModels.Finding::id).collect(Collectors.toSet());
         if (ids.isEmpty()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有可导出的反馈事项");
         var report = results.generateFeedbackDirectoryWord(versionId, ids, userId, directory.admin());
-        return PptResultController.wordResponse(report, writer, userId);
+        String departmentLabel = department;
+        // 无显式部门筛选时，只从已通过访问校验的导出事项提取文件名后缀。
+        if (departmentLabel == null || departmentLabel.isBlank()) {
+            var departments = items.stream().flatMap(item -> item.departments().stream()).distinct().toList();
+            departmentLabel = departments.size() == 1 ? departments.get(0) : "多部门";
+        }
+        return PptResultController.wordResponse(report, writer, userId, departmentLabel);
     }
 
     public record FeedbackNotification(List<String> to, List<String> cc) {}
 
+    /** 校验发信人与收件人后，发送带分析附件的手动通知。 */
     @PostMapping("/versions/{versionId}/feedback-directory/notify")
     public ResponseEntity<Void> notifyFeedback(@PathVariable long versionId, @RequestParam(required = false) String recordOwner,
             @RequestParam String department,
@@ -480,7 +527,7 @@ public class PptAnomalyController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "名单中有无法识别的人员");
         }
         try {
-            boolean originalAttached = notifier.sendManual(versionId, service.versionMailLabel(versionId), department, to, cc, userId);
+            boolean originalAttached = notifier.sendManual(versionId, department, to, cc, userId);
             return ResponseEntity.noContent().header("X-Ppt-Original-Attached", Boolean.toString(originalAttached)).build();
         } catch (ResponseStatusException failure) {
             throw failure;
@@ -491,6 +538,7 @@ public class PptAnomalyController {
         }
     }
 
+    /** 清理并去重收件人认证号，保留输入顺序。 */
     static List<String> recipientIds(List<String> ids) {
         if (ids == null) return List.of();
         return ids.stream().filter(Objects::nonNull).map(String::strip)
@@ -505,6 +553,7 @@ public class PptAnomalyController {
         return service.createBatch(body.get("name"), userId);
     }
 
+    /** 删除批次及其关联材料、事项和通知数据。 */
     @DeleteMapping("/batches/{batchId}")
     public Map<String, Boolean> deleteBatch(@PathVariable long batchId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -548,9 +597,13 @@ public class PptAnomalyController {
     @PostMapping(value = "/batches/{batchId}/versions", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public Version upload(@PathVariable long batchId, @RequestPart("file") MultipartFile file,
                           @RequestParam(required = false) String versionName,
+                          @RequestParam(required = false) String newsUrl,
+                          @RequestParam(required = false) String detailUrl,
+                          @RequestParam(defaultValue = "false") boolean cloudDocFeedback,
+                          @RequestPart(value = "contactImage", required = false) MultipartFile contactImage,
                           @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
-        return service.uploadVersion(batchId, file, versionName, userId);
+        return service.uploadVersion(batchId, file, versionName, userId, newsUrl, detailUrl, contactImage, cloudDocFeedback);
     }
 
     /** 按版本号倒序查询批次中的材料版本。 */
@@ -588,6 +641,7 @@ public class PptAnomalyController {
 
     public record CompleteFeedbackRequest(String baseRevision) {}
 
+    /** 按经办人及当前反馈权限确认完成事项反馈。 */
     @PutMapping("/findings/{findingId}/feedback-completion")
     public Map<String, String> completeFeedback(@PathVariable long findingId, @RequestBody CompleteFeedbackRequest request,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
@@ -621,14 +675,25 @@ public class PptAnomalyController {
         return Map.of("status", "SAVED", "findingStatus", findingStatus);
     }
 
-    /** 一次提交保存事项的各个反馈栏，可在同一事务内确认完成。 */
+    /** 保存指定事项的纯文本或表格反馈，可同时标记完成。 */
+    @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public PptAnomalyService.FeedbackSaveResult saveFindingFeedbackJson(@PathVariable long findingId,
+            @RequestBody byte[] submission,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.saveFindingFeedback(findingId, service.readFindingFeedbackSubmission(submission),
+                List.of(), userId, canViewAllFeedback(userId));
+    }
+
+    /** 保存指定事项的反馈及按栏位顺序提交的附件，可同时标记完成。 */
     @PutMapping(value = "/findings/{findingId}/feedback-save", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public PptAnomalyService.FeedbackSaveResult saveFindingFeedback(@PathVariable long findingId,
-            @RequestPart("submission") PptAnomalyModels.SaveFindingFeedbackRequest submission,
+            @RequestPart("submission") byte[] submission,
             @RequestPart(value = "attachments", required = false) List<MultipartFile> attachments,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireUser(userId);
-        return service.saveFindingFeedback(findingId, submission,
+        // 使用应用的 JSON 解析器处理上传字段，兼容已有客户端发送的 JSON 表单部件。
+        return service.saveFindingFeedback(findingId, service.readFindingFeedbackSubmission(submission),
                 attachments == null ? List.of() : attachments, userId, canViewAllFeedback(userId));
     }
 
@@ -642,6 +707,7 @@ public class PptAnomalyController {
                 || service.isSharedDepartmentFinding(findingId, department)), name);
     }
 
+    /** 校验反馈附件的版本、事项与访问权限后返回图片。 */
     private ResponseEntity<Resource> feedbackImage(Resource file, String name) {
         return ResponseEntity.ok()
                 .header(HttpHeaders.CACHE_CONTROL, "private, no-cache")
@@ -703,6 +769,7 @@ public class PptAnomalyController {
     /** 导入确认时按需生成高清原页，不保存版本或触发通知。 */
     @PostMapping(value = "/imports/preview-image", consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
             produces = MediaType.IMAGE_PNG_VALUE)
+    /** 渲染导入确认页需要显示的 PPT 预览图。 */
     public ResponseEntity<byte[]> previewImportImage(@RequestPart(value = "file", required = false) MultipartFile file,
             @RequestPart(value = "previewPdf", required = false) MultipartFile previewPdf,
             @RequestParam(value = "versionId", required = false) Long versionId,
@@ -731,6 +798,10 @@ public class PptAnomalyController {
             @RequestParam(required = false) String versionName,
             @RequestPart("file") MultipartFile file,
             @RequestPart(value = "previewPdf", required = false) MultipartFile previewPdf,
+            @RequestParam(required = false) String newsUrl,
+            @RequestParam(required = false) String detailUrl,
+            @RequestParam(defaultValue = "false") boolean cloudDocFeedback,
+            @RequestPart(value = "contactImage", required = false) MultipartFile contactImage,
             @RequestPart("assignments") List<PptAnomalyService.ImportAssignment> assignments,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
@@ -743,7 +814,7 @@ public class PptAnomalyController {
             // A selected type on a later version becomes the batch's current type.
             service.updateBatchMaterialType(batchId, materialType.strip());
         }
-        Version version = service.uploadVersion(batchId, file, versionName, userId);
+        Version version = service.uploadVersion(batchId, file, versionName, userId, newsUrl, detailUrl, contactImage, cloudDocFeedback);
         if (previewPdf != null) service.savePreviewPdf(version.id(), previewPdf, userId);
         service.confirmConfiguredImport(version.id(), userId, assignments);
         ruleEngine.analyze(version.id());

@@ -39,6 +39,7 @@ final class PptPdfPreview {
         }
     };
 
+    /** 校验 PDF 作为材料预览来源时的文件约束。 */
     byte[] validate(MultipartFile file, int expectedPages) {
         String name = file == null ? null : file.getOriginalFilename();
         if (file == null || file.isEmpty() || name == null || !name.toLowerCase(Locale.ROOT).endsWith(".pdf"))
@@ -59,6 +60,7 @@ final class PptPdfPreview {
         }
     }
 
+    /** 根据当前报告或预览范围渲染展示内容。 */
     BufferedImage render(byte[] bytes, int pageNo) throws IOException {
         try (var document = open(bytes)) {
             if (pageNo < 1 || pageNo > document.getNumberOfPages())
@@ -72,23 +74,27 @@ final class PptPdfPreview {
         }
     }
 
+    /** 将指定 PDF 页面转换为 PNG 预览。 */
     byte[] renderPng(byte[] bytes, int pageNo) throws IOException {
         var output = new ByteArrayOutputStream();
         if (!ImageIO.write(render(bytes, pageNo), "png", output)) throw new IOException("PNG encoder unavailable");
         return output.toByteArray();
     }
 
+    /** 计算指定版本的 PDF 预览源文件路径。 */
     Path pdfPath(Path originalPpt) {
         // 使用原件的随机文件名关联，避免版本事务回滚后复用版本号时读到旧 PDF。
         return originalPpt.resolveSibling(originalPpt.getFileName() + ".preview.pdf");
     }
 
+    /** 落库经校验的配置数据。 */
     void save(Path originalPpt, byte[] bytes) throws IOException {
         Path source = pdfPath(originalPpt);
         writeAtomic(source, bytes);
         cachedSources.remove(source);
     }
 
+    /** 读取与当前 PDF 源文件匹配的已缓存预览。 */
     Path cachedPreview(Path originalPpt, int pageNo) throws IOException {
         Path source = pdfPath(originalPpt);
         if (!Files.isRegularFile(source)) return null;
@@ -112,6 +118,7 @@ final class PptPdfPreview {
         return target;
     }
 
+    /** 计算指定 PDF 页面生成的预览图片路径。 */
     private Path previewPath(Path originalPpt, String hash, int pageNo) {
         return originalPpt.getParent().resolve("pdf-previews-v1").resolve(hash).resolve(pageNo + ".png");
     }
@@ -125,6 +132,7 @@ final class PptPdfPreview {
         }
     }
 
+    /** 打开当前版本上传的 PDF 预览文件。 */
     private static PDDocument open(byte[] bytes) throws IOException {
         PDDocument document = Loader.loadPDF(bytes);
         if (document.isEncrypted()) {
@@ -134,6 +142,7 @@ final class PptPdfPreview {
         return document;
     }
 
+    /** 先写临时文件再替换目标，避免读到不完整预览。 */
     private static void writeAtomic(Path target, byte[] bytes) throws IOException {
         Files.createDirectories(target.getParent());
         Path temp = Files.createTempFile(target.getParent(), "pdf-preview-", ".tmp");
@@ -145,6 +154,7 @@ final class PptPdfPreview {
         }
     }
 
+    /** 以客户端可识别的请求错误返回预览校验信息。 */
     private static ResponseStatusException badRequest(String reason) {
         return new ResponseStatusException(HttpStatus.BAD_REQUEST, reason);
     }

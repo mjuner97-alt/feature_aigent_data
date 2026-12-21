@@ -5,17 +5,18 @@ import org.springframework.web.util.HtmlUtils;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /** 首次通知及循环提醒共用的部门经办人分析进度表。 */
 final class PptFeedbackMailTable {
     private PptFeedbackMailTable() {}
 
+    /** 根据当前报告或预览范围渲染展示内容。 */
     static String render(List<PptAnomalyMapper.FindingRow> findings,
                          List<PptAnomalyMapper.ResultHandler> handlers, Map<String, String> names, boolean showPending) {
         var items = new LinkedHashMap<Long, PptAnomalyMapper.FindingRow>();
         findings.forEach(item -> items.putIfAbsent(item.id(), item));
-        var rows = new TreeMap<String, Map<Long, PptAnomalyMapper.FindingRow>>();
+        // 多事项可能有不同的人员顺序，部门汇总以首次出现为准。
+        var rows = new LinkedHashMap<String, Map<Long, PptAnomalyMapper.FindingRow>>();
         var assigned = new java.util.HashSet<Long>();
         for (var handler : handlers) {
             var item = items.get(handler.findingId());
@@ -35,10 +36,12 @@ final class PptFeedbackMailTable {
         return html.append("<p style=\"font-size:12px;color:#64748b\">按当前事项反馈状态统计。共同经办的事项分别计入各经办人，合计按事项去重；待分派事项单独列示。</p>").toString();
     }
 
+    /** 识别已完成反馈或分析的事项状态。 */
     static boolean isAnalyzed(String status) {
         return "CONFIRMED".equals(status) || "ADJUSTED".equals(status);
     }
 
+    /** 拼装邮件表格中的一条事项记录。 */
     private static String row(String name, List<PptAnomalyMapper.FindingRow> items, boolean total, boolean unassigned, boolean showPending) {
         long done = items.stream().filter(item -> isAnalyzed(item.status())).count();
         String cell = unassigned ? "<td style=\"color:#b91c1c\">" : "<td>";

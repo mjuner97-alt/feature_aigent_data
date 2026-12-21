@@ -78,7 +78,7 @@ public class FlowNodeClaimService {
         // execution must not depend on scheduler IP configuration availability.
         if (
             execution != null &&
-            execution.getTriggerType() == com.agentscopea2a.v2.skillManager.entity.FlowTriggerType.AUTO_METRIC &&
+            execution.effectiveTriggerType() == com.agentscopea2a.v2.skillManager.entity.FlowTriggerType.AUTO_METRIC &&
             !schedulerGuard.isAllowed()
         ) return false;
         // 兼容旧版本留下的矛盾状态：单节点重跑已入队，但流程仍停留在终态。
@@ -123,14 +123,14 @@ public class FlowNodeClaimService {
 
     /** 节点是否可被认领:状态允许 + 租约已释放/过期 + 重试退避时间已到;租约过期的 RUNNING 重认领还受尝试次数上限约束。 */
     private boolean runnable(SkillFlowNodeExecution node, LocalDateTime now) {
+        int attemptCount = node.getAttemptCount() == null ? 0 : node.getAttemptCount();
+        int maxAttempts = node.getMaxAttempts() == null || node.getMaxAttempts() == 0 ? 1 : node.getMaxAttempts();
         boolean eligibleStatus =
             node.getStatus() == FlowNodeExecutionStatus.QUEUED ||
             node.getStatus() == FlowNodeExecutionStatus.RETRY_WAIT ||
             (node.getStatus() == FlowNodeExecutionStatus.RUNNING &&
-                node.getAttemptCount() != null &&
-                node.getMaxAttempts() != null &&
-                node.getAttemptCount() < node.getMaxAttempts());
-        boolean leaseExpired = node.getLeaseExpiresAt() == null || node.getLeaseExpiresAt().isBefore(now);
+                attemptCount < maxAttempts);
+        boolean leaseExpired = node.getLeaseExpiresAt() == null || !node.getLeaseExpiresAt().isAfter(now);
         boolean retryDue = node.getNextRunAt() == null || !node.getNextRunAt().isAfter(now);
         return eligibleStatus && leaseExpired && retryDue;
     }

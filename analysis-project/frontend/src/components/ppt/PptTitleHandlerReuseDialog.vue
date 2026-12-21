@@ -1,65 +1,91 @@
 <script setup lang="ts">
+/** 选择可复用经办人的来源标题。 */
 import { computed, ref, watch } from 'vue';
-import type { Options } from '@popperjs/core';
 import { listPptTitleHandlerSources, listPptTitleHandlers, type PptPerson } from '../../api/pptAnomaly';
 
 const open = defineModel<boolean>({ required: true });
-const props = defineProps<{ title: string; materialType?: string; existingIds: ReadonlySet<string>; note: string; saving?: boolean; error?: string; noticeType?: 'warning' | 'error' }>();
+const props = defineProps<{
+  title: string;
+  materialType?: string;
+  sourceHandlersByTitle?: ReadonlyMap<string, PptPerson[]>;
+  existingIds: ReadonlySet<string>;
+  note: string;
+  saving?: boolean;
+  error?: string;
+  noticeType?: 'warning' | 'error';
+}>();
 const emit = defineEmits<{ apply: [sourceTitle: string, people: PptPerson[]]; select: [] }>();
-const sources = ref<string[]>([]);
+const presetTitles = ref<string[]>([]);
+const sources = computed(() => {
+  const pages = props.sourceHandlersByTitle;
+  return [
+    ...Array.from(pages?.keys() ?? [], name => ({ name, label: `本次上传 · ${name}`, local: true })),
+    ...presetTitles.value.map(name => ({ name, label: pages ? `参数配置 · ${name}` : name, local: false })),
+  ];
+});
+const sourceWarning = ref('');
+const keyword = ref('');
+function searchSources(value: string) {
+  keyword.value = value;
+}
+function normalizeTitle(value: string) {
+  return value.normalize('NFKC').toLowerCase().replace(/[\s·、，,。:：()（）_—-]+/g, '');
+}
+const visibleSources = computed(() => {
+  const terms = keyword.value.trim().split(/\s+/).map(normalizeTitle).filter(Boolean);
+  if (!terms.length) return sources.value;
+  return sources.value.filter(source => {
+    const title = normalizeTitle(source.label);
+    return terms.every(term => title.includes(term));
+  });
+});
 const sourceTitle = ref('');
+const selectedSource = computed(() => sources.value.find(source => source.label === sourceTitle.value));
 const sourceHandlers = ref<PptPerson[]>([]);
 const loadingSources = ref(false);
 const loadingHandlers = ref(false);
 const loadError = ref('');
-const sourceDropdownOffset = 6;
-const sourceDropdownOptions: Partial<Options> = {
-  modifiers: [{
-    name: 'fitSourceDropdown',
-    enabled: true,
-    phase: 'beforeWrite',
-    fn({ state }) {
-      const bottom = state.elements.reference.getBoundingClientRect().bottom;
-      const availableHeight = document.documentElement.clientHeight - bottom - sourceDropdownOffset - 10;
-      Object.assign(state.styles.popper, {
-        '--source-dropdown-height': `${Math.max(0, Math.floor(availableHeight))}px`,
-      });
-    },
-  }],
-};
 const newHandlers = computed(() => [...new Map(sourceHandlers.value
   .filter(person => !props.existingIds.has(person.userId))
   .map(person => [person.userId, person])).values()]);
 
-watch([open, () => props.title, () => props.materialType], async ([active, target], _, onCleanup) => {
+watch([open, () => props.title, () => props.materialType, () => props.sourceHandlersByTitle], async ([active, target, materialType, importedHandlers], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
-  sources.value = [];
+  presetTitles.value = [];
+  sourceWarning.value = '';
+  keyword.value = '';
   sourceTitle.value = '';
   loadError.value = '';
-  // 新增标题尚未有目标名称，也允许先选择来源标题并把人员带回创建表单。
   loadingSources.value = active;
-  if (!loadingSources.value) return;
+  if (!active) return;
   try {
-    const names = await listPptTitleHandlerSources(props.materialType);
-    if (current) sources.value = names.filter(name => name !== target);
+    const names = await listPptTitleHandlerSources(materialType);
+    // 上传草稿与参数配置是独立名单，同名预设也可能刚补充了经办人。
+    if (current) presetTitles.value = importedHandlers ? names : names.filter(name => name !== target);
   } catch {
-    if (current) loadError.value = '来源标题加载失败，请重新打开重试。';
+    if (!current) return;
+    if (importedHandlers) sourceWarning.value = '参数配置加载失败，当前仅显示本次上传的页面。请重新打开重试。';
+    else loadError.value = '来源标题加载失败，请重新打开重试。';
   } finally {
     if (current) loadingSources.value = false;
   }
 });
 
-watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
+watch([open, selectedSource, () => props.materialType], async ([active, source, materialType], _, onCleanup) => {
   let current = true;
   onCleanup(() => { current = false; });
   sourceHandlers.value = [];
-  loadingHandlers.value = active && !!name;
-  if (!loadingHandlers.value) return;
+  loadingHandlers.value = active && !!source && !source.local;
+  if (!active || !source) return;
   loadError.value = '';
   emit('select');
+  if (source.local) {
+    sourceHandlers.value = props.sourceHandlersByTitle?.get(source.name) ?? [];
+    return;
+  }
   try {
-    const people = await listPptTitleHandlers(name, props.materialType);
+    const people = await listPptTitleHandlers(source.name, materialType);
     if (current) sourceHandlers.value = people;
   } catch {
     if (current) loadError.value = '来源经办人加载失败，请重新选择标题。';
@@ -77,13 +103,15 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
       <p class="reuse-note">{{ note }}</p>
       <div class="reuse-source">
         <label for="handler-source-title">来源标题</label>
-        <el-select id="handler-source-title" v-model="sourceTitle" filterable placeholder="搜索并选择来源标题"
-          placement="bottom-start" :fallback-placements="[]" :offset="sourceDropdownOffset"
-          popper-class="ppt-title-handler-source-dropdown" :popper-options="sourceDropdownOptions"
-          :disabled="saving || loadingSources" :loading="loadingSources" no-data-text="暂无其他已配置经办人的标题">
-          <el-option v-for="name in sources" :key="name" :label="name" :value="name" />
+        <el-select id="handler-source-title" v-model="sourceTitle" filterable clearable placeholder="输入标题关键词，多个词用空格分隔"
+          :filter-method="searchSources" @visible-change="(visible: boolean) => { if (!visible) searchSources(''); }" @clear="searchSources('')"
+          placement="bottom-start" :fallback-placements="['top-start', 'bottom-end', 'top-end']"
+          popper-class="ppt-title-handler-source-dropdown" no-match-text="没有匹配的来源标题"
+          :disabled="saving" :loading="loadingSources" :no-data-text="keyword ? '没有匹配的来源标题' : '当前材料类型暂无其他已配置经办人的标题'">
+          <el-option v-for="source in visibleSources" :key="source.label" :label="source.label" :value="source.label" :title="source.label" />
         </el-select>
       </div>
+      <el-alert v-if="sourceWarning" :title="sourceWarning" type="warning" :closable="false" />
       <el-alert v-if="loadError || error" :title="loadError || error" :type="noticeType ?? 'error'" :closable="false" />
       <section v-if="sourceTitle && !loadError" class="reuse-preview" aria-labelledby="handler-preview-title">
         <h3 id="handler-preview-title">经办人预览</h3>
@@ -105,7 +133,7 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
     <template #footer>
       <el-button :disabled="saving" @click="open = false">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="loadingHandlers || !newHandlers.length"
-        @click="emit('apply', sourceTitle, newHandlers)">
+        @click="selectedSource && emit('apply', selectedSource.name, newHandlers)">
         {{ newHandlers.length ? `追加 ${newHandlers.length} 位经办人` : '追加经办人' }}
       </el-button>
     </template>
@@ -119,7 +147,7 @@ watch([open, sourceTitle], async ([active, name], _, onCleanup) => {
 .reuse-source label { color: #243b5d; font-weight: 600; }
 .reuse-source :deep(.el-select__wrapper) { min-height: 40px; }
 :global(.ppt-title-handler-source-dropdown .el-select-dropdown__wrap) {
-  max-height: min(12rem, var(--source-dropdown-height, 12rem));
+  max-height: min(12rem, 35dvh);
 }
 .reuse-preview { min-width: 0; }
 .reuse-preview h3 { margin: 0 0 10px; color: #243b5d; font-size: 14px; font-weight: 600; }

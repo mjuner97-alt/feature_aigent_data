@@ -1,6 +1,7 @@
 package com.agentscopea2a.v2.registry.service;
 
 import com.agentscopea2a.entity.ScriptRegistryEntry;
+import com.agentscopea2a.v2.hooks.ScriptExecOutputExtractor;
 import com.agentscopea2a.mapper.gauss.ScriptRegistryMapper;
 import com.agentscopea2a.v2.tools.ScriptExecTool;
 import com.agentscopea2a.v2.skillManager.service.ScriptParamRuleService;
@@ -130,12 +131,13 @@ public class ScriptDebugService implements AutoCloseable {
             if (state.isTerminal()) return;
             String stdout = output == null ? "" : output;
             state.stdout = stdout;
-            java.util.regex.Matcher exit = java.util.regex.Pattern.compile("\\bexit=(-?\\d+)").matcher(stdout);
-            if (exit.find() && Integer.parseInt(exit.group(1)) != 0) {
+            // 与长任务一致，只有无执行头时才从错误提示识别启动失败。
+            Integer exit = ScriptExecOutputExtractor.exitCode(stdout);
+            if (exit != null && exit != 0) {
                 state.status = stdout.contains("超时") ? "TIMEOUT" : "FAILED";
-                state.exitCode = Integer.parseInt(exit.group(1));
+                state.exitCode = exit;
                 state.stderr = stdout;
-            } else if (stdout.contains("拒绝执行") || stdout.contains("启动失败")) {
+            } else if (exit == null && ScriptExecOutputExtractor.isLaunchFailure(stdout)) {
                 state.status = "FAILED";
                 state.exitCode = 1;
                 state.stderr = stdout;

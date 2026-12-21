@@ -40,21 +40,19 @@ public class PptResultController {
     public ResponseEntity<byte[]> word(@PathVariable long batchId, @RequestParam long versionId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         PptAnomalyController.requireProductDepartment(userId, people);
-        return wordResponse(results.generate(batchId, versionId), writer, userId);
+        return wordResponse(results.generate(batchId, versionId), writer, userId, "全部部门");
     }
 
-    static ResponseEntity<byte[]> wordResponse(PptResultService.Report result, PptResultWordWriter writer, String userId) {
+    /** 构建带统一文件名和禁止缓存标头的 Word 下载响应。 */
+    static ResponseEntity<byte[]> wordResponse(PptResultService.Report result, PptResultWordWriter writer, String userId,
+                                               String department) {
         byte[] bytes = writer.write(result, userId);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                        .filename(wordFileName(result), StandardCharsets.UTF_8).build().toString())
+                        .filename(PptAnalysisNaming.wordFileName(result, department), StandardCharsets.UTF_8).build().toString())
                 .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
                 .body(bytes);
     }
 
-    static String wordFileName(PptResultService.Report result) {
-        return result.batchName().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_")
-                + "_v" + result.versionNo() + "_反馈汇总.docx";
-    }
 }

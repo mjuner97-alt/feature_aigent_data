@@ -5,6 +5,7 @@ import type { PptFinding } from '../../types/pptAnomaly';
 import { feedbackPageTitle } from './feedbackPageTitle';
 
 const props = defineProps<{ pages: PptFinding[]; originalTitles?: Record<number, string>; selectedId?: number }>();
+/** 选择侧栏目录使用的页面标题。 */
 function pageTitle(page: PptFinding) {
   return feedbackPageTitle(props.originalTitles?.[page.pageNo], page.title);
 }
