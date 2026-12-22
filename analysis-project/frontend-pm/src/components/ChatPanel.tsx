@@ -24,8 +24,11 @@ import ToolCallBlock from './ToolCallBlock';
 import ActivityFeed from './ActivityFeed';
 import Markdown from './Markdown';
 import IFormDialog from './IFormDialog';
+import QFormDialog from './QFormDialog';
 import { listEnabled } from '../api/iform';
+import { listModulesEnabled } from '../api/qform';
 import type { IformFormConfig } from '../types/iform';
+import type { QFormModuleConfig, QFormScriptPayload } from '../types/qform';
 
 type Role = 'user' | 'assistant' | 'system';
 
@@ -225,6 +228,19 @@ export default function ChatPanel({
     return () => { stale = true; };
   }, []);
 
+  // 问数表单入口 (问数方案 §8.2, 12/22 pm 端接入): 与分析表单同行, qform.enabled=false 静默降级。
+  const [qformModules, setQformModules] = useState<QFormModuleConfig[]>([]);
+  const [qformMenuOpen, setQformMenuOpen] = useState(false);
+  const [qformDialogModuleKey, setQformDialogModuleKey] = useState('');
+  const [qformDialogOpen, setQformDialogOpen] = useState(false);
+  useEffect(() => {
+    let stale = false;
+    listModulesEnabled()
+      .then(list => { if (!stale) setQformModules(list); })
+      .catch(() => { if (!stale) setQformModules([]); });
+    return () => { stale = true; };
+  }, []);
+
   // Expose interrupt handle to parent
   useEffect(() => {
     if (!registerInterruptHandle) return;
@@ -243,7 +259,7 @@ export default function ChatPanel({
     await sendMessage(text);
   }
 
-  async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }) {
+  async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }, qformScripts?: QFormScriptPayload[]) {
     // Resolve conversationId: use existing, or mint a fresh one for the first send
     let convId = conversationId;
     if (!convId) {
@@ -283,6 +299,8 @@ export default function ChatPanel({
       conversationId: convId,
       user_id: userId,
       ...(iform ? { scriptId: iform.scriptId, iformParams: iform.params } : {}),
+      // qform 问数弹窗多脚本直执行载荷 (问数方案 §7.2 拍板⑤, 12/22 pm 端接入)
+      ...(qformScripts && qformScripts.length > 0 ? { scripts: qformScripts } : {}),
     };
 
     // Stalled-stream watchdog: if no SSE event arrives for 90s, assume the
@@ -630,11 +648,18 @@ export default function ChatPanel({
         </div>
       </div>
       <div style={S.composer}>
-        {iforms.length > 0 && (
+        {(iforms.length > 0 || qformModules.length > 0) && (
           <div style={S.iformRow}>
-            <button style={S.iformBtn} onClick={() => setIformMenuOpen(v => !v)}>
-              分析表单 ▾
-            </button>
+            {iforms.length > 0 && (
+              <button style={S.iformBtn} onClick={() => { setIformMenuOpen(v => !v); setQformMenuOpen(false); }}>
+                分析表单 ▾
+              </button>
+            )}
+            {qformModules.length > 0 && (
+              <button style={S.iformBtn} onClick={() => { setQformMenuOpen(v => !v); setIformMenuOpen(false); }}>
+                问数表单 ▾
+              </button>
+            )}
             {iformMenuOpen && (
               <div style={S.iformMenu}>
                 {iforms.map(cfg => (
@@ -648,6 +673,23 @@ export default function ChatPanel({
                     }}
                   >
                     {cfg.title}
+                  </button>
+                ))}
+              </div>
+            )}
+            {qformMenuOpen && (
+              <div style={S.iformMenu}>
+                {qformModules.map(mod => (
+                  <button
+                    key={mod.moduleKey}
+                    style={S.iformMenuItem}
+                    onClick={() => {
+                      setQformMenuOpen(false);
+                      setQformDialogModuleKey(mod.moduleKey);
+                      setQformDialogOpen(true);
+                    }}
+                  >
+                    {mod.title}
                   </button>
                 ))}
               </div>
@@ -680,6 +722,16 @@ export default function ChatPanel({
             setIformDialogOpen(false);
             setIformMenuOpen(false);
             void sendMessage(summary, { scriptId: sid, params });
+          }}
+        />
+        <QFormDialog
+          moduleKey={qformDialogModuleKey}
+          open={qformDialogOpen}
+          onClose={() => setQformDialogOpen(false)}
+          onSendToChat={(scripts, summary) => {
+            setQformDialogOpen(false);
+            setQformMenuOpen(false);
+            void sendMessage(summary, undefined, scripts);
           }}
         />
       </div>
