@@ -363,6 +363,19 @@
                  THEN trim(CAST(${finding}.auto_departments AS JSON) -&gt;&gt; 0)
         END
     </sql>
+    <!-- 生成手动催办文案所需的个人待反馈数量，兼容只有识别部门的历史事项。 -->
+    <select id="pendingFeedbackCounts" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$PendingCount">
+        SELECT COALESCE(NULLIF(<include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>, ''), '未分配部门') AS department,
+               r.user_id AS recipient, COUNT(DISTINCT f.id) AS pending
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_material_version v ON v.id=f.version_id AND v.status='ANALYZED'
+        JOIN digital_qa_ppt_finding_recipient r ON r.finding_id=f.id
+        WHERE f.version_id=#{versionId} AND f.status='PENDING_FEEDBACK'
+          <!-- 多人共同负责时，事项仍待反馈，但已完成的账号无需催办。 -->
+          AND <include refid="handlerFeedbackPending"><property name="handler" value="r.user_id"/></include>
+        GROUP BY 1, r.user_id
+        ORDER BY 1, pending DESC, r.user_id
+    </select>
     <!-- 历史人工补建有时只保留了初始分派记录。 -->
     <sql id="manualFindingCreation">
         EXISTS (SELECT 1 FROM digital_qa_ppt_assignment_change c
@@ -375,8 +388,10 @@
                    SELECT 1 FROM digital_qa_ppt_material_version prior
                    WHERE prior.batch_id=v.batch_id AND prior.version_name=v.version_name
                      AND prior.version_no &lt; v.version_no
-               ) AS has_earlier_same_stage
-        FROM digital_qa_ppt_material_version v WHERE v.id=#{versionId}
+               ) AS has_earlier_same_stage, b.archived
+        FROM digital_qa_ppt_material_version v
+        JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        WHERE v.id=#{versionId}
     </select>
 
     <!-- 提供首次分析通知的事项、经办人和材料范围。 -->
@@ -547,7 +562,10 @@
     <insert id="enqueueCompletionReport">
         INSERT INTO digital_qa_ppt_mail_record(version_id,department,subject,body,sent_by,status,notification_type)
         SELECT #{versionId},#{department},'例会材料完成报告','报告待生成','SYSTEM_REPORT','PENDING_REPORT','COMPLETION_REPORT'
-        WHERE NOT EXISTS (
+        <!-- 与反馈事务共用版本锁，归档期间完成的反馈不进入待发队列。 -->
+        FROM digital_qa_ppt_material_version v
+        JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        WHERE v.id=#{versionId} AND b.archived=FALSE AND NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
             WHERE version_id=#{versionId} AND department=#{department} AND sent_by='SYSTEM_REPORT'
         )
@@ -732,7 +750,7 @@
     </select>
     <!-- 汇总各批次最新版本、文件名称及识别状态。 -->
     <select id="batchSummaries" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$BatchSummary">
-        SELECT b.id, b.name, b.material_type, v.id AS version_id, v.version_no, v.version_name, v.file_name, v.status, v.uploaded_at, summary.file_names, v.uploaded_by
+        SELECT b.id, b.name, b.material_type, v.id AS version_id, v.version_no, v.version_name, v.file_name, v.status, v.uploaded_at, summary.file_names, v.uploaded_by, b.archived
         FROM digital_qa_ppt_material_batch b
         LEFT JOIN (
             SELECT batch_id, MAX(version_no) AS latest, string_agg(file_name, chr(10)) AS file_names
@@ -855,6 +873,8 @@
         JOIN digital_qa_ppt_department_settings d ON d.material_type_id=t.id AND d.department=#{department}
         WHERE v.id=#{versionId} AND COALESCE(t.notification_enabled,TRUE)=TRUE
           AND (t.notification_fields &amp; 16) = 16
+          <!-- 入队和发送前共用此查询，关闭后也能拦截待发邮件。 -->
+          AND d.supervisor_notification = TRUE
     </select>
 
     <!-- 查询材料批次列表。 -->
@@ -870,6 +890,18 @@
     <select id="lockBatch" resultType="long">
         SELECT id FROM digital_qa_ppt_material_batch WHERE id=#{id} FOR UPDATE
     </select>
+
+    <!-- 批次归档状态适用于所有版本，不改变各版本的识别状态。 -->
+    <update id="setBatchArchived">
+        UPDATE digital_qa_ppt_material_batch SET archived=#{archived} WHERE id=#{id}
+    </update>
+    <!-- 归档时撤销待发完成邮件，避免取消归档后定时任务补发。 -->
+    <delete id="cancelBatchCompletionReports">
+        DELETE FROM digital_qa_ppt_mail_record
+        WHERE status='PENDING_REPORT' AND notification_type='COMPLETION_REPORT'
+          <!-- 按批次下的全部版本限定范围，保留其他批次的队列。 -->
+          AND version_id IN (SELECT id FROM digital_qa_ppt_material_version WHERE batch_id=#{id})
+    </delete>
 
     <!-- 按固定顺序锁定待处理批次的全部材料版本。 -->
     <select id="lockBatchVersions" resultType="long">
@@ -2193,7 +2225,7 @@
     <!-- 读取各材料类型与部门组合的独立配置。 -->
     <select id="scopedDepartmentSettings" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$ScopedDepartmentSettings">
         SELECT t.name AS material_type,d.department,d.supervisor_ids,d.custom_rules,d.ignore_rules,d.keyword_handlers,
-            d.feedback_url
+            d.feedback_url,d.supervisor_notification
         FROM digital_qa_ppt_department_settings d
         JOIN digital_qa_ppt_keyword_config t ON t.id=d.material_type_id
         <if test="typeId != null">WHERE d.material_type_id=#{typeId}</if>
@@ -2215,6 +2247,11 @@
             ignore_rules=#{settings.ignoreRules}
         <if test="updateFeedbackUrl">, feedback_url=#{settings.feedbackUrl,jdbcType=VARCHAR}</if>
     </insert>
+    <!-- 只更新当前材料类型和部门的督办通知开关。 -->
+    <update id="switchSupervisorNotification">
+        UPDATE digital_qa_ppt_department_settings SET supervisor_notification=#{enabled}
+        WHERE material_type_id=#{typeId} AND department=#{department}
+    </update>
     <!-- 更新指定材料类型与部门的关键字经办人开关。 -->
     <update id="switchScopedDepartmentKeywordHandlers">
         UPDATE digital_qa_ppt_department_settings SET keyword_handlers=#{enabled}

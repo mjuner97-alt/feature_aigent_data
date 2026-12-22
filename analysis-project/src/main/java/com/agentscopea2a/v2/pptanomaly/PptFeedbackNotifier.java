@@ -282,6 +282,11 @@ public class PptFeedbackNotifier {
         }
         var cc = configuredRecipients(saved.ccJson()).stream().filter(id -> !to.contains(id)).toList();
         var material = persistence.noticeMaterial(version);
+        // 在版本锁内复核归档状态，不影响手动通知和其他邮件。
+        if (material.archived()) {
+            persistence.cancelReport(report.id());
+            return;
+        }
         String label = material.mailLabel();
         String url = link(version, department, baseUrl);
         String subject = reportSubject(material, department, analysis.findingCount(), analysis.pendingCount());

@@ -6,7 +6,7 @@ import PptListFilterBar from './PptListFilterBar.vue';
 import PptInlineIgnoreRules from './PptInlineIgnoreRules.vue';
 import {
   listPptMaterialIgnoreRules, listPptReportDepartments, listPptScopedDepartmentSettings, pptConfigErrorMessage,
-  searchPptDirectoryPeople, updatePptScopedDepartmentSettings,
+  searchPptDirectoryPeople, switchPptSupervisorNotification, updatePptScopedDepartmentSettings,
   type PptMaterialIgnoreRule, type PptPerson, type PptScopedDepartmentSettings,
 } from '../../api/pptAnomaly';
 
@@ -19,7 +19,13 @@ const props = defineProps<{
 const emit = defineEmits<{ changed: [] }>();
 const departments = ref<string[]>([]);
 const editableDepartments = ref<string[]>([]);
-const pendingKeywordHandlers = ref(new Map<string, boolean>());
+const departmentSwitches = [
+  { field: 'supervisorNotification', label: '督办通知' },
+  { field: 'keywordHandlers', label: '关键字经办人' },
+] as const;
+type DepartmentSwitch = typeof departmentSwitches[number];
+// 同一行只允许一次保存，避免编辑或删除时覆盖正在提交的开关状态。
+const pendingSwitches = ref(new Map<string, { field: DepartmentSwitch['field']; enabled: boolean }>());
 const department = ref('');
 const typeFilter = defineModel<string>('materialType', { default: '' });
 const scopedSettings = ref<PptScopedDepartmentSettings[]>([]);
@@ -28,6 +34,7 @@ type DepartmentRow = {
   materialType: string;
   people: Pick<PptPerson, 'userId' | 'name'>[];
   keywordHandlers: boolean;
+  supervisorNotification: boolean;
   feedbackUrl?: string | null;
 };
 const rowKey = (row: DepartmentRow) => JSON.stringify([row.name, row.materialType]);
@@ -37,7 +44,7 @@ const deleting = ref(false);
 const visibleDepartments = computed(() => {
   return scopedSettings.value.map(row => ({
     name: row.department, materialType: row.materialType, people: row.supervisors,
-    keywordHandlers: row.keywordHandlers, feedbackUrl: row.feedbackUrl,
+    supervisorNotification: row.supervisorNotification, keywordHandlers: row.keywordHandlers, feedbackUrl: row.feedbackUrl,
   })).filter(row =>
     (!department.value || department.value === row.name) && (!typeFilter.value || typeFilter.value === row.materialType));
 });
@@ -204,20 +211,24 @@ async function save() {
   }
 }
 
-/** 切换该部门的关键字经办人设置。 */
-async function toggleKeywordHandlers(row: DepartmentRow, enabled: boolean) {
+/** 按材料类型切换部门设置，保存失败时恢复原值。 */
+async function toggleDepartmentSwitch(row: DepartmentRow, option: DepartmentSwitch, enabled: boolean) {
   const { name, materialType } = row;
   const key = rowKey(row);
-  if (pendingKeywordHandlers.value.has(key)) return;
-  pendingKeywordHandlers.value.set(key, enabled);
+  if (pendingSwitches.value.has(key)) return;
+  pendingSwitches.value.set(key, { field: option.field, enabled });
   try {
-    await updatePptScopedDepartmentSettings(name, materialType, { enabled });
+    if (option.field === 'supervisorNotification') {
+      await switchPptSupervisorNotification(name, materialType, enabled);
+    } else {
+      await updatePptScopedDepartmentSettings(name, materialType, { enabled });
+    }
     const saved = scopedSettings.value.find(item => item.department === name && item.materialType === materialType);
-    if (saved) saved.keywordHandlers = enabled;
+    if (saved) saved[option.field] = enabled;
   } catch (cause) {
-    ElMessage.warning(pptConfigErrorMessage(cause, '关键字经办人开关保存失败，请重试'));
+    ElMessage.warning(pptConfigErrorMessage(cause, option.label + '开关保存失败，请重试'));
   } finally {
-    pendingKeywordHandlers.value.delete(key);
+    pendingSwitches.value.delete(key);
   }
 }
 
@@ -285,22 +296,23 @@ onMounted(load);
           <span v-else class="unavailable-action">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="关键字经办人" width="145">
+      <el-table-column v-for="option in departmentSwitches" :key="option.field" :label="option.label" width="145">
         <template #default="{ row }">
-          <el-switch v-if="row.name" :model-value="pendingKeywordHandlers.get(rowKey(row)) ?? row.keywordHandlers"
+          <el-switch v-if="row.name" :model-value="pendingSwitches.get(rowKey(row))?.field === option.field
+            ? pendingSwitches.get(rowKey(row))?.enabled : row[option.field]"
             size="default" :width="50" inline-prompt active-text="开启" inactive-text="关闭"
-            :aria-label="`${row.name}关键字经办人`" :loading="pendingKeywordHandlers.has(rowKey(row))"
-            :disabled="!canMaintain(row.name) || deleting"
-            @change="toggleKeywordHandlers(row, $event === true)" />
+            :aria-label="`${row.name}${option.label}`" :loading="pendingSwitches.get(rowKey(row))?.field === option.field"
+            :disabled="!canMaintain(row.name) || deleting || pendingSwitches.has(rowKey(row))"
+            @change="toggleDepartmentSwitch(row, option, $event === true)" />
           <span v-else class="unavailable-action">—</span>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="140" fixed="right">
         <template #default="{ row }">
           <div v-if="canMaintain(row.name)" class="supervisor-actions">
-            <el-button v-if="row.name" link type="primary" :disabled="deleting || pendingKeywordHandlers.has(rowKey(row))"
+            <el-button v-if="row.name" link type="primary" :disabled="deleting || pendingSwitches.has(rowKey(row))"
               @click="openEditor(row)">编辑</el-button>
-            <el-button link type="danger" :disabled="deleting || pendingKeywordHandlers.has(rowKey(row))"
+            <el-button link type="danger" :disabled="deleting || pendingSwitches.has(rowKey(row))"
               @click="remove(row)">删除</el-button>
           </div>
           <span v-else class="unavailable-action">—</span>

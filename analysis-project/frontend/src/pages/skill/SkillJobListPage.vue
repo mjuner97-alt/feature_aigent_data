@@ -133,6 +133,11 @@ const triggering = ref<Set<number>>(new Set());
 const triggerMsg = ref('');
 
 onMounted(() => {
+  // 登录回跳保留了邮件中的执行编号。仅在进入页面时打开，切换标签后不重复弹出。
+  const id = route.query.executionId;
+  if (activeTab.value === 'flow-execution' && typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id))) {
+    flowExecutionListRef.value?.openExecution(Number(id));
+  }
   if (activeTab.value === 'manage') load();
   if (activeTab.value === 'execution') loadExecutionCenter();
   executionTimer = setInterval(() => {

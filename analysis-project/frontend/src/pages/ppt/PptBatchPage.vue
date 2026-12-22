@@ -3,14 +3,15 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { Plus, Search, UploadFilled } from '@element-plus/icons-vue';
+import { InfoFilled, Plus, Search, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
-import { confirmPptImport, deleteBatch, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
+import { confirmPptImport, deleteBatch, setBatchArchived, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
 import type { PptPerson, PptImportAssignment, PptImportRecognition, PptImportRecognitionPreview, PptImportTitleMatch, PptMaterialTypeOption, PptRecognitionMode, PptRecognitionScope, PptTitleScanRule } from '../../api/pptAnomaly';
 import { isPptRecognitionMode, pptAnomalyPermissions, pptManualRecognitionOptions, pptRecognitionModes } from '../../api/pptAnomaly';
 import type { PptBatchSummary, PptVersion } from '../../types/pptAnomaly';
 import PptListFilterBar from '../../components/ppt/PptListFilterBar.vue';
+import PptReminderCopy from '../../components/ppt/PptReminderCopy.vue';
 import PptSlideViewer from '../../components/ppt/PptSlideViewer.vue';
 import PptBoardContactList from '../../components/ppt/PptBoardContactList.vue';
 import PptPreviewPdfDialog from '../../components/ppt/PptPreviewPdfDialog.vue';
@@ -39,6 +40,10 @@ const latestAnalyzedVersion = computed(() => historyBatch.value
 const loading = ref(false);
 const busy = ref(false);
 const deletingBatchId = ref<number>();
+const archiveBatch = ref<PptBatchSummary>();
+const archiveOpen = ref(false);
+const archiveSaving = ref(false);
+const batchActionPending = computed(() => deletingBatchId.value !== undefined || archiveOpen.value || archiveSaving.value);
 const error = ref('');
 const query = ref('');
 const dialog = ref(false);
@@ -963,9 +968,36 @@ async function download(version: PptVersion) {
   }
 }
 
+/** 保留目标批次直到弹窗关闭动画结束，避免标题和提示在关闭时闪烁。 */
+function openArchive(batch: PptBatchSummary) {
+  if (batchActionPending.value) return;
+  archiveBatch.value = { ...batch };
+  archiveOpen.value = true;
+}
+
+/** 提交当前批次的归档变更，保存失败时保留弹窗供重试。 */
+async function confirmBatchArchive() {
+  const batch = archiveBatch.value;
+  if (!batch || archiveSaving.value) return;
+  const archived = !batch.archived;
+  archiveSaving.value = true;
+  try {
+    const result = await setBatchArchived(batch.id, archived);
+    const row = batches.value.find(item => item.id === batch.id);
+    if (row) row.archived = result.archived;
+    archiveOpen.value = false;
+    ElMessage.success(result.archived ? '材料已归档' : '材料已取消归档');
+    await refresh();
+  } catch (cause) {
+    ElMessage.error(pptSourceErrorMessage(cause, archived ? '归档失败，请重试' : '取消归档失败，请重试'));
+  } finally {
+    archiveSaving.value = false;
+  }
+}
+
 /** 显示批次删除确认并在成功后刷新列表。 */
 async function confirmDeleteBatch(batch: PptBatchSummary) {
-  if (deletingBatchId.value !== undefined) return;
+  if (batchActionPending.value) return;
   deletingBatchId.value = batch.id;
   try {
     const confirmed = await ElMessageBox.confirm(
@@ -1010,6 +1042,7 @@ onMounted(async () => {
       <el-select v-model="materialTypeFilter" clearable placeholder="材料类型" class="ppt-filter-select">
         <el-option v-for="item in materialTypes" :key="item.name" :label="item.name" :value="item.name" />
       </el-select>
+        <PptReminderCopy :batches="batches" :disabled="busy || loading" />
         <el-button class="add-material" type="primary" :icon="Plus" :disabled="busy" @click="openUpload()">新增材料</el-button>
       </PptListFilterBar>
     </header>
@@ -1017,7 +1050,7 @@ onMounted(async () => {
     <section v-if="!reviewing" class="material-list" aria-label="材料批次">
       <el-table v-loading="loading" :data="visible" row-key="id"
         :empty-text="batches.length ? '没有匹配的材料' : '暂无材料，点击新增材料开始上传'">
-        <el-table-column prop="name" label="批次名称" min-width="155" show-overflow-tooltip />
+        <el-table-column prop="name" label="批次名称" min-width="175" show-overflow-tooltip />
         <el-table-column prop="materialType" label="材料类型" min-width="130" show-overflow-tooltip>
           <template #default="{ row }">{{ row.materialType || '—' }}</template>
         </el-table-column>
@@ -1027,7 +1060,7 @@ onMounted(async () => {
         <el-table-column label="上传时间" width="155">
           <template #default="{ row }">{{ dateText(row.uploadedAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" min-width="350">
+        <el-table-column label="操作" min-width="430">
           <template #default="{ row }">
             <el-button v-if="row.versionId && row.status !== 'ANALYZED'"
               link type="primary" :disabled="busy" @click="openPendingVersion(row.versionId, row.materialType)">配置并识别</el-button>
@@ -1044,12 +1077,38 @@ onMounted(async () => {
               @click="router.push(`/ppt-anomaly/materials/${row.id}/result`)">生成结果</el-button>
             -->
             <el-button v-if="!row.versionId" link type="primary" :disabled="busy" @click="openUpload(row)">上传材料</el-button>
+            <el-button link type="primary" :disabled="busy || batchActionPending" @click="openArchive(row)">{{ row.archived ? '取消归档' : '归档' }}</el-button>
             <el-button link type="danger" :loading="deletingBatchId === row.id"
-              :disabled="busy || deletingBatchId !== undefined" @click="confirmDeleteBatch(row)">删除批次</el-button>
+              :disabled="busy || batchActionPending" @click="confirmDeleteBatch(row)">删除批次</el-button>
           </template>
         </el-table-column>
       </el-table>
     </section>
+    <el-dialog v-model="archiveOpen" class="ppt-dialog ppt-batch-dialog" append-to-body align-center
+      :title="archiveBatch?.archived ? '取消归档' : '归档材料'" width="min(500px, 94vw)"
+      :show-close="!archiveSaving" :close-on-click-modal="!archiveSaving" :close-on-press-escape="!archiveSaving"
+      @closed="archiveBatch = undefined">
+      <template v-if="archiveBatch">
+        <div class="archive-target"><span>材料批次</span><strong>{{ archiveBatch.name }}</strong></div>
+        <div class="archive-impact" :class="{ restoring: archiveBatch.archived }">
+          <el-icon aria-hidden="true"><InfoFilled v-if="archiveBatch.archived" /><WarningFilled v-else /></el-icon>
+          <div v-if="archiveBatch.archived">
+            <strong>恢复自动发送反馈完成通知</strong>
+            <p>后续反馈完成时，系统将按原配置发送通知。归档期间的通知不会补发。</p>
+          </div>
+          <div v-else>
+            <strong>停止自动发送反馈完成通知</strong>
+            <p>归档后，该批次的所有版本仍可正常提交反馈。如需发送完成通知，请在反馈详情页点击「通知」。</p>
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <el-button :disabled="archiveSaving" @click="archiveOpen = false">返回</el-button>
+        <el-button type="primary" :loading="archiveSaving" @click="confirmBatchArchive">
+          {{ archiveBatch?.archived ? '确认取消归档' : '确认归档' }}
+        </el-button>
+      </template>
+    </el-dialog>
     <el-drawer :model-value="!!historyBatch" title="历史版本" size="min(860px, 100%)"
       @update:model-value="(open: boolean) => { if (!open) historyBatch = undefined }">
       <template v-if="historyBatch">
@@ -1683,8 +1742,20 @@ onMounted(async () => {
 .page-header.upload-header h2 { font-size: 22px; line-height: 1.35; }
 .page-header.upload-header p { margin-top: 3px; font-size: 13px; line-height: 1.4; }
 .upload-header-actions { margin-inline-start: auto; max-width: 100%; }
+.upload-header-actions :deep(.toolbar-controls) { flex-wrap: wrap; }
 .add-material { min-height: 32px; padding-inline: 12px; }
 .batch-page :deep(.el-button) { border-radius: 8px; }
+.archive-target { display: flex; align-items: baseline; gap: 16px; margin-bottom: 16px; }
+.archive-target span { flex: none; color: #63748c; }
+.archive-target strong { color: #172e50; font-size: 16px; line-height: 1.5; overflow-wrap: anywhere; }
+.archive-impact {
+  display: flex; gap: 10px; padding: 14px 16px; line-height: 1.65;
+  border-radius: 10px; background: #fff7e9; color: #894908;
+}
+.archive-impact .el-icon { flex: none; margin-top: 2px; font-size: 18px; color: #cf770b; }
+.archive-impact.restoring { background: #eef5ff; color: #234fa6; }
+.archive-impact.restoring .el-icon { color: #3464cf; }
+.archive-impact p { margin: 4px 0 0; color: #485971; }
 .material-list { background: #fff; border: 1px solid #dfe6f0; border-radius: 14px; overflow: hidden; box-shadow: 0 4px 16px #22375c0a; }
 .material-list :deep(.el-table__cell) { padding-block: 11px; }
 .material-list :deep(.el-button.is-link) { padding: 5px 7px; }

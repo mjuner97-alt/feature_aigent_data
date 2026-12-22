@@ -72,6 +72,38 @@ public class PptAnomalyService {
     public List<PptAnomalyModels.BatchSummary> batchSummaries() {
         return persistence.batchSummaries();
     }
+
+    /**
+     * 按部门生成可复制的催办文字，不发送通知。
+     * @param versionId 选中批次的已识别版本 ID
+     * @return 每部门一行的文案，无待办时返回空串
+     */
+    public String feedbackReminderText(long versionId) {
+        var counts = persistence.pendingFeedbackCounts(versionId);
+        var directory = ledgerPeople(counts.stream().map(PptAnomalyMapper.PendingCount::recipient).toList());
+        return formatReminderText(counts, directory);
+    }
+
+    /** 保留查询返回的部门与经办人顺序，目录中缺失的人员用账号标识。 */
+    static String formatReminderText(List<PptAnomalyMapper.PendingCount> counts, Map<String, DirectoryPerson> directory) {
+        var groups = new LinkedHashMap<String, List<PptAnomalyMapper.PendingCount>>();
+        for (var count : counts) {
+            groups.computeIfAbsent(count.department(), key -> new ArrayList<>()).add(count);
+        }
+        var lines = new ArrayList<String>();
+        groups.forEach((department, rows) -> {
+            // 按人次合计，让部门总数与每个人括号内的数量之和一致。
+            long total = rows.stream().mapToLong(PptAnomalyMapper.PendingCount::pending).sum();
+            var line = new StringBuilder(department).append("有").append(total).append("项待反馈补充");
+            for (var row : rows) {
+                var person = directory.get(row.recipient().strip());
+                line.append(" @").append(person == null ? row.recipient() : person.name().strip())
+                        .append("（").append(row.pending()).append("）");
+            }
+            lines.add(line.toString());
+        });
+        return String.join("\n", lines);
+    }
     /** 读取材料类型的忽略规则。 */
     public List<PptAnomalyMapper.MaterialIgnoreRule> materialIgnoreRules(String materialType) {
         return materialType == null || materialType.isBlank() ? List.of() : persistence.materialIgnoreRules(materialType.strip());
@@ -158,6 +190,23 @@ public class PptAnomalyService {
     private String resolveMaterialType(Long batchId, String materialType) {
         if (materialType != null && !materialType.isBlank()) return materialType.strip();
         return batchId == null ? null : persistence.batchMaterialType(batchId);
+    }
+
+    /**
+     * 更新整个批次的归档状态，归档时同步撤销待发的自动完成邮件。
+     * @param batchId 材料批次主键
+     * @param archived true 归档，false 恢复后续自动通知
+     * @throws ResponseStatusException 批次不存在时返回 404
+     */
+    @Transactional(GaussConfig.TX_NAME)
+    public void setBatchArchived(long batchId, boolean archived) {
+        if (persistence.lockBatch(batchId) == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "材料批次不存在");
+        }
+        // 与删除批次采用相同锁顺序，等待反馈入队和发送事务结束，再原子切换状态。
+        persistence.lockBatchVersions(batchId);
+        persistence.setBatchArchived(batchId, archived);
+        if (archived) persistence.cancelBatchCompletionReports(batchId);
     }
 
     /** 删除批次及其关联材料、事项和通知数据。 */
@@ -1701,9 +1750,9 @@ public class PptAnomalyService {
         return file.name();
     }
 
-    /** 生成邮件正文使用的材料名称和稿件阶段。 */
-    String versionMailLabel(long versionId) {
-        return persistence.noticeMaterial(versionId).mailLabel();
+    /** 一次读取详情页所需的邮件名称和归档状态。 */
+    PptAnomalyMapper.NoticeMaterial feedbackMaterial(long versionId) {
+        return persistence.noticeMaterial(versionId);
     }
 
     /** 整份材料下载沿用产品部及本部门经办人的权限。 */
@@ -2663,7 +2712,7 @@ public class PptAnomalyService {
                 row.materialType(), row.department(), readList(row.supervisorIds()).stream()
                         .map(id -> people.getOrDefault(id, new DirectoryPerson(id, id, List.of()))).toList(),
                 new PptKeywordConfigController.DepartmentIgnoreSettings(row.customRules(), readDepartmentRules(row)),
-                row.keywordHandlers(), row.feedbackUrl())).toList();
+                row.keywordHandlers(), row.feedbackUrl(), row.supervisorNotification())).toList();
     }
 
     /** 解析部门忽略规则存储内容。 */
@@ -2680,7 +2729,7 @@ public class PptAnomalyService {
     void saveScopedDepartmentSettings(long typeId, String name, List<String> ids, boolean custom,
             List<PptAnomalyMapper.DepartmentIgnoreRule> rules, String feedbackUrl, boolean updateFeedbackUrl) {
         persistence.saveScopedDepartmentSettings(typeId, new PptAnomalyMapper.ScopedDepartmentSettings(
-                null, name, write(ids), custom, write(rules), false, feedbackUrl), updateFeedbackUrl);
+                null, name, write(ids), custom, write(rules), false, feedbackUrl, true), updateFeedbackUrl);
     }
 
     /** 合成材料类型默认规则和该部门的覆盖规则。 */

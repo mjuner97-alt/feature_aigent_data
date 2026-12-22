@@ -4,6 +4,7 @@
 export interface PptBatch { id: number; name: string }
 /** 批次最新版本及文件摘要。 */
 export interface PptBatchSummary extends PptBatch {
+  archived: boolean;
   materialType: string | null;
   versionId: number | null;
   versionNo: number | null;

@@ -257,10 +257,16 @@ public class FlowExecutionService {
         return createExecution(flow, userId, conversationId, question, dataDate, FlowTriggerType.CHAT, guard, false);
     }
 
-    /** 指标到达后，为依赖该指标且全部日指标已就绪的流程创建每日自动执行。 */
+    /**
+     * 指标回调时按排程触发流程。未配置依赖的流程需等待所有启用指标就绪。
+     * @param metricId 本次就绪的指标编号
+     * @param dataDate 就绪记录所属数据日期
+     */
     @Transactional("gaussCustomerTransactionManager")
     public void triggerReadyFlows(Long metricId, LocalDate dataDate) {
         if (!schedulerGuard.isAllowed()) return;
+        // 同一回调共享一次全局统计，避免按流程或团队重复查询全部启用指标。
+        int globalReadyCount = mapper.countEnabledMetricsIfAllReady(dataDate);
         for (SkillFlow flow : mapper.selectAllEnabledFlows()) {
             if (!Boolean.TRUE.equals(flow.getAutoTriggerEnabled())) continue;
             if (flow.getTeamReportJson() != null && !LocalDate.now(clock).equals(dataDate)) continue;
@@ -275,35 +281,28 @@ public class FlowExecutionService {
                 dataDate,
                 FlowTriggerType.AUTO_METRIC,
                 conversationId,
-                true
+                true,
+                null,
+                null,
+                globalReadyCount
             );
         }
     }
 
     /**
-     * 定时兜底扫描(由 FlowCoordinator 的 30 秒 scan 周期调用):
-     * 为"当日全部依赖指标已 READY 但还没有 AUTO_METRIC 执行"的启用流程补建每日自动执行。
-     *
-     * <p>与推模式({@link #triggerReadyFlows})互补:外部触发调用丢失、异步门控重算失败、
-     * 事件未送达等任一环抖动,最迟一个扫描周期(30 秒)内由本方法补偿。
-     * 当天已有 AUTO_METRIC 执行(含终态)的流程不重复创建——每天最多自动执行一次;
-     * 单个流程补建失败只记日志,不影响其余流程。</p>
+     * 仅为已配置依赖且指标就绪的流程补偿遗漏的推送，无依赖流程只由指标回调触发。
+     * 每个流程在锁内检查当日自动执行记录，避免扫描和推送重复建单。
      */
     @Transactional("gaussCustomerTransactionManager")
     public void scanAutoTriggerFlows() {
         if (!schedulerGuard.isAllowed()) return;
-        // 与推模式用同一个 clock 取"今天",保证就绪日期、guard key、扫描判断的日期口径一致
-        LocalDate dataDate = LocalDate.now(clock);
-        // 候选已在 SQL 里过滤(见 selectAutoTriggerCandidates):启用未删、created_by 非空、
-        // 节点挂了指标、当天没有 AUTO_METRIC 执行(含终态)、全部依赖指标当天 READY。
-        // 所以这里循环的每一个流程都"该建而未建",直接逐个补建即可。
         for (SkillFlow flow : mapper.selectAllEnabledFlows()) {
             if (!Boolean.TRUE.equals(flow.getAutoTriggerEnabled())) continue;
             try {
                 autoTriggerFlow(flow.getId());
             } catch (RuntimeException e) {
                 // 单个流程建失败(数据库抖动、并发冲突等)只记日志,不影响其余流程,
-                // 下一轮扫描(30 秒后)会再次尝试——候选查询的 NOT EXISTS 条件天然支持重试
+                // 下一轮扫描会重新检查当日执行记录并重试。
                 log.error(
                     "[SkillFlow] auto trigger scan failed to create execution: flowId={}, code={}",
                     flow.getId(),
@@ -314,7 +313,8 @@ public class FlowExecutionService {
         }
     }
 
-    /** 为单个流程创建当日自动执行(幂等:候选查询已排除当日有 AUTO_METRIC 执行的流程)。 */
+    /** 按当天排程尝试创建一次自动执行，跳过未配置指标的流程。
+     * @param flowId 待检查的流程编号 */
     @Transactional("gaussCustomerTransactionManager")
     public void autoTriggerFlow(Long flowId) {
         if (!schedulerGuard.isAllowed()) return;
@@ -416,7 +416,8 @@ public class FlowExecutionService {
             LocalDate.now(clock),
             FlowTriggerType.MANUAL,
             teamIds,
-            requestId
+            requestId,
+            0
         );
     }
 
@@ -430,7 +431,7 @@ public class FlowExecutionService {
         FlowTriggerType type,
         List<String> requested
     ) {
-        return createObjectBatch(flow, userId, conversation, question, date, type, requested, null);
+        return createObjectBatch(flow, userId, conversation, question, date, type, requested, null, 0);
     }
 
     /** 在任务锁内创建报告批次，校验权限和幂等条件，并冻结各对象的脚本参数。 */
@@ -442,7 +443,8 @@ public class FlowExecutionService {
         LocalDate date,
         FlowTriggerType type,
         List<String> requested,
-        String requestId
+        String requestId,
+        int globalReadyCount
     ) {
         teamReports.lock(flow.getId());
         // 在提交与配置共用的锁内重新读取，并在当前事务中冻结整轮快照。
@@ -466,17 +468,19 @@ public class FlowExecutionService {
             }
         }
         if (type == FlowTriggerType.MANUAL) teamReports.requireNoManual(flow.getId());
+        int batchReadyCount = 0;
         if (type == FlowTriggerType.AUTO_METRIC) {
             if (mapper.hasAutoMetricExecutionOnDate(flow.getId(), date)) return new BatchResult(null, List.of(), false);
             Set<Long> metrics = new LinkedHashSet<>();
             definitionNodes(flow).forEach(n -> metrics.addAll(effectiveMetricIds(n)));
             if (
-                metrics.isEmpty() ||
+                (globalReadyCount == 0 && metrics.isEmpty()) ||
                 metrics.stream().anyMatch(id -> {
                     var ready = mapper.selectMetricReadiness(id, date);
                     return ready == null || ready.getStatus() != MetricReadinessStatus.READY;
                 })
             ) return new BatchResult(null, List.of(), false);
+            if (metrics.isEmpty()) batchReadyCount = globalReadyCount;
         }
         teamReports.materialize(flow);
         var c = teamReports.config(flow);
@@ -557,7 +561,8 @@ public class FlowExecutionService {
                     guard,
                     false,
                     null,
-                    new ObjectContext(batch, c, t, frozen.get(t.teamId()))
+                    new ObjectContext(batch, c, t, frozen.get(t.teamId())),
+                    batchReadyCount
                 ).execution()
             );
         }
@@ -608,7 +613,8 @@ public class FlowExecutionService {
             guard,
             requireAllMetrics,
             templateNodes,
-            null
+            null,
+            0
         );
     }
 
@@ -622,10 +628,11 @@ public class FlowExecutionService {
         String guard,
         boolean requireAllMetrics,
         List<SkillFlowNode> templateNodes,
-        ObjectContext context
+        ObjectContext context,
+        int globalReadyCount
     ) {
         if (context == null && templateNodes == null && flow.getTeamReportJson() != null) {
-            BatchResult batch = createObjectBatch(flow, userId, conversationId, question, dataDate, triggerType, null);
+            BatchResult batch = createObjectBatch(flow, userId, conversationId, question, dataDate, triggerType, null, null, globalReadyCount);
             return new TriggerResult(batch.executions().isEmpty() ? null : batch.executions().get(0), batch.created());
         }
         if (requireAllMetrics) {
@@ -658,7 +665,10 @@ public class FlowExecutionService {
         List<SkillFlowNode> nodes = templateNodes == null ? definitionNodes(flow) : templateNodes;
         Set<Long> metrics = new LinkedHashSet<>();
         nodes.forEach(n -> metrics.addAll(effectiveMetricIds(n)));
-        if (requireAllMetrics && metrics.isEmpty()) return new TriggerResult(null, false);
+        // 只有指标回调能提供非零的全局就绪数量，扫描不能放行未配置指标的流程。
+        if (requireAllMetrics && (nodes.isEmpty() || (globalReadyCount == 0 && metrics.isEmpty()))) {
+            return new TriggerResult(null, false);
+        }
         List<Long> missing = metrics
             .stream()
             .filter(id -> {
@@ -668,6 +678,7 @@ public class FlowExecutionService {
             .toList();
         // 只有自动指标触发开启门控; CHAT/MANUAL 即使有缺失指标也继续创建并排队。
         if (requireAllMetrics && !missing.isEmpty()) return new TriggerResult(null, false);
+        int requiredCount = metrics.isEmpty() ? globalReadyCount : metrics.size();
         SkillFlowExecution execution = SkillFlowExecution.builder()
             // 关联的流程定义信息(编号 + 名称),便于执行记录自描述展示
             .flowId(flow.getId())
@@ -724,8 +735,8 @@ public class FlowExecutionService {
             )
             // 指标门控信息:防重 guard key、所需指标总数、当前已就绪数、缺失指标 id 列表(JSON)
             .activeGuardKey(guard)
-            .requiredMetricCount(metrics.size())
-            .readyMetricCount(metrics.size() - missing.size())
+            .requiredMetricCount(requiredCount)
+            .readyMetricCount(requiredCount - missing.size())
             .missingMetricsJson(json(missing))
             .build();
         execution.setTypeId(flow.getTypeId());

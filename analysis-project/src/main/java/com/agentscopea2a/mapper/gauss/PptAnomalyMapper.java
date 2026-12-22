@@ -50,6 +50,16 @@ public interface PptAnomalyMapper {
                              @Param("deadline") java.time.LocalDateTime deadline);
 
     record ReminderScope(long versionId, String department) {}
+
+    /** 同一责任部门内某个经办账号尚未反馈的事项数。 */
+    record PendingCount(String department, String recipient, long pending) {}
+
+    /**
+     * 查询指定稿件的催办统计，不限制是否逾期。
+     * @param versionId 已识别的材料版本 ID
+     * @return 按部门、待办数量降序及账号排列的个人统计
+     */
+    List<PendingCount> pendingFeedbackCounts(@Param("versionId") long versionId);
     record FeedbackReminder(long findingId, String recipient, int page, String title, java.time.LocalDateTime deadline) {}
     /** 列出达到逾期提醒条件的版本与部门。 */
     List<ReminderScope> dueFeedbackReminderScopes(@Param("now") java.time.LocalDateTime now,
@@ -157,7 +167,9 @@ public interface PptAnomalyMapper {
                                            @Param("weekMinute") int weekMinute);
     List<Long> pendingInitialNoticeVersions();
 
-    record NoticeMaterial(String fileName, int versionNo, String versionName, boolean hasEarlierSameStage) {
+    /** 版本邮件标题信息和所属批次的归档状态，供反馈详情及通知发送共用。 */
+    record NoticeMaterial(String fileName, int versionNo, String versionName, boolean hasEarlierSameStage, boolean archived) {
+        /** 返回去掉扩展名并补齐稿件阶段的材料名称。 */
         public String mailLabel() {
             String stage = "初稿".equals(versionName) || "终稿".equals(versionName)
                     ? versionName : versionNo == 1 ? "初稿" : "终稿";
@@ -373,6 +385,21 @@ public interface PptAnomalyMapper {
     int deleteDepartmentIgnoreRules(@Param("department") String department);
     /** 锁定批次记录，串行分配该批次的新版本号。 */
     Long lockBatch(@Param("id") long id);
+
+    /**
+     * 设置批次的归档状态，不修改版本和反馈内容。
+     * @param id 批次主键
+     * @param archived 是否归档
+     * @return 更新的批次数
+     */
+    int setBatchArchived(@Param("id") long id, @Param("archived") boolean archived);
+
+    /**
+     * 清除归档批次待发的自动反馈完成邮件，保留发送历史。
+     * @param id 批次主键
+     * @return 取消的待发邮件数
+     */
+    int cancelBatchCompletionReports(@Param("id") long id);
 
     /** 按固定顺序锁定待处理批次的全部材料版本。 */
     List<Long> lockBatchVersions(@Param("id") long id);
@@ -803,7 +830,7 @@ public interface PptAnomalyMapper {
     int createScopedConfig(@Param("kind") String kind, @Param("entry") Entry entry, @Param("typeId") long typeId);
     record ScopedDepartmentSettings(String materialType, String department, String supervisorIds,
                                     boolean customRules, String ignoreRules, boolean keywordHandlers,
-                                    String feedbackUrl) {}
+                                    String feedbackUrl, boolean supervisorNotification) {}
 
     /** 读取各材料类型与部门组合的独立配置。 */
     List<ScopedDepartmentSettings> scopedDepartmentSettings(@Param("typeId") Long typeId);
@@ -813,6 +840,16 @@ public interface PptAnomalyMapper {
     int saveScopedDepartmentSettings(@Param("typeId") long typeId, @Param("settings") ScopedDepartmentSettings settings,
     /** 删除指定材料类型与部门的独立配置。 */
                                      @Param("updateFeedbackUrl") boolean updateFeedbackUrl);
+    /**
+     * 单独更新督办邮件开关，保留该部门的督办人及其他配置。
+     * @param typeId 材料类型 ID
+     * @param department 部门名称
+     * @param enabled 是否允许发送组织督办邮件
+     * @return 更新的配置行数
+     */
+    int switchSupervisorNotification(@Param("typeId") long typeId, @Param("department") String department,
+                                     @Param("enabled") boolean enabled);
+
     int deleteScopedDepartmentSettings(@Param("typeId") long typeId, @Param("department") String department);
     /** 更新指定材料类型与部门的关键字经办人开关。 */
     int switchScopedDepartmentKeywordHandlers(@Param("typeId") long typeId, @Param("department") String department,

@@ -422,6 +422,8 @@ public class FlowCompletionService {
             isFailure(execution) &&
             execution.effectiveTriggerType() == FlowTriggerType.AUTO_METRIC &&
             key.endsWith(":INITIAL");
+        // 抄送配置与邮件联系人共用同一份流程定义，避免对同一流程重复查询。
+        SkillFlow flow = execution.getFlowId() == null ? null : mapper.selectFlowById(execution.getFlowId());
         List<String> receivers;
         List<String> ccReceivers;
         if (execution.effectiveTriggerType() == FlowTriggerType.MANUAL && key.endsWith(":INITIAL")) {
@@ -430,7 +432,10 @@ public class FlowCompletionService {
             ccReceivers = List.of();
         } else if (automaticInitialFailure) {
             receivers = receiversFor(execution, true);
-            ccReceivers = defaultFailureCcRecipients(execution);
+            // 按发送时仍有效的任务授权抄送。没有类型配置时也要通知可执行人。
+            List<String> cc = new ArrayList<>(defaultFailureCcRecipients(flow));
+            if (execution.getFlowId() != null) cc.addAll(mapper.selectExecutorIdsByFlowId(execution.getFlowId()));
+            ccReceivers = orgService.filterExistingUserIds(cc);
         } else if (explicit) {
             receivers = filterRecipients(
                 execution,
@@ -479,11 +484,7 @@ public class FlowCompletionService {
         );
         String contactName = execution.getNotifyContactNameSnapshot();
         String contactPhone = execution.getNotifyContactPhoneSnapshot();
-        String creatorId = null;
-        if (execution.getFlowId() != null) {
-            SkillFlow flow = mapper.selectFlowById(execution.getFlowId());
-            creatorId = flow == null ? null : flow.getCreatedBy();
-        }
+        String creatorId = flow == null ? null : flow.getCreatedBy();
         // 新执行记录为空，历史记录可能保存过创建人 ID；两种情况都必须解析成真实姓名。
         if (
             !NotificationContact.hasCustom(contactName, contactPhone) &&
@@ -531,8 +532,12 @@ public class FlowCompletionService {
                 );
             }
         }
+        // 失败时可能没有报告文件，直接定位到本次执行的详情抽屉。
+        String link = automaticInitialFailure
+            ? withReportBaseUrl("/skills/jobs?tab=flow-execution&executionId=" + execution.getId())
+            : reportUrl(execution);
         String content = isFailure(execution)
-            ? failureNotificationHtml(execution, failedNodes, scriptOwnerNames)
+            ? failureNotificationHtml(execution, failedNodes, scriptOwnerNames, automaticInitialFailure ? link : "")
             : notificationHtml(execution, notifyBodyTemplate);
         notificationDispatcher.enqueue(
             record,
@@ -541,7 +546,7 @@ public class FlowCompletionService {
                 content,
                 filePath,
                 reportFileName(execution),
-                reportUrl(execution),
+                link,
                 execution.getFlowId(),
                 FlowReportNaming.notificationTitle(execution),
                 null,
@@ -560,9 +565,8 @@ public class FlowCompletionService {
     }
 
     /** 按长任务类型精确匹配部门/团队报告；不回退到旧的全局抄送名单。 */
-    private List<String> defaultFailureCcRecipients(SkillFlowExecution execution) {
-        if (runtimeConfigMapper == null || longTaskConfigMapper == null || execution.getFlowId() == null) return List.of();
-        SkillFlow flow = mapper.selectFlowById(execution.getFlowId());
+    private List<String> defaultFailureCcRecipients(SkillFlow flow) {
+        if (runtimeConfigMapper == null || longTaskConfigMapper == null) return List.of();
         if (flow == null || flow.getTypeId() == null) return List.of();
         LongTaskType type = longTaskConfigMapper.selectTypeById(flow.getTypeId());
         if (type == null || type.getName() == null) return List.of();
@@ -574,7 +578,7 @@ public class FlowCompletionService {
         if (configKey == null) return List.of();
         AiChatRuntimeConfig config = runtimeConfigMapper.selectByConfigKey(configKey);
         String raw = config == null ? null : config.getConfigValue();
-        return orgService.filterExistingUserIds(DependencyMetricAlertRenderer.parseRecipients(raw));
+        return DependencyMetricAlertRenderer.parseRecipients(raw);
     }
 
     /**
@@ -660,7 +664,8 @@ public class FlowCompletionService {
     static String failureNotificationHtml(
         SkillFlowExecution execution,
         List<SkillFlowNodeExecution> nodes,
-        Map<String, String> scriptOwnerNames
+        Map<String, String> scriptOwnerNames,
+        String drawerUrl
     ) {
         String title = escapeHtml(Objects.toString(FlowReportNaming.baseTitle(execution), "长任务"));
         StringBuilder html = new StringBuilder("<html><body>")
@@ -691,7 +696,12 @@ public class FlowCompletionService {
                 .append(escapeHtml(scriptOwnerNames.getOrDefault(scriptId, "-")))
                 .append("</td></tr>");
         }
-        return html.append("</tbody></table></body></html>").toString();
+        html.append("</tbody></table>");
+        if (!drawerUrl.isBlank()) {
+            html.append("<p>报告链接：<a href=\"").append(escapeHtml(drawerUrl))
+                .append("\">点击查看本次执行报告</a></p>");
+        }
+        return html.append("</body></html>").toString();
     }
 
     /** 解析报告绝对路径,并限制在报告根目录内(防路径穿越)。 */
@@ -801,7 +811,11 @@ public class FlowCompletionService {
         if (execution.getId() == null) {
             return "";
         }
-        String path = "/api/skill-flow-executions/notification-link?executionId=" + execution.getId();
+        return withReportBaseUrl("/api/skill-flow-executions/notification-link?executionId=" + execution.getId());
+    }
+
+    /** 报告预览和执行详情均使用邮件接收人可访问的站点地址。 */
+    private String withReportBaseUrl(String path) {
         if (reportBaseUrl == null || reportBaseUrl.isBlank()) {
             return path;
         }

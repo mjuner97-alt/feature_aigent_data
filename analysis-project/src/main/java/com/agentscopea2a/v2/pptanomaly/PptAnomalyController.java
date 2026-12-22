@@ -379,7 +379,7 @@ public class PptAnomalyController {
     }
 
     /** 反馈详情页的本人事项、部门事项和板块联系人目录。 */
-    public record FeedbackDirectory(String fileName, String materialMailLabel, List<String> departments,
+    public record FeedbackDirectory(String fileName, String materialMailLabel, boolean archived, List<String> departments,
             List<PptAnomalyModels.Finding> assigned, List<PptAnomalyModels.Finding> departmentFindings,
             List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
             Map<Integer, String> originalTitles,
@@ -410,7 +410,8 @@ public class PptAnomalyController {
         var notificationDepartments = scope.departments().isEmpty()
                 ? departmentFindings.stream().flatMap(finding -> finding.departments().stream()).distinct().toList()
                 : scope.departments();
-        return new FeedbackDirectory(scope.fileName(), service.versionMailLabel(versionId),
+        var material = service.feedbackMaterial(versionId);
+        return new FeedbackDirectory(scope.fileName(), material.mailLabel(), material.archived(),
                 scope.departments(), assigned, departmentFindings, scope.myPending().stream()
                         .filter(item -> !completed.getOrDefault(item.id(), List.of())
                                 .contains(recordOwner == null ? userId : recordOwner))
@@ -553,6 +554,21 @@ public class PptAnomalyController {
         return service.createBatch(body.get("name"), userId);
     }
 
+    /**
+     * 按材料管理权限归档或恢复批次，归档时取消待发的自动完成邮件。
+     * @param batchId 材料批次主键
+     * @param archived 目标归档状态
+     * @param userId 当前登录用户
+     * @return 保存后的归档状态，权限不足或批次不存在时返回错误
+     */
+    @PutMapping("/batches/{batchId}/archive")
+    public Map<String, Boolean> setBatchArchived(@PathVariable long batchId, @RequestParam boolean archived,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireProductDepartment(userId, people);
+        service.setBatchArchived(batchId, archived);
+        return Map.of("archived", archived);
+    }
+
     /** 删除批次及其关联材料、事项和通知数据。 */
     @DeleteMapping("/batches/{batchId}")
     public Map<String, Boolean> deleteBatch(@PathVariable long batchId,
@@ -576,6 +592,19 @@ public class PptAnomalyController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
         return service.batchSummaries();
+    }
+
+    /**
+     * 预览材料上传页的催办文案。
+     * @param versionId 所选材料版本 ID
+     * @param userId 当前会话账号，须具有材料管理权限
+     * @return 可编辑的催办文字，无待办时文字为空
+     */
+    @GetMapping("/versions/{versionId}/feedback-reminder-text")
+    public Map<String, String> feedbackReminderText(@PathVariable long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireProductDepartment(userId, people);
+        return Map.of("text", service.feedbackReminderText(versionId));
     }
 
     /** 在当前用户权限范围内下载 PPT 原件。 */

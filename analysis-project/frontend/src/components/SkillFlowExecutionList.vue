@@ -153,7 +153,12 @@ function showDetail(item: SkillFlowExecution) {
     emit('batch-detail', { flowId: item.flowId, batchId: item.batchId, flowName: item.flowName });
     return;
   }
-  detailId.value = item.id;
+  openExecution(item.id);
+}
+
+/** 直接按执行编号打开详情，邮件中的批次子任务无需先在列表中找到所在批次。 */
+function openExecution(id: number) {
+  detailId.value = id;
   detailOpen.value = true;
 }
 function showNotification(id: number) {
@@ -183,7 +188,7 @@ async function cancelExecution(item: SkillFlowExecution) {
     cancelling.value = null;
   }
 }
-defineExpose({ load });
+defineExpose({ load, openExecution });
 onMounted(() => {
   void listAllLongTaskTypes()
     .then((items) => {

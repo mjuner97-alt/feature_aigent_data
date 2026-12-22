@@ -604,6 +604,16 @@
         VALUES (#{metricId}, #{metricCode}, #{dataDate}, #{status}, #{readyAt}, #{expiresAt}, #{metadataJson})
     </insert>
 
+    <!-- 全部启用指标在指定日期均已就绪时，返回用于自动执行快照的指标数 -->
+    <select id="countEnabledMetricsIfAllReady" resultType="int">
+        SELECT CASE WHEN COUNT(*) = COUNT(r.metric_id) THEN COUNT(*) ELSE 0 END
+        FROM skill_dependency_metric m
+        <!-- 保留缺失就绪记录的指标，利用指标和日期的联合唯一键避免重复计数 -->
+        LEFT JOIN skill_metric_readiness r
+          ON r.metric_id = m.id AND r.data_date = #{dataDate} AND r.status = 'READY'
+        WHERE m.enabled = TRUE
+    </select>
+
     <!-- 查某指标某数据日的就绪记录;返回 null 或 status != READY 即视为未就绪(门控卡住) -->
     <select id="selectMetricReadiness" resultMap="ReadinessMap">
         SELECT
