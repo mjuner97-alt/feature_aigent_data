@@ -310,6 +310,50 @@ public class IformOptionsService {
         return List.of(year + "年", (year - 1) + "年", (year - 2) + "年");
     }
 
+    // ==================== 窗口公开出口（qform 问数弹窗复用，2026/12/21 qform 方案 §5.5） ====================
+
+    /** 版本三年窗口（qform「按版本」时间范围选项），同 §5.4 口径。 */
+    public List<String> versionWindowOptions() {
+        return versionOptions();
+    }
+
+    /** 季度三年窗口（qform「按季度」时间范围选项），同 §5.4 口径。 */
+    public List<String> quarterWindowOptions() {
+        return quarterOptions();
+    }
+
+    /** 年度三年窗口（qform「按年度」时间范围选项），同 §5.4 口径。 */
+    public List<String> yearWindowOptions() {
+        return yearOptions();
+    }
+
+    /**
+     * 半年窗口（qform 新增轴「按半年」，2026/12/21 拍板⑦）：自然年对齐三年窗口——
+     * (最新在建年份-2)年上半年 → 最新在建半年，降序；在建不可用退化当前年锚点。
+     * 值域原样中文：「2026年上半年」「2026年下半年」。
+     */
+    public List<String> halfYearWindowOptions() {
+        YearMonth latest = latestInBuildMonth();
+        int endY;
+        int endH;
+        if (latest != null) {
+            endY = latest.getYear();
+            endH = latest.getMonthValue() <= 6 ? 1 : 2;
+        } else {
+            LocalDate now = LocalDate.now();
+            endY = now.getYear();
+            endH = now.getMonthValue() <= 6 ? 1 : 2;
+        }
+        List<String> out = new ArrayList<>();
+        for (int y = endY; y >= endY - 2; y--) {
+            int hStart = (y == endY) ? endH : 2;
+            for (int h = hStart; h >= 1; h--) {
+                out.add(y + "年" + (h == 1 ? "上" : "下") + "半年");
+            }
+        }
+        return out;
+    }
+
     private List<String> currentVersions() {
         VersionPlanKnowledgeHook hook = versionPlanHookProvider.getIfAvailable();
         return hook == null ? List.of() : hook.currentVersions();

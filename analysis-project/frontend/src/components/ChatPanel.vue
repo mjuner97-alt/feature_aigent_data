@@ -95,6 +95,23 @@
         :script-id="activeIformScriptId"
         @send-to-chat="handleIformSendToChat"
       />
+      <div v-if="qformModules.length > 0" :style="S.iformRow">
+        <el-dropdown trigger="click" @command="openQform">
+          <button :style="S.iformBtn">问数表单 ▾</button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="mod in qformModules" :key="mod.moduleKey" :command="mod.moduleKey">
+                {{ mod.title }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </div>
+      <QFormDialog
+        v-model="qformDialogVisible"
+        :module-key="activeQformModuleKey"
+        @send-to-chat="handleQformSendToChat"
+      />
     </div>
   </div>
 </template>
@@ -108,6 +125,9 @@ import ToolCallBlock from './ToolCallBlock.vue';
 import ActivityFeed from './ActivityFeed.vue';
 import Markdown from './Markdown.vue';
 import IFormDialog from './IFormDialog.vue';
+import QFormDialog from './QFormDialog.vue';
+import { listEnabledModules } from '../api/qform';
+import type { QFormModuleConfig, QFormScriptPayload } from '../types/qform';
 import { listEnabled } from '../api/iform';
 import type { IformFormConfig } from '../types/iform';
 
@@ -156,6 +176,24 @@ function openIform(scriptId: string) {
 function handleIformSendToChat(scriptId: string, params: Record<string, unknown>, summary: string) {
   iformDialogVisible.value = false;
   void sendMessage(summary, { scriptId, params });
+}
+
+// 问数表单入口 (问数方案 §8.2, 2026/12/21): 输入框上方「问数表单」下拉列出启用模块,
+// qform.enabled=false 时后端 404 → 静默降级为不显示。
+const qformModules = ref<QFormModuleConfig[]>([]);
+const qformDialogVisible = ref(false);
+const activeQformModuleKey = ref('');
+listEnabledModules().then(list => { qformModules.value = list; }).catch(() => { qformModules.value = []; });
+
+function openQform(moduleKey: string) {
+  activeQformModuleKey.value = moduleKey;
+  qformDialogVisible.value = true;
+}
+
+// 问数提交 (拍板⑤): scripts 数组走 /ai/chat 直执行轨, 复用多执行显示与逐文档围栏。
+function handleQformSendToChat(scripts: QFormScriptPayload[], summary: string) {
+  qformDialogVisible.value = false;
+  void sendMessage(summary, undefined, scripts);
 }
 
 const emit = defineEmits<{
@@ -225,7 +263,7 @@ async function handleSend() {
   await sendMessage(text);
 }
 
-async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }) {
+async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }, scripts?: QFormScriptPayload[]) {
   let convId = props.conversationId;
   if (!convId) {
     convId = (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -262,6 +300,7 @@ async function sendMessage(text: string, iform?: { scriptId: string; params: Rec
     conversationId: convId,
     user_id: props.userId,
     ...(iform ? { scriptId: iform.scriptId, iformParams: iform.params } : {}),
+    ...(scripts && scripts.length > 0 ? { scripts } : {}),
   };
 
   try {

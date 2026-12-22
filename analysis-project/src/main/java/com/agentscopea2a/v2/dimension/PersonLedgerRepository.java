@@ -534,6 +534,89 @@ public class PersonLedgerRepository {
         }
     }
 
+    /**
+     * Q11 维度值×部门域（2026/12/21 qform 问数弹窗方案 §5.3 下钻范围选项）：
+     * 按已选部门域过滤 DISTINCT 维度值；column 过 TRUTH_COLUMNS 白名单（统计组/产品线/应用）。
+     * depts 空 → 退化全量真值字典（同 {@link #dimensionTruthDictionary}）。
+     * 统计组固定排除 '离场'（同 Q9）。失败/查无 → 空列表（负缓存防反复打库，TTL 同 Q8）。
+     */
+    public List<String> dimensionValuesByDepts(String column, List<String> depts) {
+        if (column == null || !TRUTH_COLUMNS.contains(column)) {
+            throw new IllegalArgumentException("unsupported truth column: " + column);
+        }
+        List<String> ds = normalize(depts);
+        if (ds.isEmpty()) {
+            Set<String> dict = dimensionTruthDictionary(column);
+            return dict == null ? List.of() : dict.stream().sorted().toList();
+        }
+        String cacheKey = "Q11:" + column + ":" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedDepts cached = groupDeptCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.depts();
+        }
+        List<String> out = new ArrayList<>();
+        String exclude = column.equals("统计组") ? " AND \"" + column + "\" != '离场'" : "";
+        try {
+            jdbcTemplate.query("SELECT DISTINCT \"" + column + "\" FROM " + TABLE
+                            + " WHERE \"部门\" IN (" + placeholders(ds.size()) + ")"
+                            + " AND \"" + column + "\" IS NOT NULL" + exclude
+                            + " AND " + SNAPSHOT_FILTER,
+                    rs -> {
+                        String value = blankToNull(rs.getString(column));
+                        if (value != null && !out.contains(value)) {
+                            out.add(value);
+                        }
+                    }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository dimensionValuesByDepts({}, {}) failed (no options): {}",
+                    column, ds, ex.getMessage());
+            groupDeptCache.put(cacheKey, new CachedDepts(List.of(), now));
+            return List.of();
+        }
+        List<String> result = out.stream().sorted().toList();
+        groupDeptCache.put(cacheKey, new CachedDepts(result, now));
+        return result;
+    }
+
+    /**
+     * Q12 部门域→人员姓名清单（qform「按人」下钻选项，方案 §5.3）。
+     * depts 空 → 退化全量姓名字典。失败/查无 → 空列表（负缓存，TTL 同 Q8）。
+     */
+    public List<String> peopleByDepts(List<String> depts) {
+        List<String> ds = normalize(depts);
+        if (ds.isEmpty()) {
+            Set<String> dict = nameDictionary();
+            return dict == null ? List.of() : dict.stream().sorted().toList();
+        }
+        String cacheKey = "Q12:" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedDepts cached = groupDeptCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.depts();
+        }
+        List<String> out = new ArrayList<>();
+        try {
+            jdbcTemplate.query("SELECT DISTINCT \"姓名\" FROM " + TABLE
+                            + " WHERE \"部门\" IN (" + placeholders(ds.size()) + ")"
+                            + " AND \"姓名\" IS NOT NULL AND " + SNAPSHOT_FILTER,
+                    rs -> {
+                        String name = blankToNull(rs.getString("姓名"));
+                        if (name != null && !out.contains(name)) {
+                            out.add(name);
+                        }
+                    }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository peopleByDepts({}) failed (no options): {}",
+                    ds, ex.getMessage());
+            groupDeptCache.put(cacheKey, new CachedDepts(List.of(), now));
+            return List.of();
+        }
+        List<String> result = out.stream().sorted().toList();
+        groupDeptCache.put(cacheKey, new CachedDepts(result, now));
+        return result;
+    }
+
     /** 测试与运维口：清除缓存强制下次重读。 */
     public void invalidate() {
         userCache.clear();
