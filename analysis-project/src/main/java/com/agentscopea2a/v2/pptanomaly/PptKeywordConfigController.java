@@ -402,14 +402,14 @@ public class PptKeywordConfigController {
         requireRow(persistence.switchScopedDepartmentKeywordHandlers(typeId, name, setting.enabled()));
     }
 
-    /** 部门是否接收组织督办邮件，独立于经办人分配设置。 */
+    /** 部门是否接收逾期催复邮件，独立于经办人分配设置。 */
     public record SupervisorNotificationSwitch(boolean enabled) {}
 
     /**
-     * 保存部门督办邮件开关，成功返回 204，权限不足或配置不存在时拒绝更新。
+     * 保存部门催办通知开关，成功返回 204，权限不足或配置不存在时拒绝更新。
      * @param materialType 材料类型名称
      * @param department 部门名称
-     * @param setting 是否允许该部门接收督办通知
+     * @param setting 是否允许该部门接收催办通知
      * @param editor 当前登录的维护人
      */
     @PatchMapping("/departments/material-settings/supervisor-notification")

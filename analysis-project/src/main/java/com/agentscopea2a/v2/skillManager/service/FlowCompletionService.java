@@ -539,6 +539,9 @@ public class FlowCompletionService {
         String content = isFailure(execution)
             ? failureNotificationHtml(execution, failedNodes, scriptOwnerNames, automaticInitialFailure ? link : "")
             : notificationHtml(execution, notifyBodyTemplate);
+        // 仅自动失败首告在邮件主题中提醒处理，正文和报告名沿用执行快照。
+        String subject = FlowReportNaming.notificationTitle(execution);
+        if (automaticInitialFailure) subject = "【长任务执行失败，请尽快处理】" + subject;
         notificationDispatcher.enqueue(
             record,
             new NotificationPayload(
@@ -548,7 +551,7 @@ public class FlowCompletionService {
                 reportFileName(execution),
                 link,
                 execution.getFlowId(),
-                FlowReportNaming.notificationTitle(execution),
+                subject,
                 null,
                 null,
                 execution.getId(),

@@ -109,6 +109,7 @@ export async function overviewContext() {
 }
 /** 接口返回的事项、接收人、通知和反馈时间记录。 */
 export interface PptFeedbackRecord {
+  pendingForMe: boolean;
   recipientName: string | null;
   departments: string[];
   configurableTitle: string | null;
@@ -655,7 +656,7 @@ export async function updatePptScopedDepartmentSettings(department: string, mate
   if (!response.ok) await parse(response);
 }
 
-/** 按部门名称和材料类型保存督办邮件开关，成功无返回值，失败抛出接口错误。 */
+/** 按部门名称和材料类型保存逾期催复通知开关，成功无返回值，失败抛出接口错误。 */
 export async function switchPptSupervisorNotification(department: string, materialType: string, enabled: boolean) {
   const query = new URLSearchParams({ department, materialType });
   const response = await fetch(`${base}/keyword-config/departments/material-settings/supervisor-notification?${query}`, {

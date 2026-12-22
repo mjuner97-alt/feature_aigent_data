@@ -209,6 +209,21 @@ public class PptAnomalyService {
         if (archived) persistence.cancelBatchCompletionReports(batchId);
     }
 
+    /**
+     * 在独立批次事务内归档到期材料并撤销待发完成通知。
+     * @param batchId 扫描得到的批次主键
+     * @param now 本轮扫描的北京时间
+     */
+    @Transactional(GaussConfig.TX_NAME)
+    public void archiveBatchIfDue(long batchId, LocalDateTime now) {
+        // 与人工归档保持同一加锁顺序，避免与上传和发送事务交错。
+        if (persistence.lockBatch(batchId) == null) return;
+        persistence.lockBatchVersions(batchId);
+        if (persistence.archiveBatchIfDue(batchId, now) > 0) {
+            persistence.cancelBatchCompletionReports(batchId);
+        }
+    }
+
     /** 删除批次及其关联材料、事项和通知数据。 */
     @Transactional(GaussConfig.TX_NAME)
     public void deleteBatch(long batchId) {
@@ -292,6 +307,8 @@ public class PptAnomalyService {
             row.put("cloudDocFeedback", cloudDocFeedback);
             // 数据库记录原始名称、相对路径和内容校验值，文件位于 workspace 持久化目录。
             persistence.createVersion(row);
+            // 每次成功上传独立计时，重新识别和编辑反馈均不延长期限。
+            persistence.scheduleBatchArchive(batchId, uploadedAt.plusHours(120));
             long versionId = ((Number) row.get("id")).longValue();
             return new Version(versionId, batchId, versionNo, resolvedName, fileName, "UPLOADED", uploadedAt, userId);
         } catch (IOException e) {
@@ -359,7 +376,7 @@ public class PptAnomalyService {
     /** 反馈记录及接收人的姓名与部门展示信息。 */
     public record FeedbackRecord(PptAnomalyMapper.FeedbackRecordRow page, String recipientName, List<String> departments,
                                  String configurableTitle, Map<String, LocalDateTime> analysisNotificationTimes,
-                                 LocalDateTime noFeedbackNotifiedAt) {}
+                                 LocalDateTime noFeedbackNotifiedAt, boolean pendingForMe) {}
 
     /**
      * 按材料上传时间筛选反馈任务并补充通知信息。
@@ -431,8 +448,11 @@ public class PptAnomalyService {
                     if (row.findingId() == null) noFeedbackNotifiedAt = time.noFeedbackSentAt();
                 }
             }
+            // 多人经办时，部门尚未完成不代表当前登录人仍需反馈。
+            boolean pendingForMe = userId.equals(row.recipient()) && "PENDING_FEEDBACK".equals(row.status())
+                    && !Boolean.TRUE.equals(row.recipientCompleted());
             records.add(new FeedbackRecord(row, person == null ? null : person.name(), departments, configurableTitle,
-                    scopedTimes, noFeedbackNotifiedAt));
+                    scopedTimes, noFeedbackNotifiedAt, pendingForMe));
         }
         return records;
     }

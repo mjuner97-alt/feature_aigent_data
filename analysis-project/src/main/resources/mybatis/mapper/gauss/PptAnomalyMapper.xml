@@ -175,12 +175,18 @@
             WHERE v.id=#{versionId} AND <include refid="notificationEnabled"/>
         )
     </select>
-    <!-- 判断指定版本当前是否在允许提醒的时段内。 -->
+    <!-- 生成附件后复查部门催办开关和提醒时段。 -->
     <select id="materialOverdueReminderAllowed" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version v
             <include refid="feedbackReminderSettingsJoin"/>
             WHERE v.id=#{versionId} AND <include refid="overdueReminderAllowedNow"/>
+              AND NOT EXISTS (
+                  SELECT 1 FROM digital_qa_ppt_department_settings ds
+                  WHERE ds.material_type_id=COALESCE(v.notification_material_type_id,c.id)
+                    AND ds.department=#{department}
+                    AND ds.supervisor_notification=FALSE
+              )
         )
     </select>
     <!-- 关联批次材料类型和默认提醒设置。 -->
@@ -231,6 +237,13 @@
     <sql id="dueFeedbackReminder">
         f.status='PENDING_FEEDBACK'
         AND <include refid="overdueReminderAllowedNow"/>
+        <!-- 扫描和锁内复查都只排除明确关闭催办的部门，未配置时沿用默认开启。 -->
+        AND NOT EXISTS (
+            SELECT 1 FROM digital_qa_ppt_department_settings ds
+            WHERE ds.material_type_id=COALESCE(v.notification_material_type_id,c.id)
+              AND ds.department=<include refid="reminderDepartment"/>
+              AND ds.supervisor_notification=FALSE
+        )
         AND COALESCE(c.reminder_enabled,d.enabled,TRUE)=TRUE
         AND f.first_feedback_notified_at &lt;= CAST(#{now} AS TIMESTAMP) - <include refid="feedbackReminderInterval"/>
         AND (f.last_feedback_reminded_at IS NULL OR
@@ -388,7 +401,7 @@
                    SELECT 1 FROM digital_qa_ppt_material_version prior
                    WHERE prior.batch_id=v.batch_id AND prior.version_name=v.version_name
                      AND prior.version_no &lt; v.version_no
-               ) AS has_earlier_same_stage, b.archived
+               ) AS has_earlier_same_stage, b.archived, b.auto_archive_at
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
         WHERE v.id=#{versionId}
@@ -565,7 +578,9 @@
         <!-- 与反馈事务共用版本锁，归档期间完成的反馈不进入待发队列。 -->
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
-        WHERE v.id=#{versionId} AND b.archived=FALSE AND NOT EXISTS (
+        WHERE v.id=#{versionId} AND b.archived=FALSE
+          AND (b.auto_archive_at IS NULL OR b.auto_archive_at &gt;= #{now})
+          AND NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
             WHERE version_id=#{versionId} AND department=#{department} AND sent_by='SYSTEM_REPORT'
         )
@@ -873,8 +888,6 @@
         JOIN digital_qa_ppt_department_settings d ON d.material_type_id=t.id AND d.department=#{department}
         WHERE v.id=#{versionId} AND COALESCE(t.notification_enabled,TRUE)=TRUE
           AND (t.notification_fields &amp; 16) = 16
-          <!-- 入队和发送前共用此查询，关闭后也能拦截待发邮件。 -->
-          AND d.supervisor_notification = TRUE
     </select>
 
     <!-- 查询材料批次列表。 -->
@@ -893,7 +906,23 @@
 
     <!-- 批次归档状态适用于所有版本，不改变各版本的识别状态。 -->
     <update id="setBatchArchived">
-        UPDATE digital_qa_ppt_material_batch SET archived=#{archived} WHERE id=#{id}
+        UPDATE digital_qa_ppt_material_batch SET archived=#{archived}, auto_archive_at=NULL WHERE id=#{id}
+    </update>
+    <!-- 自动归档后上传新稿可重新计时，人工归档必须由用户取消。 -->
+    <update id="scheduleBatchArchive">
+        UPDATE digital_qa_ppt_material_batch SET archived=FALSE, auto_archive_at=#{deadline}
+        WHERE id=#{id} AND (archived=FALSE OR auto_archive_at IS NOT NULL)
+    </update>
+    <!-- 严格超过截止时间才归档，按索引顺序限制每轮处理量。 -->
+    <select id="dueArchiveBatches" resultType="long">
+        SELECT id FROM digital_qa_ppt_material_batch
+        WHERE archived=FALSE AND auto_archive_at &lt; #{now}
+        ORDER BY auto_archive_at, id LIMIT 100
+    </select>
+    <!-- 等待批次锁期间可能已上传新稿或手动取消归档，更新时再次核对。 -->
+    <update id="archiveBatchIfDue">
+        UPDATE digital_qa_ppt_material_batch SET archived=TRUE
+        WHERE id=#{id} AND archived=FALSE AND auto_archive_at &lt; #{now}
     </update>
     <!-- 归档时撤销待发完成邮件，避免取消归档后定时任务补发。 -->
     <delete id="cancelBatchCompletionReports">
@@ -2247,7 +2276,7 @@
             ignore_rules=#{settings.ignoreRules}
         <if test="updateFeedbackUrl">, feedback_url=#{settings.feedbackUrl,jdbcType=VARCHAR}</if>
     </insert>
-    <!-- 只更新当前材料类型和部门的督办通知开关。 -->
+    <!-- 只更新当前材料类型和部门的催办通知开关。 -->
     <update id="switchSupervisorNotification">
         UPDATE digital_qa_ppt_department_settings SET supervisor_notification=#{enabled}
         WHERE material_type_id=#{typeId} AND department=#{department}

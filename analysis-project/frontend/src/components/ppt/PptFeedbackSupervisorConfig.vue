@@ -20,7 +20,7 @@ const emit = defineEmits<{ changed: [] }>();
 const departments = ref<string[]>([]);
 const editableDepartments = ref<string[]>([]);
 const departmentSwitches = [
-  { field: 'supervisorNotification', label: '督办通知' },
+  { field: 'supervisorNotification', label: '催办通知' },
   { field: 'keywordHandlers', label: '关键字经办人' },
 ] as const;
 type DepartmentSwitch = typeof departmentSwitches[number];

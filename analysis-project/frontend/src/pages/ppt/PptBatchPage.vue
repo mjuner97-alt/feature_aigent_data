@@ -1094,11 +1094,11 @@ onMounted(async () => {
           <el-icon aria-hidden="true"><InfoFilled v-if="archiveBatch.archived" /><WarningFilled v-else /></el-icon>
           <div v-if="archiveBatch.archived">
             <strong>恢复自动发送反馈完成通知</strong>
-            <p>后续反馈完成时，系统将按原配置发送通知。归档期间的通知不会补发。</p>
+            <p>后续反馈完成时，系统将按原配置发送通知，归档期间的通知不会补发。上传新稿后，系统才会重新计算 5 天的归档期限。</p>
           </div>
           <div v-else>
             <strong>停止自动发送反馈完成通知</strong>
-            <p>归档后，该批次的所有版本仍可正常提交反馈。如需发送完成通知，请在反馈详情页点击「通知」。</p>
+            <p>归档后，所有版本仍可正常反馈和手动发送通知。手动归档后，即使上传新稿，也需手动取消归档才能恢复自动通知。</p>
           </div>
         </div>
       </template>

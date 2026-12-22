@@ -2,11 +2,14 @@ package com.agentscopea2a.v2.pptanomaly;
 
 import com.agentscopea2a.mapper.gauss.PptAnomalyMapper;
 import org.springframework.web.util.HtmlUtils;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 首次通知及循环提醒共用的部门经办人分析进度表。 */
+/** 分析通知、催办和结果报告共用的部门经办人反馈进度表。 */
 final class PptFeedbackMailTable {
     private PptFeedbackMailTable() {}
 
@@ -29,10 +32,15 @@ final class PptFeedbackMailTable {
                 .append("<thead><tr style=\"background:#edf2f7\"><th scope=\"col\">人员</th><th scope=\"col\">共涉及分析数</th><th scope=\"col\">已分析反馈数</th>");
         if (showPending) html.append("<th scope=\"col\">待分析数</th>");
         html.append("</tr></thead><tbody>");
-        rows.forEach((user, tasks) -> html.append(row(names.containsKey(user) ? names.get(user) + "（" + user + "）" : user,
-                List.copyOf(tasks.values()), false, false, showPending)));
-        if (!unassigned.isEmpty()) html.append(row("待分派", unassigned, false, true, showPending));
-        html.append("</tbody><tfoot>").append(row("合计", List.copyOf(items.values()), true, false, showPending)).append("</tfoot></table>");
+        var progress = new ArrayList<Progress>();
+        rows.forEach((user, tasks) -> progress.add(summarize(
+                names.containsKey(user) ? names.get(user) + "（" + user + "）" : user, tasks.values(), false)));
+        if (!unassigned.isEmpty()) progress.add(summarize("待分派", unassigned, true));
+        // 稳定排序保留同数量人员的首次出现顺序，合计按去重后的事项单独计算。
+        if (showPending) progress.sort(Comparator.comparingLong(Progress::pending).reversed());
+        progress.forEach(item -> html.append(row(item, false, showPending)));
+        html.append("</tbody><tfoot>").append(row(summarize("合计", items.values(), false), true, showPending))
+                .append("</tfoot></table>");
         return html.append("<p style=\"font-size:12px;color:#64748b\">按当前事项反馈状态统计。共同经办的事项分别计入各经办人，合计按事项去重；待分派事项单独列示。</p>").toString();
     }
 
@@ -41,13 +49,22 @@ final class PptFeedbackMailTable {
         return "CONFIRMED".equals(status) || "ADJUSTED".equals(status);
     }
 
-    /** 拼装邮件表格中的一条事项记录。 */
-    private static String row(String name, List<PptAnomalyMapper.FindingRow> items, boolean total, boolean unassigned, boolean showPending) {
-        long done = items.stream().filter(item -> isAnalyzed(item.status())).count();
-        String cell = unassigned ? "<td style=\"color:#b91c1c\">" : "<td>";
+    /** 每行只统计一次，排序与邮件展示使用相同的待分析数。 */
+    private record Progress(String name, int count, long pending, boolean unassigned) {}
+
+    private static Progress summarize(String name, Collection<PptAnomalyMapper.FindingRow> items, boolean unassigned) {
+        long pending = items.stream().filter(item -> !isAnalyzed(item.status())).count();
+        return new Progress(name, items.size(), pending, unassigned);
+    }
+
+    /** 保留待分派的原有醒目样式，待分析列仅对正数使用邮件兼容的内联红色。 */
+    private static String row(Progress item, boolean total, boolean showPending) {
+        String cell = item.unassigned() ? "<td style=\"color:#b91c1c\">" : "<td>";
+        String pendingCell = item.pending() > 0
+                ? "<td><strong style=\"color:#b91c1c\">" + item.pending() + "</strong></td>" : "<td>0</td>";
         return "<tr" + (total ? " style=\"font-weight:bold;background:#f8fafc\"" : "") + ">"
-                + cell + HtmlUtils.htmlEscape(name) + "</td>" + cell + items.size() + "</td>"
-                + cell + done + "</td>"
-                + (showPending ? cell + "<strong>" + (items.size() - done) + "</strong></td>" : "") + "</tr>";
+                + cell + HtmlUtils.htmlEscape(item.name()) + "</td>" + cell + item.count() + "</td>"
+                + cell + (item.count() - item.pending()) + "</td>"
+                + (showPending ? pendingCell : "") + "</tr>";
     }
 }

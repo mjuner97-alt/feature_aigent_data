@@ -11,6 +11,7 @@ import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignme
 
 /** 反馈列表中的一条原始事项记录。 */
 type Page = PptFeedbackRecord['page'] & {
+  pendingForMe: boolean;
   configurableTitle: string | null; recipientNames: string[]; recipientIds: string[]; completedIds: string[];
 };
 const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
@@ -86,8 +87,8 @@ const departments = computed(() => [...new Set(records.value.flatMap(record => r
 const recipients = computed(() => {
   const groups = new Map<string, Recipient>();
   for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes,
-    noFeedbackNotifiedAt } of records.value) {
-    const page = { ...recordPage, configurableTitle,
+    noFeedbackNotifiedAt, pendingForMe } of records.value) {
+    const page = { ...recordPage, configurableTitle, pendingForMe,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
       completedIds: recordPage.recipient && recordPage.recipientCompleted ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
@@ -122,6 +123,8 @@ const recipients = computed(() => {
       if (!previous) pages.set(page.findingId, { ...page });
       else pages.set(page.findingId, {
         ...previous, status: page.status ?? previous.status,
+        // 共同经办人返回顺序不固定，合并同一事项时保留本人的待反馈标记。
+        pendingForMe: previous.pendingForMe || page.pendingForMe,
         recipientNames: [...new Set([...previous.recipientNames, ...page.recipientNames])],
         recipientIds: [...new Set([...previous.recipientIds, ...page.recipientIds])],
         // 同一经办人可能对应多条通知，分子和分母都按账号去重。
@@ -139,6 +142,7 @@ const recipients = computed(() => {
     const completed = currentPages.filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     return {
       ...group, pages: [...pages.values()], detailPages, total: currentPages.length, completed,
+      myPending: currentPages.filter(page => page.pendingForMe).length,
       noFeedback: group.configuredDepartment && currentPages.length === 0,
       archived: detailPages.length - currentPages.length,
       hasNotice: group.pages.some(page => page.noticeKind),
@@ -374,6 +378,9 @@ onMounted(load);
         <template #default="{ row }">
           {{ row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
         </template>
+      </el-table-column>
+      <el-table-column label="待我反馈" width="104" align="center">
+        <template #default="{ row }">{{ row.myPending }}项</template>
       </el-table-column>
       <el-table-column label="分析结果通知时间" width="166" align="center">
         <template #default="{ row }">

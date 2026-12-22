@@ -161,14 +161,21 @@ public interface PptAnomalyMapper {
     int renameBatchMaterialType(@Param("previousName") String previousName, @Param("name") String name);
     /** 判断指定材料版本是否启用自动通知。 */
     boolean materialNotificationsEnabled(@Param("versionId") long versionId);
-    /** 判断指定版本当前是否在允许提醒的时段内。 */
-    boolean materialOverdueReminderAllowed(@Param("versionId") long versionId, @Param("now") java.time.LocalDateTime now,
+    /**
+     * 发送前复查部门催办开关和提醒时段。
+     * @param versionId 材料版本 ID
+     * @param department 本次催复的反馈部门
+     * @param now 当前北京时间
+     * @param weekMinute 本周已过的分钟数
+     * @return 当前允许向该部门发送催复时为 true
+     */
+    boolean materialOverdueReminderAllowed(@Param("versionId") long versionId, @Param("department") String department,
+                                           @Param("now") java.time.LocalDateTime now, @Param("weekMinute") int weekMinute);
     /** 列出仍有待发送分析通知的版本。 */
-                                           @Param("weekMinute") int weekMinute);
     List<Long> pendingInitialNoticeVersions();
 
     /** 版本邮件标题信息和所属批次的归档状态，供反馈详情及通知发送共用。 */
-    record NoticeMaterial(String fileName, int versionNo, String versionName, boolean hasEarlierSameStage, boolean archived) {
+    record NoticeMaterial(String fileName, int versionNo, String versionName, boolean hasEarlierSameStage, boolean archived, LocalDateTime autoArchiveAt) {
         /** 返回去掉扩展名并补齐稿件阶段的材料名称。 */
         public String mailLabel() {
             String stage = "初稿".equals(versionName) || "终稿".equals(versionName)
@@ -218,8 +225,15 @@ public interface PptAnomalyMapper {
                                                   @Param("departments") List<String> departments);
     /** 待发送报告队列项，用通知类型区分完成报告、督办报告和零事项通知。 */
     record PendingReport(long id, long versionId, String department, PptNotificationType notificationType) {}
-    /** 按版本和部门登记待发送的反馈完成报告。 */
-    int enqueueCompletionReport(@Param("versionId") long versionId, @Param("department") String department);
+    /**
+     * 为未归档且未过期的批次登记待发送的反馈完成报告。
+     * @param versionId 材料版本主键
+     * @param department 完成反馈的部门
+     * @param now 当前北京时间
+     * @return 新增待发报告数
+     */
+    int enqueueCompletionReport(@Param("versionId") long versionId, @Param("department") String department,
+                                @Param("now") LocalDateTime now);
     /** 版本锁内按部门登记组织督办报告，避免重复排队。 */
     int enqueueSupervisorReport(@Param("versionId") long versionId, @Param("department") String department);
     /** 查询指定版本材料类型在部门配置中维护的部门，返回去重后的名称。 */
@@ -400,6 +414,29 @@ public interface PptAnomalyMapper {
      * @return 取消的待发邮件数
      */
     int cancelBatchCompletionReports(@Param("id") long id);
+
+    /**
+     * 为新稿重置计时并恢复自动归档的批次，保留手动归档。
+     * @param id 已加锁的批次主键
+     * @param deadline 新稿上传满五天的北京时间
+     * @return 更新行数，手动归档时为零
+     */
+    int scheduleBatchArchive(@Param("id") long id, @Param("deadline") LocalDateTime deadline);
+
+    /**
+     * 按到期顺序读取待归档批次。
+     * @param now 本轮扫描北京时间
+     * @return 最多一百个批次主键
+     */
+    List<Long> dueArchiveBatches(@Param("now") LocalDateTime now);
+
+    /**
+     * 在批次锁内复核期限并标记自动归档，保留期限以区别于人工归档。
+     * @param id 批次主键
+     * @param now 本轮扫描北京时间
+     * @return 已归档或上传新稿导致期限改变时返回零，否则返回一
+     */
+    int archiveBatchIfDue(@Param("id") long id, @Param("now") LocalDateTime now);
 
     /** 按固定顺序锁定待处理批次的全部材料版本。 */
     List<Long> lockBatchVersions(@Param("id") long id);
@@ -841,10 +878,10 @@ public interface PptAnomalyMapper {
     /** 删除指定材料类型与部门的独立配置。 */
                                      @Param("updateFeedbackUrl") boolean updateFeedbackUrl);
     /**
-     * 单独更新督办邮件开关，保留该部门的督办人及其他配置。
+     * 单独更新催办通知开关，保留该部门的督办人及其他配置。
      * @param typeId 材料类型 ID
      * @param department 部门名称
-     * @param enabled 是否允许发送组织督办邮件
+     * @param enabled 是否允许发送逾期催复邮件
      * @return 更新的配置行数
      */
     int switchSupervisorNotification(@Param("typeId") long typeId, @Param("department") String department,
