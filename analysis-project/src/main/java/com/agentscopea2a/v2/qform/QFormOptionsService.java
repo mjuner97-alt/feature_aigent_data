@@ -46,12 +46,17 @@ public class QFormOptionsService {
 
     /** 下钻范围选项（按维度；不下钻为空）。 */
     public record QFormDefaults(List<String> statDim, String drillDim, List<String> drillValues,
+                                Map<String, List<String>> drillValuesByDim,
                                 String timeType, String timeValue) {}
+
+    /** 按人成对选项 (拍板⑪): 展示 label=姓名(统一认证号), 回传脚本仅 perNo。 */
+    public record PersonOption(String name, String perNo, String label) {}
 
     public record QFormOptions(List<String> statDimOptions,
                                List<String> statDimDefault,
                                List<String> drillDimOptions,
                                Map<String, List<String>> drillOptionsByDim,
+                               List<PersonOption> personOptions,
                                Map<String, List<String>> timeOptionsByType,
                                QFormDefaults defaults) {}
 
@@ -76,6 +81,12 @@ public class QFormOptionsService {
         drillOptions.put("按人", personLedgerRepository.peopleByDepts(domain));
         drillOptions.put("不下钻", List.of());
 
+        // 拍板⑪ (2026/12/22): 按人下拉展示 姓名(统一认证号), 回传脚本仅统一认证号
+        List<PersonOption> personOptions = personLedgerRepository.peopleWithPerNoByDepts(domain)
+                .stream()
+                .map(p -> new PersonOption(p.name(), p.perNo(), p.name() + "(" + p.perNo() + ")"))
+                .toList();
+
         Map<String, List<String>> timeOptions = new LinkedHashMap<>();
         timeOptions.put("按版本", iformOptionsService.versionWindowOptions());
         timeOptions.put("按季度", iformOptionsService.quarterWindowOptions());
@@ -87,10 +98,38 @@ public class QFormOptionsService {
                 ? "" : timeOptions.get(TIME_TYPE_DEFAULT).get(0);
         List<String> defaultDrillValues =
                 drillOptions.get(DRILL_DEFAULT) == null ? List.of() : drillOptions.get(DRILL_DEFAULT);
+
+        // 拍板⑫ (2026/12/22): 下钻范围默认勾选本人所在 (台账 Q1) ∩ 部门域选项; 空交集兜底全选。
+        // 按人默认=本人统一认证号 (userId 即认证号)。
+        PersonLedgerRepository.PersonLedgerRow row = personLedgerRepository.byUserId(userId);
+        List<String> ownGroups = row == null ? List.of() : row.groups();
+        List<String> ownProducts = row == null ? List.of() : row.productLines();
+        List<String> ownApps = row == null ? List.of() : row.apps();
+        Map<String, List<String>> drillValuesByDim = new LinkedHashMap<>();
+        drillValuesByDim.put("统计组", intersectOrAll(ownGroups, drillOptions.get("统计组")));
+        drillValuesByDim.put("产品线", intersectOrAll(ownProducts, drillOptions.get("产品线")));
+        drillValuesByDim.put("应用", intersectOrAll(ownApps, drillOptions.get("应用")));
+        boolean selfInDomain = personOptions.stream().anyMatch(p -> p.perNo().equals(userId));
+        drillValuesByDim.put("按人", selfInDomain
+                ? List.of(userId)
+                : personOptions.stream().map(PersonOption::perNo).toList());
+        drillValuesByDim.put("不下钻", List.of());
+        defaultDrillValues = drillValuesByDim.get(DRILL_DEFAULT);
+
         QFormDefaults defaults = new QFormDefaults(statDimDefault, DRILL_DEFAULT,
-                defaultDrillValues, TIME_TYPE_DEFAULT, defaultTimeValue);
+                defaultDrillValues, Map.copyOf(drillValuesByDim), TIME_TYPE_DEFAULT, defaultTimeValue);
         return new QFormOptions(STAT_DIM_OPTIONS, statDimDefault, DRILL_DIM_OPTIONS,
-                Map.copyOf(drillOptions), Map.copyOf(timeOptions), defaults);
+                Map.copyOf(drillOptions), List.copyOf(personOptions), Map.copyOf(timeOptions), defaults);
+    }
+
+    /** 拍板⑫: 下钻范围默认 = 本人所在 ∩ 部门域选项 (保选项域原序); 空交集兜底全选。 */
+    private static List<String> intersectOrAll(List<String> own, List<String> domainOptions) {
+        List<String> domain = domainOptions == null ? List.of() : domainOptions;
+        if (own == null || own.isEmpty()) {
+            return List.copyOf(domain);
+        }
+        List<String> hit = domain.stream().filter(own::contains).toList();
+        return hit.isEmpty() ? List.copyOf(domain) : hit;
     }
 
     /** 统计维度默认值：本人所在部门 ∩ 8 部门清单（按清单序；查无此人/不在清单 → 空）。 */

@@ -51,8 +51,17 @@ export interface QFormDefaults {
   statDim: string[];
   drillDim: string;
   drillValues: string[];
+  /** 拍板⑫: 各下钻维度的默认勾选 (本人所在 ∩ 部门域, 空交集兜底全选, 后端算好) */
+  drillValuesByDim: Record<string, string[]>;
   timeType: string;
   timeValue: string;
+}
+
+/** 按人成对选项 (拍板⑪): 展示 姓名(统一认证号), 回传脚本仅 perNo */
+export interface QFormPersonOption {
+  name: string;
+  perNo: string;
+  label: string;
 }
 
 /** 表单选项与默认值 (后端 QFormOptionsService.QFormOptions, 默认值后端算好) */
@@ -60,8 +69,10 @@ export interface QFormOptions {
   statDimOptions: string[];
   statDimDefault: string[];
   drillDimOptions: string[];
-  /** 下钻范围选项, key ∈ 统计组/产品线/应用/按人/不下钻 (按已选部门域过滤) */
+  /** 下钻范围选项, key ∈ 统计组/产品线/应用/不下钻 (按已选部门域过滤); 按人走 personOptions */
   drillOptionsByDim: Record<string, string[]>;
+  /** 按人成对选项 (拍板⑪): 展示 姓名(认证号), 回传仅统一认证号; 随已选部门域过滤 */
+  personOptions: QFormPersonOption[];
   /** 时间范围选项, key ∈ 按版本/按季度/按半年/按年度/按日期 (按日期恒空=日历控件) */
   timeOptionsByType: Record<string, string[]>;
   defaults: QFormDefaults;

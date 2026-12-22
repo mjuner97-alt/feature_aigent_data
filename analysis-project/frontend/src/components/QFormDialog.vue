@@ -71,8 +71,13 @@ const drillDimOptions = computed(() =>
 
 const drillValueOptions = computed(() =>
   options.value?.drillOptionsByDim?.[drillDim.value] ?? []);
-const personOptions = computed(() =>
-  options.value?.drillOptionsByDim?.['按人'] ?? []);
+// 拍板⑪: 按人走结构化成对选项 — 展示 姓名(统一认证号), 选中值/回传脚本仅统一认证号
+const personEntries = computed(() => options.value?.personOptions ?? []);
+const personLabelByNo = computed(() => {
+  const m: Record<string, string> = {};
+  for (const o of personEntries.value) m[o.perNo] = o.label;
+  return m;
+});
 
 /** 任一已选指标支持到人 (drillToPerson 由配置页按 params_schema 人名参数自动识别, 非手动开关)。
  * 统计组下钻时: 有支持方在场才显示二级选人面板 (需求 1.1: 仅整体缺陷密度类指标可选人)。 */
@@ -142,22 +147,31 @@ function todayStr(): string {
   return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
-// 统计维度变化 → 下钻选项随部门域惰性刷新 (方案 §7.1), 默认全选新域
+// 统计维度变化 → 下钻选项随部门域惰性刷新 (方案 §7.1), 默认按拍板⑫本人所在∩新域
 watch(statDim, async (next) => {
   try {
     const opts = await getQFormOptions(props.moduleKey, next);
     options.value = opts;
-    drillValues.value = [...(opts.drillOptionsByDim?.[drillDim.value] ?? [])];
+    drillValues.value = ownDefaultsFor(drillDim.value, opts);
   } catch {
     /* 保留原选项 */
   }
 });
 
-// 下钻维度变化 → 换选项源并默认全选; 人员选择清空
+// 下钻维度变化 → 换选项源并按拍板⑫默认勾本人所在 (空交集后端已兜底全选); 人员选择清空
 watch(drillDim, (next) => {
   personValues.value = [];
-  drillValues.value = [...(options.value?.drillOptionsByDim?.[next] ?? [])];
+  drillValues.value = ownDefaultsFor(next, options.value);
 });
+
+/** 拍板⑫: 取后端算好的各维度默认勾选 (本人所在 ∩ 域); 兜底域内全选。 */
+function ownDefaultsFor(dim: string, opts: QFormOptions | undefined): string[] {
+  const own = opts?.defaults?.drillValuesByDim?.[dim];
+  if (own && own.length > 0) return [...own];
+  return dim === '按人'
+    ? (opts?.personOptions ?? []).map(o => o.perNo)
+    : [...(opts?.drillOptionsByDim?.[dim] ?? [])];
+}
 
 // 时间维度变化 → 换选项源并回默认; 按日期回今天
 watch(timeType, (next) => {
@@ -269,9 +283,14 @@ function buildSummary(): string {
   if (drillDim.value === '不下钻') {
     lines.push('下钻维度: 不下钻');
   } else {
-    const parts = [`下钻维度: ${drillDim.value}`, `下钻范围: ${drillValues.value.join('、')}`];
+    // 拍板⑪: 选人值为统一认证号, 摘要里回显 姓名(认证号) 便于人读
+    const noLabel = (v: string) => personLabelByNo.value[v] || v;
+    const rangeText = drillDim.value === '按人'
+      ? drillValues.value.map(noLabel).join('、')
+      : drillValues.value.join('、');
+    const parts = [`下钻维度: ${drillDim.value}`, `下钻范围: ${rangeText}`];
     if (showPersonPanel.value && personValues.value.length > 0) {
-      parts.push(`人员: ${personValues.value.join('、')}`);
+      parts.push(`人员: ${personValues.value.map(noLabel).join('、')}`);
     }
     lines.push(parts.join('，'));
   }
@@ -320,13 +339,18 @@ watch(visible, (v) => {
         <el-form-item v-if="drillDim !== '不下钻'" label="下钻范围">
           <div style="width: 100%">
             <el-select v-model="drillValues" multiple filterable style="width: 100%"
-              :placeholder="drillDim === '按人' ? '人员多选，默认全选' : '默认全选，可多选'">
-              <el-option v-for="opt in drillValueOptions" :key="opt" :label="opt" :value="opt" />
+              :placeholder="drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认全选' : '默认全选，可多选'">
+              <template v-if="drillDim === '按人'">
+                <el-option v-for="o in personEntries" :key="o.perNo" :label="o.label" :value="o.perNo" />
+              </template>
+              <template v-else>
+                <el-option v-for="opt in drillValueOptions" :key="opt" :label="opt" :value="opt" />
+              </template>
             </el-select>
             <div v-if="showPersonPanel" style="margin-top: 8px">
               <el-select v-model="personValues" multiple filterable style="width: 100%"
-                :placeholder="`组内人员（选择个人仅为整体缺陷密度使用）`">
-                <el-option v-for="opt in personOptions" :key="opt" :label="opt" :value="opt" />
+                :placeholder="`组内人员（姓名/认证号模糊搜索，选择个人仅为整体缺陷密度使用）`">
+                <el-option v-for="o in personEntries" :key="o.perNo" :label="o.label" :value="o.perNo" />
               </el-select>
             </div>
           </div>

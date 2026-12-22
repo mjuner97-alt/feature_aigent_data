@@ -138,6 +138,13 @@ public class PersonLedgerRepository {
 
     private record CachedDepts(List<String> depts, long at) {}
 
+    /** 姓名+统一认证号 成对选项缓存 (问数方案拍板⑪: 按人下拉展示 姓名(认证号), 回传仅认证号)。 */
+    public record PersonPair(String name, String perNo) {}
+
+    private record CachedPairs(List<PersonPair> pairs, long at) {}
+
+    private final Map<String, CachedPairs> pairCache = new ConcurrentHashMap<>();
+
     // Q8 维度值→部门 per-key TTL 缓存（失败负缓存防反复打库）
     private final Map<String, CachedDepts> groupDeptCache = new ConcurrentHashMap<>();
 
@@ -617,10 +624,50 @@ public class PersonLedgerRepository {
         return result;
     }
 
+    /**
+     * Q12P 按部门域取 (姓名, 统一认证号) 成对清单 (问数方案拍板⑪, 2026/12/22)。
+     * DISTINCT 到 (姓名, 认证号) 粒度: 重名不同认证号各自成行; 同认证号兼岗合并去重。
+     * 按姓名排序; 失败/查无 → 空列表。展示层拼 姓名(认证号), 回传脚本仅统一认证号。
+     */
+    public List<PersonPair> peopleWithPerNoByDepts(List<String> depts) {
+        List<String> ds = normalize(depts);
+        String cacheKey = "Q12P:" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedPairs cached = pairCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.pairs();
+        }
+        List<PersonPair> out = new ArrayList<>();
+        try {
+            String sql = "SELECT DISTINCT \"姓名\", \"统一认证号\" FROM " + TABLE
+                    + " WHERE \"姓名\" IS NOT NULL AND \"统一认证号\" IS NOT NULL AND " + SNAPSHOT_FILTER
+                    + (ds.isEmpty() ? "" : " AND \"部门\" IN (" + placeholders(ds.size()) + ")");
+            jdbcTemplate.query(sql, rs -> {
+                String name = blankToNull(rs.getString("姓名"));
+                String perNo = blankToNull(rs.getString("统一认证号"));
+                if (name != null && perNo != null && out.stream().noneMatch(p -> p.perNo().equals(perNo))) {
+                    out.add(new PersonPair(name, perNo));
+                }
+            }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository peopleWithPerNoByDepts({}) failed (no options): {}",
+                    ds, ex.getMessage());
+            pairCache.put(cacheKey, new CachedPairs(List.of(), now));
+            return List.of();
+        }
+        List<PersonPair> result = out.stream()
+                .sorted(java.util.Comparator.comparing(PersonPair::name)
+                        .thenComparing(PersonPair::perNo))
+                .toList();
+        pairCache.put(cacheKey, new CachedPairs(result, now));
+        return result;
+    }
+
     /** 测试与运维口：清除缓存强制下次重读。 */
     public void invalidate() {
         userCache.clear();
         groupDeptCache.clear();
+        pairCache.clear();
         synchronized (lock) {
             nameDictionary = null;
             dictExpireAt = 0;
