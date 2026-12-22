@@ -608,9 +608,13 @@
     <select id="countEnabledMetricsIfAllReady" resultType="int">
         SELECT CASE WHEN COUNT(*) = COUNT(r.metric_id) THEN COUNT(*) ELSE 0 END
         FROM skill_dependency_metric m
-        <!-- 保留缺失就绪记录的指标，利用指标和日期的联合唯一键避免重复计数 -->
-        LEFT JOIN skill_metric_readiness r
-          ON r.metric_id = m.id AND r.data_date = #{dataDate} AND r.status = 'READY'
+        <!-- 不同数据日期的指标可能同一天就绪，按实际到达时间筛选并按指标去重 -->
+        LEFT JOIN (
+            SELECT DISTINCT metric_id
+            FROM skill_metric_readiness
+            WHERE ready_at >= #{startAt} AND ready_at &lt; #{endAt}
+              AND status = 'READY'
+        ) r ON r.metric_id = m.id
         WHERE m.enabled = TRUE
     </select>
 

@@ -265,11 +265,14 @@ public class FlowExecutionService {
     @Transactional("gaussCustomerTransactionManager")
     public void triggerReadyFlows(Long metricId, LocalDate dataDate) {
         if (!schedulerGuard.isAllowed()) return;
-        // 同一回调共享一次全局统计，避免按流程或团队重复查询全部启用指标。
-        int globalReadyCount = mapper.countEnabledMetricsIfAllReady(dataDate);
+        // 按北京时间统计今天实际收到的指标，避免跨天延迟回调用今天的状态放行旧任务。
+        LocalDate today = LocalDate.now(clock);
+        int globalReadyCount = today.equals(dataDate)
+            ? mapper.countEnabledMetricsIfAllReady(today.atStartOfDay(), today.plusDays(1).atStartOfDay())
+            : 0;
         for (SkillFlow flow : mapper.selectAllEnabledFlows()) {
             if (!Boolean.TRUE.equals(flow.getAutoTriggerEnabled())) continue;
-            if (flow.getTeamReportJson() != null && !LocalDate.now(clock).equals(dataDate)) continue;
+            if (flow.getTeamReportJson() != null && !today.equals(dataDate)) continue;
             if (!SkillJobService.runsOn(flow.getScheduleRules(), dataDate.getDayOfWeek())) continue;
             String conversationId = "auto:" + flow.getId() + ":" + dataDate;
             // 自动指标触发必须等全部依赖指标 READY 后才创建执行。

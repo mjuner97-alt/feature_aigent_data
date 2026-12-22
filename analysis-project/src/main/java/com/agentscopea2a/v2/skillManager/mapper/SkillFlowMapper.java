@@ -211,10 +211,14 @@ public interface SkillFlowMapper {
 
     /**
      * 判断无显式指标依赖的长任务能否随本次回调启动。
-     * @param dataDate 回调对应的数据日期
+     * @param startAt 北京时间当天零点，包含
+     * @param endAt 北京时间次日零点，不包含
      * @return 全部启用指标均已就绪时返回启用数量，否则返回零（含无启用指标）
      */
-    int countEnabledMetricsIfAllReady(@Param("dataDate") LocalDate dataDate);
+    int countEnabledMetricsIfAllReady(
+        @Param("startAt") LocalDateTime startAt,
+        @Param("endAt") LocalDateTime endAt
+    );
 
     /** 查某指标某数据日的就绪记录;null 或 status != READY 即视为未就绪(门控卡住)。 */
     SkillMetricReadiness selectMetricReadiness(@Param("metricId") Long metricId, @Param("dataDate") LocalDate dataDate);
