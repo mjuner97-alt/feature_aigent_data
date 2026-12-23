@@ -92,10 +92,10 @@ public class PptFeedbackNotifier {
         return persistence.materialNotificationsEnabled(versionId);
     }
 
-    /** 用北京时间判断当前是否允许发送逾期催复。 */
-    private boolean overdueReminderAllowed(long versionId) {
+    /** 发送前按部门复查催办开关和北京时间提醒时段。 */
+    private boolean overdueReminderAllowed(long versionId, String department) {
         var now = LocalDateTime.now(CHINA);
-        return persistence.materialOverdueReminderAllowed(versionId, now, weekMinute(now));
+        return persistence.materialOverdueReminderAllowed(versionId, department, now, weekMinute(now));
     }
 
     /** 在业务事务提交后排队发送指定版本通知，并保留本次请求地址。 */
@@ -151,7 +151,7 @@ public class PptFeedbackNotifier {
             if (items.isEmpty()) {
                 if (includeEmpty) emptyDepartments.add(department);
             } else if (items.stream().allMatch(item -> PptFeedbackMailTable.isAnalyzed(item.status()))) {
-                queued |= persistence.enqueueCompletionReport(versionId, department) > 0;
+                queued |= persistence.enqueueCompletionReport(versionId, department, LocalDateTime.now(CHINA)) > 0;
             }
         }
         if (!emptyDepartments.isEmpty()) {
@@ -282,6 +282,13 @@ public class PptFeedbackNotifier {
         }
         var cc = configuredRecipients(saved.ccJson()).stream().filter(id -> !to.contains(id)).toList();
         var material = persistence.noticeMaterial(version);
+        // 在版本锁内复核归档状态，不影响手动通知和其他邮件。
+        // 定时扫描可能尚未处理刚到期的批次，发送时同步核对期限。
+        if (material.archived() || (material.autoArchiveAt() != null
+                && LocalDateTime.now(CHINA).isAfter(material.autoArchiveAt()))) {
+            persistence.cancelReport(report.id());
+            return;
+        }
         String label = material.mailLabel();
         String url = link(version, department, baseUrl);
         String subject = reportSubject(material, department, analysis.findingCount(), analysis.pendingCount());
@@ -726,7 +733,7 @@ public class PptFeedbackNotifier {
         var payload = new NotificationPayload("HTML", body, null, null, url, null, subject,
                 null, null, version, "SUCCESS", LocalDateTime.now(CHINA), to, "METRIC", cc);
         LocalDateTime sentAt = null;
-        if (!overdueReminderAllowed(version)) return;
+        if (!overdueReminderAllowed(version, department)) return;
         try {
             sender.sendWithFiles(payload, files, LOCAL_HTML_DIRECTORY);
             sentAt = LocalDateTime.now(CHINA);

@@ -240,6 +240,10 @@ const notifyDepartments = computed(() => {
   return [...new Set(related.length ? matched : own)];
 });
 
+// 提示文案和通知入口共用权限条件，避免引导只读用户点击不可见的按钮。
+const canNotify = computed(() => findings.value.length > 0 && notifyDepartments.value.length > 0
+  && !readOnly.value && !error.value);
+
 /** 初始化手动通知表单并载入部门默认名单。 */
 function openNotification() {
   if (notifyLoading.value || !notifyDepartments.value.length) return;
@@ -668,6 +672,10 @@ onMounted(async () => {
     <header class="page-header">
       <div>
         <h2>{{ pageTitle }}</h2>
+        <div v-if="directory?.archived && !error" class="archive-note">
+          <strong><el-icon aria-hidden="true"><InfoFilled /></el-icon>材料已归档</strong>
+          <span>反馈完成后不再自动通知。<template v-if="canNotify">可点击「通知」手动发送。</template></span>
+        </div>
       </div>
       <div class="page-actions">
         <span v-if="notificationSentAt && !error" class="notification-time">
@@ -677,7 +685,7 @@ onMounted(async () => {
         </span>
         <el-button v-if="canAddFinding && !error" type="primary"
           :disabled="loading || saving" @click="addingFinding = true">新增事项</el-button>
-        <el-button v-if="findings.length && notifyDepartments.length && !readOnly && !error" :disabled="loading || notifying"
+        <el-button v-if="canNotify" :disabled="loading || notifying"
           :loading="notifyLoading" @click="openNotification">通知</el-button>
         <el-button v-if="findings.length && !error && !directory?.departmentViewOnly" :disabled="loading" :loading="exporting"
           @click="exportFeedback">导出</el-button>
@@ -912,6 +920,21 @@ onMounted(async () => {
 }
 .notification-time .el-icon { color: #466587; font-size: 14px; }
 .notification-time time { color: #233d60; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.archive-note {
+  display: flex; align-items: center; gap: 14px; width: fit-content;
+  margin: 12px 0 4px; padding: 9px 15px; border-radius: 8px;
+  background: #fff7e8; color: #625443; font-size: 13px; line-height: 22px;
+}
+.archive-note strong {
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+  color: #914c08; font-weight: 600;
+}
+.archive-note .el-icon { color: #ba680c; font-size: 16px; }
+.archive-note span { padding-left: 14px; border-left: 1px solid #ecd6b2; }
+@media (max-width: 640px) {
+  .archive-note { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .archive-note span { padding-left: 23px; border-left: 0; }
+}
 .page-header h2 { margin: 0; font-size: 24px; color: #142441; }
 .page-header > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .ppt-page p { margin: 0; color: #52627a; font-size: 13px; }

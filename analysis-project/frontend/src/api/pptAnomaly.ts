@@ -109,6 +109,7 @@ export async function overviewContext() {
 }
 /** 接口返回的事项、接收人、通知和反馈时间记录。 */
 export interface PptFeedbackRecord {
+  pendingForMe: boolean;
   recipientName: string | null;
   departments: string[];
   configurableTitle: string | null;
@@ -346,7 +347,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
   if (department) query.set('department', department);
   if (!includeOriginalTitles) query.set('includeOriginalTitles', 'false');
   return parse<{
-    fileName: string; materialMailLabel: string; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
+    fileName: string; materialMailLabel: string; archived: boolean; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
@@ -516,6 +517,13 @@ async function parse<T>(response: Response, fallback?: string): Promise<T> {
 }
 /** 创建一次例会的材料批次。 */
 export async function createBatch(name:string){return parse<{id:number;name:string}>(await fetch(`${base}/batches`,{method:'POST',headers:jsonHeaders(),body:JSON.stringify({name})}))}
+/** 按批次 ID 设置归档状态，返回已保存的状态，失败时抛出接口错误。 */
+export async function setBatchArchived(batchId: number, archived: boolean) {
+  return parse<{ archived: boolean }>(await fetch(`${base}/batches/${batchId}/archive?archived=${archived}`, {
+    method: 'PUT', headers: headers(),
+  }));
+}
+
 /** 提交材料批次删除请求。 */
 export async function deleteBatch(batchId: number) {
   return parse<{ deleted: boolean }>(await fetch(`${base}/batches/${batchId}`, {
@@ -527,6 +535,12 @@ export async function deleteBatch(batchId: number) {
 /** 读取可选择的材料批次。 */
 export async function listBatches() {
   return parse<PptBatch[]>(await fetch(`${base}/batches`, { headers: headers() }));
+}
+/** 获取指定版本的实时催办文案，切换批次时可通过 signal 取消请求。 */
+export async function getFeedbackReminderText(versionId: number, signal: AbortSignal) {
+  return parse<{ text: string }>(await fetch(`${base}/versions/${versionId}/feedback-reminder-text`, {
+    headers: headers(), cache: 'no-store', signal,
+  }));
 }
 /** 读取批次最新版本及文件摘要。 */
 export async function listBatchSummaries() {
@@ -621,6 +635,7 @@ export interface PptScopedDepartmentSettings {
   supervisors: { userId: string; name: string; depts: string[] }[];
   ignoreSettings: PptDepartmentIgnoreSettings;
   keywordHandlers: boolean;
+  supervisorNotification: boolean;
   feedbackUrl?: string | null;
 }
 
@@ -637,6 +652,15 @@ export async function updatePptScopedDepartmentSettings(department: string, mate
   const method = settings ? 'enabled' in settings ? 'PATCH' : 'PUT' : 'DELETE';
   const response = await fetch(`${base}/keyword-config/departments/material-settings?${new URLSearchParams({ department, materialType })}`, {
     method, headers: jsonHeaders(), body: settings ? JSON.stringify(settings) : undefined,
+  });
+  if (!response.ok) await parse(response);
+}
+
+/** 按部门名称和材料类型保存逾期催复通知开关，成功无返回值，失败抛出接口错误。 */
+export async function switchPptSupervisorNotification(department: string, materialType: string, enabled: boolean) {
+  const query = new URLSearchParams({ department, materialType });
+  const response = await fetch(`${base}/keyword-config/departments/material-settings/supervisor-notification?${query}`, {
+    method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify({ enabled }),
   });
   if (!response.ok) await parse(response);
 }

@@ -11,6 +11,7 @@ import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignme
 
 /** 反馈列表中的一条原始事项记录。 */
 type Page = PptFeedbackRecord['page'] & {
+  pendingForMe: boolean;
   configurableTitle: string | null; recipientNames: string[]; recipientIds: string[]; completedIds: string[];
 };
 const feedbackStatusOrder = ['待分派', '待反馈', '已反馈', '已移出', '—'] as const;
@@ -59,7 +60,6 @@ async function loadOriginalTitles(row: Recipient, expanded: Recipient[]) {
 }
 const loading = ref(false);
 const recentWeek = ref(true);
-const mineOnly = ref(true);
 let requestId = 0;
 const error = ref('');
 const batch = ref<number>();
@@ -87,8 +87,8 @@ const departments = computed(() => [...new Set(records.value.flatMap(record => r
 const recipients = computed(() => {
   const groups = new Map<string, Recipient>();
   for (const { page: recordPage, departments, configurableTitle, recipientName, analysisNotificationTimes,
-    noFeedbackNotifiedAt } of records.value) {
-    const page = { ...recordPage, configurableTitle,
+    noFeedbackNotifiedAt, pendingForMe } of records.value) {
+    const page = { ...recordPage, configurableTitle, pendingForMe,
       recipientIds: recordPage.recipient ? [recordPage.recipient] : [],
       completedIds: recordPage.recipient && recordPage.recipientCompleted ? [recordPage.recipient] : [],
       recipientNames: recordPage.recipient ? [recipientName && recipientName !== recordPage.recipient
@@ -123,6 +123,8 @@ const recipients = computed(() => {
       if (!previous) pages.set(page.findingId, { ...page });
       else pages.set(page.findingId, {
         ...previous, status: page.status ?? previous.status,
+        // 共同经办人返回顺序不固定，合并同一事项时保留本人的待反馈标记。
+        pendingForMe: previous.pendingForMe || page.pendingForMe,
         recipientNames: [...new Set([...previous.recipientNames, ...page.recipientNames])],
         recipientIds: [...new Set([...previous.recipientIds, ...page.recipientIds])],
         // 同一经办人可能对应多条通知，分子和分母都按账号去重。
@@ -140,6 +142,7 @@ const recipients = computed(() => {
     const completed = currentPages.filter(page => page.status === 'CONFIRMED' || page.status === 'ADJUSTED').length;
     return {
       ...group, pages: [...pages.values()], detailPages, total: currentPages.length, completed,
+      myPending: currentPages.filter(page => page.pendingForMe).length,
       noFeedback: group.configuredDepartment && currentPages.length === 0,
       archived: detailPages.length - currentPages.length,
       hasNotice: group.pages.some(page => page.noticeKind),
@@ -253,9 +256,8 @@ function closeVersionAssignments(changed: boolean) {
   if (changed) void load();
 }
 
-/** 切换人员或时间范围时清除依赖原记录集的筛选项，两个范围彼此独立。 */
+/** 切换上传时间时重置依赖记录集的筛选项，保留反馈状态。 */
 function changeRange() {
-  if (mineOnly.value) progress.value = undefined;
   batch.value = undefined;
   version.value = undefined;
   department.value = undefined;
@@ -269,7 +271,8 @@ async function load() {
   loading.value = true;
   error.value = '';
   try {
-    const result = await listFeedbackRecords(recentWeek.value, mineOnly.value);
+    // 查询当前用户权限范围内的所有记录，包括已完成的反馈。
+    const result = await listFeedbackRecords(recentWeek.value, false);
     // 快速切换时，较慢的全量请求不能覆盖最新选择。
     if (id === requestId) records.value = result;
   } catch {
@@ -288,16 +291,12 @@ onMounted(load);
       <template #leading>
         <div class="records-heading">
           <h2>反馈记录</h2>
-          <el-radio-group v-model="mineOnly" aria-label="反馈范围" @change="changeRange">
-            <el-radio-button :value="true" title="仅显示我还需要反馈的事项">我的</el-radio-button>
-            <el-radio-button :value="false">全部</el-radio-button>
+          <el-radio-group v-model="recentWeek" aria-label="材料上传时间" @change="changeRange">
+            <el-radio-button :value="true" title="按材料上传时间，含今天及前六天">近一周</el-radio-button>
+            <el-radio-button :value="false">全部时间</el-radio-button>
           </el-radio-group>
         </div>
       </template>
-      <el-select class="ppt-filter-select" v-model="recentWeek" aria-label="材料上传时间" @change="changeRange">
-        <el-option label="近一周" :value="true" title="按材料上传时间，含今天及前六天" />
-        <el-option label="全部时间" :value="false" />
-      </el-select>
       <el-select class="ppt-filter-select" filterable v-model="batch" clearable placeholder="全部批次" aria-label="批次" @change="version = undefined">
         <el-option v-for="[id, name] in batches" :key="id" :label="name" :value="id" />
         <el-option v-if="batch && !hasSelectedBatch" label="当前批次" :value="batch" />
@@ -308,7 +307,7 @@ onMounted(load);
       <el-select class="ppt-filter-select" filterable v-model="department" clearable placeholder="全部部门" aria-label="部门">
         <el-option v-for="name in departments" :key="name" :label="name" :value="name" />
       </el-select>
-      <el-select v-if="!mineOnly" class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
+      <el-select class="ppt-filter-select" filterable v-model="progress" clearable placeholder="全部反馈状态" aria-label="反馈状态">
         <el-option label="未完成" value="pending" />
         <el-option label="已完成" value="done" />
         <el-option label="待分派" value="unassigned" />
@@ -319,7 +318,7 @@ onMounted(load);
     <el-alert v-if="error" :title="error" type="error" :closable="false">
       <el-button link type="primary" @click="load">重试</el-button>
     </el-alert>
-    <el-table v-loading="loading" :data="visible" row-key="key" :empty-text="mineOnly ? '当前筛选范围内没有需要我反馈的事项' : '暂无匹配的反馈记录'"
+    <el-table v-loading="loading" :data="visible" row-key="key" empty-text="暂无匹配的反馈记录"
       :row-class-name="feedbackRowClass"
       @expand-change="loadOriginalTitles">
       <el-table-column type="expand" width="42">
@@ -375,10 +374,13 @@ onMounted(load);
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column :label="mineOnly ? '我的待反馈' : '反馈进度'" width="104" align="center">
+      <el-table-column label="反馈进度" width="104" align="center">
         <template #default="{ row }">
-          {{ mineOnly ? `${row.total} 项` : row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
+          {{ row.noFeedback ? '无需反馈' : `${row.completed}/${row.total}` }}
         </template>
+      </el-table-column>
+      <el-table-column label="待我反馈" width="104" align="center">
+        <template #default="{ row }">{{ row.myPending }}项</template>
       </el-table-column>
       <el-table-column label="分析结果通知时间" width="166" align="center">
         <template #default="{ row }">

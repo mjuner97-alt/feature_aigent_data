@@ -1,0 +1,1 @@
+COMMENT ON COLUMN digital_qa_ppt_department_settings.supervisor_notification IS '该材料类型下本部门是否接收逾期催复通知，不影响分析通知、组织督办报告或督办权限';

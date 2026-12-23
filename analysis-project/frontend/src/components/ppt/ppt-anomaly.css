@@ -88,3 +88,27 @@
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
+
+/* 上传列表的归档和催办弹窗挂载到 body，限定类名以免改变其他材料编辑器。 */
+.ppt-batch-dialog.el-dialog {
+  --ppt-dialog-gutter: clamp(16px, 4vw, 24px);
+}
+.ppt-batch-dialog .el-dialog__headerbtn {
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+}
+.ppt-batch-dialog .el-dialog__header {
+  position: relative;
+}
+.ppt-batch-dialog .el-dialog__footer {
+  padding: 16px var(--ppt-dialog-gutter);
+  border-top: 1px solid #e8edf5;
+}
+.ppt-batch-dialog .el-dialog__footer .el-button {
+  min-width: 84px;
+  height: 36px;
+  font-weight: 500;
+}

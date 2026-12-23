@@ -351,7 +351,7 @@ public class PptKeywordConfigController {
     /** 部门配置行及其督办人、忽略规则和关键字经办人开关。 */
     public record ScopedDepartmentSettings(String materialType, String department,
             List<PptAnomalyService.DirectoryPerson> supervisors, DepartmentIgnoreSettings ignoreSettings,
-            boolean keywordHandlers, String feedbackUrl) {}
+            boolean keywordHandlers, String feedbackUrl, boolean supervisorNotification) {}
 
     /** 组装指定材料类型下各部门的独立配置。 */
     @GetMapping("/departments/material-settings")
@@ -400,6 +400,27 @@ public class PptKeywordConfigController {
         String name = lockDepartmentSettings(department, editor);
         long typeId = editScopeId(materialType, true);
         requireRow(persistence.switchScopedDepartmentKeywordHandlers(typeId, name, setting.enabled()));
+    }
+
+    /** 部门是否接收逾期催复邮件，独立于经办人分配设置。 */
+    public record SupervisorNotificationSwitch(boolean enabled) {}
+
+    /**
+     * 保存部门催办通知开关，成功返回 204，权限不足或配置不存在时拒绝更新。
+     * @param materialType 材料类型名称
+     * @param department 部门名称
+     * @param setting 是否允许该部门接收催办通知
+     * @param editor 当前登录的维护人
+     */
+    @PatchMapping("/departments/material-settings/supervisor-notification")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @Transactional(GaussConfig.TX_NAME)
+    public void switchSupervisorNotification(@RequestParam String materialType, @RequestParam String department,
+            @RequestBody SupervisorNotificationSwitch setting,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String editor) {
+        String name = lockDepartmentSettings(department, editor);
+        long typeId = editScopeId(materialType, true);
+        requireRow(persistence.switchSupervisorNotification(typeId, name, setting.enabled()));
     }
 
     /** 删除指定材料类型与部门组合的设置。 */
