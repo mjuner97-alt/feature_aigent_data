@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.concurrent.TimeUnit;
 
 /** 按最新稿上传时间扫描到期批次，每个批次单独提交，避免长时间占用版本锁。 */
 @Component
@@ -24,8 +25,8 @@ public class PptBatchArchiveScheduler {
         this.service = service;
     }
 
-    /** 每分钟处理一批到期材料，单个批次失败时保留到下一轮重试。 */
-    @Scheduled(fixedDelay = 60000)
+    /** 每轮最多归档 100 个到期批次，结束后间隔 1 小时再扫描，失败批次留到下一轮重试。 */
+    @Scheduled(fixedDelay = 1, timeUnit = TimeUnit.HOURS)
     public void archiveDueBatches() {
         var now = LocalDateTime.now(ZoneId.of("Asia/Shanghai"));
         for (long id : persistence.dueArchiveBatches(now)) {
