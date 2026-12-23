@@ -42,6 +42,16 @@ const saving = ref(false);
 const editingId = ref<number | null>(null);
 const form = ref({ moduleKey: '', title: '', enabled: 1 });
 const scriptDrafts = ref<ScriptDraft[]>([]);
+/** 拍板⑮: 槽位下拉可选 — 每脚本 params_schema 参数名清单 (2026/12/23 内网反馈) */
+const paramOptionsByScript = ref<Record<string, string[]>>({});
+
+async function ensureParamOptions(scriptId: string): Promise<string[]> {
+  const cached = paramOptionsByScript.value[scriptId];
+  if (cached) return cached;
+  const names = await paramNamesOf(scriptId);
+  paramOptionsByScript.value = { ...paramOptionsByScript.value, [scriptId]: names };
+  return names;
+}
 const featureDrafts = ref<FeatureDraft[]>([]);
 
 const scriptOptions = computed(() =>
@@ -163,12 +173,18 @@ async function onScriptAdd(scriptId: string) {
     return [];
   })();
   const names = schema.map(i => i.name);
+  paramOptionsByScript.value = { ...paramOptionsByScript.value, [scriptId]: names };
 
   // 反查直接执行配置 (同脚本可能挂多个 skill → 合并 paramMapping, 首见优先)
   let conversion: SlotConversion | null = null;
   try {
-    const page = await listSkillRouting(undefined, undefined, false, 1, 100);
-    const matched = (page.items || []).filter(
+    const allItems: { scriptId: string | null; paramMapping: Record<string, string> }[] = [];
+    for (let pg = 1; pg <= 5; pg++) {
+      const r = await listSkillRouting(undefined, undefined, false, pg, 100);
+      allItems.push(...(r.items || []));
+      if (!r.items || r.items.length < 100 || allItems.length >= r.total) break;
+    }
+    const matched = allItems.filter(
       m => m.scriptId === scriptId && m.paramMapping && Object.keys(m.paramMapping).length > 0);
     if (matched.length > 0) {
       const merged: Record<string, string> = {};
@@ -275,6 +291,9 @@ function openEdit(row: QFormModuleConfig) {
     options: [...(fp.options || [])],
   }));
   void loadScripts();
+  // 拍板⑮: 存量脚本槽位下拉需要 params_schema 参数选项
+  for (const d of scriptDrafts.value) void ensureParamOptions(d.scriptId);
+
   dialogVisible.value = true;
 }
 
@@ -439,6 +458,8 @@ onMounted(async () => {
                 v-else
                 v-model="row.slotMapping[slot as QFormSlotKey]" filterable allow-create default-first-option
                 size="small" clearable style="width: 100%" placeholder="自动">
+                <!-- 拍板⑮: 下拉可选 = 该脚本 params_schema 参数名 (与分析配置一致) -->
+                <el-option v-for="p in (paramOptionsByScript[row.scriptId] || [])" :key="p" :label="p" :value="p" />
               </el-select>
             </template>
           </el-table-column>
@@ -457,7 +478,7 @@ onMounted(async () => {
           </el-table-column>
         </el-table>
 
-        <el-divider content-position="left">特色化参数（通用六槽位覆盖不了时的个性化参数，拍板⑥）</el-divider>
+        <el-divider content-position="left">特色化参数</el-divider>
         <el-button size="small" @click="addFeature">添加参数</el-button>
         <el-table v-if="featureDrafts.length > 0" :data="featureDrafts" border size="small" style="margin-top: 8px">
           <el-table-column label="参数名" width="150">
