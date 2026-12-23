@@ -139,7 +139,8 @@ public class PersonLedgerRepository {
     private record CachedDepts(List<String> depts, long at) {}
 
     /** 姓名+统一认证号 成对选项缓存 (问数方案拍板⑪: 按人下拉展示 姓名(认证号), 回传仅认证号)。 */
-    public record PersonPair(String name, String perNo) {}
+    /** (姓名, 统一认证号, 所属统计组清单) 成对选项 (拍板⑭: 左右级联选人 — 右栏按左栏所选组过滤)。 */
+    public record PersonPair(String name, String perNo, List<String> groups) {}
 
     private record CachedPairs(List<PersonPair> pairs, long at) {}
 
@@ -637,16 +638,24 @@ public class PersonLedgerRepository {
         if (cached != null && now - cached.at() < ttlMillis) {
             return cached.pairs();
         }
-        List<PersonPair> out = new ArrayList<>();
+        // 拍板⑭ (左右级联选人): 带 所属统计组 清单 — 右栏人员按左栏所选组过滤
+        java.util.Map<String, PersonPair> merged = new java.util.LinkedHashMap<>();
         try {
-            String sql = "SELECT DISTINCT \"姓名\", \"统一认证号\" FROM " + TABLE
+            String sql = "SELECT \"姓名\", \"统一认证号\", \"统计组\" FROM " + TABLE
                     + " WHERE \"姓名\" IS NOT NULL AND \"统一认证号\" IS NOT NULL AND " + SNAPSHOT_FILTER
                     + (ds.isEmpty() ? "" : " AND \"部门\" IN (" + placeholders(ds.size()) + ")");
             jdbcTemplate.query(sql, rs -> {
                 String name = blankToNull(rs.getString("姓名"));
                 String perNo = blankToNull(rs.getString("统一认证号"));
-                if (name != null && perNo != null && out.stream().noneMatch(p -> p.perNo().equals(perNo))) {
-                    out.add(new PersonPair(name, perNo));
+                String group = blankToNull(rs.getString("统计组"));
+                if (name == null || perNo == null) return;
+                PersonPair cur = merged.get(perNo);
+                if (cur == null) {
+                    List<String> groups = new ArrayList<>();
+                    if (group != null) groups.add(group);
+                    merged.put(perNo, new PersonPair(name, perNo, groups));
+                } else if (group != null && !cur.groups().contains(group)) {
+                    cur.groups().add(group);
                 }
             }, ds.toArray());
         } catch (Exception ex) {
@@ -655,7 +664,7 @@ public class PersonLedgerRepository {
             pairCache.put(cacheKey, new CachedPairs(List.of(), now));
             return List.of();
         }
-        List<PersonPair> result = out.stream()
+        List<PersonPair> result = merged.values().stream()
                 .sorted(java.util.Comparator.comparing(PersonPair::name)
                         .thenComparing(PersonPair::perNo))
                 .toList();

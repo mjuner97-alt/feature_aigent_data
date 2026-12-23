@@ -84,6 +84,15 @@ const personLabelByNo = computed(() => {
 const showPersonPanel = computed(() => drillDim.value === '统计组' && metricScripts.value.some(
   s => selectedMetrics.value.includes(s.scriptId) && s.capabilities?.drillToPerson === true));
 
+/** 拍板⑭ (左右级联): 右栏组内人员按左栏所选统计组过滤 — 人员台账 groups 交集; 未选组=部门域全量。 */
+const effectivePersons = computed(() => {
+  if (drillDim.value !== '统计组') return personEntries.value;
+  const sel = drillValues.value;
+  if (sel.length === 0) return personEntries.value;
+  const filtered = personEntries.value.filter(p => (p.groups ?? []).some(g => sel.includes(g)));
+  return filtered.length > 0 ? filtered : personEntries.value;
+});
+
 /** 可渲染的特色化参数 (appliesTo ∩ 已选指标 ≠ ∅, 方案 §6.2)。 */
 const visibleFeatureParams = computed(() => {
   const selected = new Set(selectedMetrics.value);
@@ -194,22 +203,28 @@ watch(selectedMetrics, () => {
 function buildParams(script: QFormMetricScript): Record<string, unknown> | null {
   const params: Record<string, unknown> = {};
   const mapping = script.slotMapping || {};
-  const mapOf = (slot: string) => mapping[slot];
+  const mapOf = (slot: string) => mapping[slot] as string | undefined;
 
   const statDimParam = mapOf('statDim');
   if (statDimParam) params[statDimParam] = [...statDim.value];
 
   const drillDimParam = mapOf('drillDim');
-  const drillValuesParam = mapOf('drillValues');
-  if (drillDimParam && drillValuesParam && drillDim.value !== '不下钻') {
+  if (drillDimParam && drillDim.value !== '不下钻') {
     params[drillDimParam] = drillDim.value;
-    // 拍板③恢复 (drillToPerson 改为 params_schema 自动识别): 统计组下钻时支持到人的脚本
-    // 收全量 (组+人), 其余脚本剥个人只收统计组维度值
+    // 拍板⑬ (方案A1): drillValues 槽位可为按维度映射 {统计组: stat_group, ...} — 按当前下钻维度取参数;
+    // String = 所有维度共用同一参数 (拍板③剥人口径不变)
+    const dvRaw = mapping.drillValues;
+    const dvMap = (typeof dvRaw === 'object' && dvRaw !== null ? dvRaw : null) as Record<string, string> | null;
+    const drillValuesParam = dvMap ? dvMap[drillDim.value] : (dvRaw as string | undefined);
     const personCapable = script.capabilities?.drillToPerson === true;
-    if (drillDim.value === '统计组' && personCapable) {
-      params[drillValuesParam] = [...drillValues.value, ...personValues.value];
-    } else {
-      params[drillValuesParam] = [...drillValues.value];
+    const withPersons = drillDim.value === '统计组' && personCapable
+      ? [...drillValues.value, ...personValues.value]
+      : [...drillValues.value];
+    if (drillValuesParam) {
+      params[drillValuesParam] = withPersons;
+    } else if (personCapable && drillDim.value === '统计组' && personValues.value.length > 0 && dvMap?.['按人']) {
+      // 拍板⑬投递补丁: 当前维度无参数时, 选人写标准人名参数 (维度键 perNo)
+      params[dvMap['按人']] = [...personValues.value];
     }
   }
 
@@ -337,9 +352,10 @@ watch(visible, (v) => {
         </el-form-item>
 
         <el-form-item v-if="drillDim !== '不下钻'" label="下钻范围">
-          <div style="width: 100%">
-            <el-select v-model="drillValues" multiple filterable style="width: 100%"
-              :placeholder="drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认全选' : '默认全选，可多选'">
+          <!-- 拍板⑭ (左右多级别展示): 左=维度值(统计组), 右=组内人员按左栏所选组级联过滤 -->
+          <div style="display: flex; gap: 8px; width: 100%; align-items: flex-start">
+            <el-select v-model="drillValues" multiple filterable style="flex: 1; min-width: 0"
+              :placeholder="drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认本人' : '默认本人所在，可多选'">
               <template v-if="drillDim === '按人'">
                 <el-option v-for="o in personEntries" :key="o.perNo" :label="o.label" :value="o.perNo" />
               </template>
@@ -347,12 +363,10 @@ watch(visible, (v) => {
                 <el-option v-for="opt in drillValueOptions" :key="opt" :label="opt" :value="opt" />
               </template>
             </el-select>
-            <div v-if="showPersonPanel" style="margin-top: 8px">
-              <el-select v-model="personValues" multiple filterable style="width: 100%"
-                :placeholder="`组内人员（姓名/认证号模糊搜索，选择个人仅为整体缺陷密度使用）`">
-                <el-option v-for="o in personEntries" :key="o.perNo" :label="o.label" :value="o.perNo" />
-              </el-select>
-            </div>
+            <el-select v-if="showPersonPanel" v-model="personValues" multiple filterable style="flex: 1; min-width: 0"
+              :placeholder="`组内人员（按所选${'统计组'}级联，姓名/认证号模糊搜索）`">
+              <el-option v-for="o in effectivePersons" :key="o.perNo" :label="o.label" :value="o.perNo" />
+            </el-select>
           </div>
         </el-form-item>
 

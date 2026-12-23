@@ -6,7 +6,8 @@ export interface QFormMetricScript {
   label?: string;
   /** 通用槽位→该脚本参数名映射; key ∈ statDim/drillDim/drillValues/timeType/timeValue;
    *  值为空 = 该脚本不消费此槽位 (不传参) */
-  slotMapping?: Record<string, string>;
+  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...}, 其余槽位为参数名 */
+  slotMapping?: Record<string, string | Record<string, string>>;
   /** 能力开关 (拍板②/⑦): drillToPerson 下钻到人 / byDate 按日期 / byHalfYear 按半年 */
   capabilities?: Record<string, boolean>;
   /** 该脚本私有特色化参数名清单 */
@@ -62,6 +63,8 @@ export interface QFormPersonOption {
   name: string;
   perNo: string;
   label: string;
+  /** 拍板⑭: 所属统计组清单 — 左右级联选人时右栏按左栏所选组过滤 */
+  groups: string[];
 }
 
 /** 表单选项与默认值 (后端 QFormOptionsService.QFormOptions, 默认值后端算好) */
@@ -105,5 +108,5 @@ export const QFORM_CAPABILITY_LABELS: Record<string, string> = {
   byDate: '按日期',
   byHalfYear: '按半年',
 };
-/** 惯例人名参数 (drillToPerson 自动识别依据): params_schema 含其一即视为支持统计组下钻到人。 */
-export const QFORM_PERSON_PARAM_CONVENTIONS = ['per_name', 'perName', 'perNo', 'per_names', 'person_names'];
+/** 标准人名维度键 (维度键字典, 拍板⑬: 不另起词汇 — params_schema 含其一即支持到人)。 */
+export const QFORM_PERSON_PARAM_CONVENTIONS = ['perNo', 'perName'];

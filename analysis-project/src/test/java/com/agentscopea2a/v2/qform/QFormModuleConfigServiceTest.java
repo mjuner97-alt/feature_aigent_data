@@ -97,14 +97,14 @@ class QFormModuleConfigServiceTest {
         QFormModuleConfig created = service.create(input(), "admin");
         List<QFormMetricScript> scripts = service.parseMetricScripts(created.metricScripts());
         assertEquals(2, scripts.size());
-        Map<String, String> density = scripts.get(0).slotMapping();
+        Map<String, Object> density = scripts.get(0).slotMapping();
         assertEquals("stat_targets", density.get(QFormMetricScript.SLOT_STAT_DIM));
         assertEquals("drill_dim", density.get(QFormMetricScript.SLOT_DRILL_DIM));
         assertEquals("drill_values", density.get(QFormMetricScript.SLOT_DRILL_VALUES));
         assertEquals("time_type", density.get(QFormMetricScript.SLOT_TIME_TYPE));
         assertEquals("time_value", density.get(QFormMetricScript.SLOT_TIME_VALUE));
         // 测试检出率 params_schema 无下钻参数 → 自动识别留空（该脚本不消费此槽位）
-        Map<String, String> rate = scripts.get(1).slotMapping();
+        Map<String, Object> rate = scripts.get(1).slotMapping();
         assertEquals("stat_targets", rate.get(QFormMetricScript.SLOT_STAT_DIM));
         assertNull(rate.get(QFormMetricScript.SLOT_DRILL_DIM));
         assertNull(rate.get(QFormMetricScript.SLOT_DRILL_VALUES));

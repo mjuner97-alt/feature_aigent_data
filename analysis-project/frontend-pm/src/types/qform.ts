@@ -7,7 +7,8 @@
 export interface QFormMetricScript {
   scriptId: string;
   label: string;
-  slotMapping: Record<string, string>;
+  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...} */
+  slotMapping: Record<string, string | Record<string, string>>;
   capabilities: Record<string, boolean>;
   featureParams: string[];
 }
@@ -45,6 +46,8 @@ export interface QFormPersonOption {
   name: string;
   perNo: string;
   label: string;
+  /** 拍板⑭: 所属统计组清单 — 左右级联选人时右栏按左栏所选组过滤 */
+  groups: string[];
 }
 
 export interface QFormOptions {
@@ -77,7 +80,7 @@ export const QFORM_CAPABILITY_LABELS: Record<string, string> = {
   byHalfYear: '按半年',
 };
 /** 惯例人名参数 (drillToPerson 自动识别依据): params_schema 含其一即视为支持统计组下钻到人。 */
-export const QFORM_PERSON_PARAM_CONVENTIONS = ['per_name', 'perName', 'perNo', 'per_names', 'person_names'];
+export const QFORM_PERSON_PARAM_CONVENTIONS = ['perNo', 'perName'];
 
 export const QFORM_SLOT_KEYS = ['statDim', 'drillDim', 'drillValues', 'timeType', 'timeValue'] as const;
 export type QFormSlotKey = (typeof QFORM_SLOT_KEYS)[number];

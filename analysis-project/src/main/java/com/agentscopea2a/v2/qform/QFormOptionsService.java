@@ -49,8 +49,9 @@ public class QFormOptionsService {
                                 Map<String, List<String>> drillValuesByDim,
                                 String timeType, String timeValue) {}
 
-    /** 按人成对选项 (拍板⑪): 展示 label=姓名(统一认证号), 回传脚本仅 perNo。 */
-    public record PersonOption(String name, String perNo, String label) {}
+    /** 按人成对选项 (拍板⑪): 展示 label=姓名(统一认证号), 回传脚本仅 perNo。
+     *  拍板⑭: 附 groups (所属统计组) 供左右级联选人 — 右栏按左栏所选组过滤。 */
+    public record PersonOption(String name, String perNo, String label, List<String> groups) {}
 
     public record QFormOptions(List<String> statDimOptions,
                                List<String> statDimDefault,
@@ -84,7 +85,7 @@ public class QFormOptionsService {
         // 拍板⑪ (2026/12/22): 按人下拉展示 姓名(统一认证号), 回传脚本仅统一认证号
         List<PersonOption> personOptions = personLedgerRepository.peopleWithPerNoByDepts(domain)
                 .stream()
-                .map(p -> new PersonOption(p.name(), p.perNo(), p.name() + "(" + p.perNo() + ")"))
+                .map(p -> new PersonOption(p.name(), p.perNo(), p.name() + "(" + p.perNo() + ")", List.copyOf(p.groups())))
                 .toList();
 
         Map<String, List<String>> timeOptions = new LinkedHashMap<>();

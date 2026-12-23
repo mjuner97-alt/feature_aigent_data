@@ -150,12 +150,15 @@ public class QFormModuleConfigService {
                 continue;
             }
             Set<String> allowed = paramNames(registry.getParamsSchema());
-            Map<String, String> mapping = new LinkedHashMap<>();
-            Map<String, String> provided = script.slotMapping() == null ? Map.of() : script.slotMapping();
+            Map<String, Object> mapping = new LinkedHashMap<>();
+            Map<String, Object> provided = script.slotMapping() == null ? Map.of() : script.slotMapping();
             for (String slot : QFormMetricScript.SLOT_KEYS) {
-                String explicit = provided.get(slot);
-                if (explicit != null && !explicit.isBlank()) {
-                    mapping.put(slot, explicit.trim());
+                Object explicit = provided.get(slot);
+                if (explicit instanceof String s && !s.isBlank()) {
+                    mapping.put(slot, s.trim());
+                } else if (explicit instanceof Map<?, ?> perDim && !perDim.isEmpty()) {
+                    // 拍板⑬ (方案A1): drillValues 槽位可按维度分别映射 {统计组: stat_group, ...}
+                    mapping.put(slot, perDim);
                 } else if (!provided.containsKey(slot)) {
                     // 自动识别（方案 §4.1）：惯例参数名命中即映射，未命中留空（该脚本不消费此槽位）
                     for (String candidate : QFormMetricScript.SLOT_CONVENTION_PARAMS.get(slot)) {
@@ -167,10 +170,12 @@ public class QFormModuleConfigService {
                 }
                 // provided 中显式给 null/blank = 该槽位有意不映射，尊重配置
             }
-            for (Map.Entry<String, String> entry : mapping.entrySet()) {
-                if (!allowed.contains(entry.getValue())) {
-                    problems.add(script.scriptId() + ": 槽位 " + entry.getKey() + " 的 param '"
-                            + entry.getValue() + "' 不在脚本 params_schema 白名单内");
+            for (Map.Entry<String, Object> entry : mapping.entrySet()) {
+                for (String param : flattenParams(entry.getValue())) {
+                    if (!allowed.contains(param)) {
+                        problems.add(script.scriptId() + ": 槽位 " + entry.getKey() + " 的 param '"
+                                + param + "' 不在脚本 params_schema 白名单内");
+                    }
                 }
             }
             for (String fp : script.featureParams() == null ? List.<String>of() : script.featureParams()) {
@@ -258,8 +263,8 @@ public class QFormModuleConfigService {
             }
             Set<String> whitelist = new LinkedHashSet<>();
             if (target.slotMapping() != null) {
-                for (String param : target.slotMapping().values()) {
-                    if (param != null && !param.isBlank()) {
+                for (Object value : target.slotMapping().values()) {
+                    for (String param : flattenParams(value)) {
                         whitelist.add(param);
                     }
                 }
@@ -293,6 +298,20 @@ public class QFormModuleConfigService {
     }
 
     // ==================== 私有 ====================
+
+    /** 槽位映射值展开 (拍板⑬): String 直接返回; Map(drillValues 按维度) 取各维度 param 值。 */
+    private static List<String> flattenParams(Object value) {
+        if (value instanceof String s) {
+            return s.isBlank() ? List.of() : List.of(s);
+        }
+        if (value instanceof Map<?, ?> perDim) {
+            return perDim.values().stream()
+                    .filter(v -> v instanceof String s && !s.isBlank())
+                    .map(v -> (String) v)
+                    .toList();
+        }
+        return List.of();
+    }
 
     private Set<String> paramNames(String paramsSchemaJson) {
         Set<String> out = new HashSet<>();

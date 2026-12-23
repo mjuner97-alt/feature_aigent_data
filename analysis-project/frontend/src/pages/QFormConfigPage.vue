@@ -14,11 +14,13 @@ import { QFORM_CAPABILITY_LABELS, QFORM_CONTROLS, QFORM_PERSON_PARAM_CONVENTIONS
 import { createModule, deleteModule, listModules, updateModule } from '../api/qform';
 import { getEntry, listAllEnabledEntries } from '../api/scriptRegistry';
 import type { ParamSchemaItem, ScriptRegistryListItem } from '../types/scriptRegistry';
+import { listSkillRouting } from '../api/skillRouting';
 
 interface ScriptDraft {
   scriptId: string;
   label: string;
-  slotMapping: Record<string, string>;
+  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...}, 其余槽位为参数名字符串 */
+  slotMapping: Record<string, string | Record<string, string>>;
   capabilities: Record<string, boolean>;
   featureParams: string[];
 }
@@ -43,7 +45,7 @@ const scriptDrafts = ref<ScriptDraft[]>([]);
 const featureDrafts = ref<FeatureDraft[]>([]);
 
 const scriptOptions = computed(() =>
-  scripts.value.map(s => ({ scriptId: s.scriptId, name: s.name, label: `${s.name}（${s.scriptId}）` })));
+  scripts.value.map(s => ({ scriptId: s.scriptId, name: s.name, label: `${s.scriptId}（${s.name}）` })));
 
 async function refresh() {
   loading.value = true;
@@ -95,17 +97,115 @@ function autoDetect(names: string[]): Record<string, string> {
   return out;
 }
 
+// ==================== 拍板⑬ (方案A, 2026/12/23): 直接执行配置 paramMapping 自动转换 ====================
+// 参数映射不重复配置: 选脚本时反查 Skill 配置 → 直接执行配置 (skill_routing_metadata.paramMapping,
+// param→维度键字典标准维度), 按下表转换成 qform 槽位; 转换不了的维度键自动落特色化参数兜底 (拍板⑥);
+// 无直接执行配置/转换不出的槽位回落惯例识别 (方案 §4.1)。词汇全部取维度键字典, 不另起一套。
+const DIM_KEY_TO_SLOT: Record<string, string> = { deptName: 'statDim', drillDown: 'drillDim' };
+const DRILL_VALUES_DIM_KEY: Record<string, string> = {
+  groupName: '统计组', productLine: '产品线', appName: '应用', perNo: '按人',
+};
+const STANDARD_PERSON_DIM_KEYS = ['perNo', 'perName'];
+
+interface SlotConversion {
+  slotMapping: Record<string, string | Record<string, string>>;
+  personCapable: boolean;
+  featureParams: { param: string; label: string; control: string; appliesTo: string[]; options: string[] }[];
+}
+
+function convertDirectExecMapping(
+  paramMapping: Record<string, string>,
+  schema: ParamSchemaItem[],
+): SlotConversion {
+  const slotMapping: Record<string, string | Record<string, string>> = {};
+  const featureParams: SlotConversion['featureParams'] = [];
+  let timeValueTaken = false;
+  for (const [param, dimKey] of Object.entries(paramMapping)) {
+    const slot = DIM_KEY_TO_SLOT[dimKey];
+    if (slot) {
+      slotMapping[slot] = param;
+      continue;
+    }
+    if (dimKey === 'versionPlan') {
+      if (!('timeValue' in slotMapping)) slotMapping.timeValue = param;
+      continue;
+    }
+    const drillDim = DRILL_VALUES_DIM_KEY[dimKey];
+    if (drillDim) {
+      const map = (typeof slotMapping.drillValues === 'object' && slotMapping.drillValues)
+        ? { ...(slotMapping.drillValues as Record<string, string>) } : {};
+      if (!map[drillDim]) {
+        map[drillDim] = param;
+        slotMapping.drillValues = map;
+        continue;
+      }
+      // 同维度键被第二个参数复用 (如 maxMinValue 型) → 落特色化参数
+    }
+    featureParams.push({
+      param,
+      label: param,
+      control: schema.find(i => i.name === param)?.type === 'array' ? '多选下拉' : '文本',
+      appliesTo: [],
+      options: [],
+    });
+  }
+  const personCapable = STANDARD_PERSON_DIM_KEYS.some(k => Object.values(paramMapping).includes(k))
+    || schema.some(i => STANDARD_PERSON_DIM_KEYS.includes(i.name));
+  return { slotMapping, personCapable, featureParams };
+}
+
 async function onScriptAdd(scriptId: string) {
   if (!scriptId || scriptDrafts.value.some(s => s.scriptId === scriptId)) return;
-  const names = await paramNamesOf(scriptId);
   const registry = scripts.value.find(s => s.scriptId === scriptId);
+  const schema: ParamSchemaItem[] = (() => {
+    const raw = registry?.paramsSchema;
+    if (raw) { try { return JSON.parse(raw) as ParamSchemaItem[]; } catch { /* fallthrough */ } }
+    return [];
+  })();
+  const names = schema.map(i => i.name);
+
+  // 反查直接执行配置 (同脚本可能挂多个 skill → 合并 paramMapping, 首见优先)
+  let conversion: SlotConversion | null = null;
+  try {
+    const page = await listSkillRouting(undefined, undefined, false, 1, 100);
+    const matched = (page.items || []).filter(
+      m => m.scriptId === scriptId && m.paramMapping && Object.keys(m.paramMapping).length > 0);
+    if (matched.length > 0) {
+      const merged: Record<string, string> = {};
+      for (const m of matched) {
+        for (const [p, k] of Object.entries(m.paramMapping)) {
+          if (!merged[p]) merged[p] = k;
+        }
+      }
+      conversion = convertDirectExecMapping(merged, schema);
+    }
+  } catch { /* 直接执行配置不可得 → 惯例识别兜底 */ }
+
+  // 合成 slotMapping: 转换结果优先, 空槽位由惯例识别兜底 (转换已占用的参数不重复绑定)
+  const conv = conversion?.slotMapping ?? {};
+  const usedParams = new Set(Object.values(conv).flatMap(v => (typeof v === 'string' ? [v] : Object.values(v))));
+  const auto = autoDetect(names);
+  const slotMapping: Record<string, string | Record<string, string>> = { ...auto, ...conv };
+  for (const slot of QFORM_SLOT_KEYS) {
+    if (slotMapping[slot] !== undefined) continue;
+    const hit = auto[slot];
+    if (hit && !usedParams.has(hit)) slotMapping[slot] = hit;
+  }
+
+  // 自动特色化参数: 转换兜底产物, 同名去重, appliesTo 指向本脚本
+  const newFeatures = (conversion?.featureParams ?? [])
+    .filter(fp => !featureDrafts.value.some(f => f.param === fp.param))
+    .map(fp => ({ ...fp, appliesTo: [scriptId] }));
+  featureDrafts.value = [...featureDrafts.value, ...newFeatures];
+
   scriptDrafts.value = [...scriptDrafts.value, {
     scriptId,
     label: registry?.name || scriptId,
-    slotMapping: autoDetect(names),
-    // 拍板⑩终版: 「下钻到人」不设手动开关, 由 params_schema 惯例人名参数自动识别
+    slotMapping,
+    // 拍板⑩终版+⑬: 「下钻到人」由标准人名维度键 (直接执行映射/params_schema) 自动识别
     capabilities: {
-      drillToPerson: QFORM_PERSON_PARAM_CONVENTIONS.some(p => names.includes(p)),
+      drillToPerson: conversion ? conversion.personCapable
+        : QFORM_PERSON_PARAM_CONVENTIONS.some(p => names.includes(p)),
       byDate: false,
       byHalfYear: false,
     },
@@ -122,6 +222,12 @@ async function refreshScriptParams(scriptId: string) {
 
 function removeScript(scriptId: string) {
   scriptDrafts.value = scriptDrafts.value.filter(s => s.scriptId !== scriptId);
+}
+
+/** 拍板⑬: drillValues 按维度映射对象的只读展示文案 (统计组→stat_group，产品线→product_line)。 */
+function fmtDrillValuesMap(v: unknown): string {
+  if (!v || typeof v !== 'object') return '';
+  return Object.entries(v as Record<string, string>).map(([dim, p]) => `${dim}→${p}`).join('，');
 }
 
 function addFeature() {
@@ -321,10 +427,16 @@ onMounted(async () => {
           </el-select>
         </el-form-item>
         <el-table :data="scriptDrafts" border size="small">
-          <el-table-column prop="label" label="脚本" width="130" />
+          <el-table-column prop="scriptId" label="脚本" width="170" />
           <el-table-column v-for="slot in QFORM_SLOT_KEYS" :key="slot" :label="QFORM_SLOT_LABELS[slot as QFormSlotKey]" min-width="110">
             <template #default="{ row }">
+              <div v-if="slot === 'drillValues' && row.slotMapping.drillValues && typeof row.slotMapping.drillValues === 'object'"
+                style="font-size: 0.78rem; color: #475569; line-height: 1.5">
+                {{ fmtDrillValuesMap(row.slotMapping.drillValues) }}
+                <div style="color: #94a3b8">(拍板⑬ 按维度自动映射)</div>
+              </div>
               <el-select
+                v-else
                 v-model="row.slotMapping[slot as QFormSlotKey]" filterable allow-create default-first-option
                 size="small" clearable style="width: 100%" placeholder="自动">
               </el-select>

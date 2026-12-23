@@ -233,8 +233,10 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
     return [...(opts?.drillOptionsByDim?.[dim] ?? [])];
   }
 
-  function applyDefaults(opts: QFormOptions) {
-    const first = metricScripts[0]?.scriptId;
+  /** React 状态异步: config 刚 set 还未反映到派生 metricScripts, 必须由调用方把 cfg 传进来 (拍板⑧默认首指标)。 */
+  function applyDefaults(cfg: QFormModuleConfig, opts: QFormOptions) {
+    const scripts = parseJson<QFormMetricScript[]>(cfg.metricScripts, []);
+    const first = scripts[0]?.scriptId;
     setSelectedMetrics(first ? [first] : []);
     setStatDim([...(opts.defaults.statDim || [])]);
     setDrillDim(opts.defaults.drillDim || '统计组');
@@ -258,7 +260,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
         if (stale) return;
         setConfig(cfg);
         setOptions(opts);
-        applyDefaults(opts);
+        applyDefaults(cfg, opts);
       } catch (e) {
         if (!stale) setError(e instanceof Error ? e.message : '问数表单加载失败');
       } finally {
@@ -313,20 +315,29 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   function buildParams(script: QFormMetricScript): Record<string, unknown> | null {
     const params: Record<string, unknown> = {};
     const mapping = script.slotMapping || {};
-    const mapOf = (slot: string) => mapping[slot];
+    const mapOf = (slot: string) => mapping[slot] as string | undefined;
 
     const statDimParam = mapOf('statDim');
     if (statDimParam) params[statDimParam] = [...statDim];
 
     const drillDimParam = mapOf('drillDim');
-    const drillValuesParam = mapOf('drillValues');
-    if (drillDimParam && drillValuesParam && drillDim !== '不下钻') {
+    if (drillDimParam && drillDim !== '不下钻') {
       params[drillDimParam] = drillDim;
-      // 拍板③: 统计组下钻时支持到人的脚本收全量 (组+人), 其余剥个人只收维度值
+      // 拍板⑬ (方案A1): drillValues 槽位可为按维度映射 {统计组: stat_group, ...} — 按当前下钻维度取参数;
+      // String = 所有维度共用同一参数 (拍板③剥人口径不变)
+      const dvRaw = mapping.drillValues;
+      const dvMap = (typeof dvRaw === 'object' && dvRaw !== null ? dvRaw : null) as Record<string, string> | null;
+      const drillValuesParam = dvMap ? dvMap[drillDim] : (dvRaw as string | undefined);
       const personCapable = script.capabilities?.drillToPerson === true;
-      params[drillValuesParam] = drillDim === '统计组' && personCapable
+      const withPersons = drillDim === '统计组' && personCapable
         ? [...drillValues, ...personValues]
         : [...drillValues];
+      if (drillValuesParam) {
+        params[drillValuesParam] = withPersons;
+      } else if (personCapable && drillDim === '统计组' && personValues.length > 0 && dvMap?.['按人']) {
+        // 拍板⑬投递补丁: 当前维度无参数时, 选人写标准人名参数 (维度键 perNo)
+        params[dvMap['按人']] = [...personValues];
+      }
     }
 
     const timeTypeParam = mapOf('timeType');
@@ -400,7 +411,13 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   const drillValueItems: { label: string; value: string }[] = drillDim === '按人'
     ? personEntries.map(o => ({ label: o.label, value: o.perNo }))
     : (options?.drillOptionsByDim?.[drillDim] ?? []).map(v => ({ label: v, value: v }));
-  const personItems = personEntries.map(o => ({ label: o.label, value: o.perNo }));
+  // 拍板⑭ (左右级联): 右栏组内人员按左栏所选统计组过滤 — 空交集兜底全量
+  const effectivePersons = drillDim !== '统计组' || drillValues.length === 0
+    ? personEntries
+    : (personEntries.filter(p => (p.groups ?? []).some(g => drillValues.includes(g))).length > 0
+      ? personEntries.filter(p => (p.groups ?? []).some(g => drillValues.includes(g)))
+      : personEntries);
+  const personItems = effectivePersons.map(o => ({ label: o.label, value: o.perNo }));
   const statDimAll: string[] = options?.statDimOptions ?? [];
   const timeValueOptions: string[] = options?.timeOptionsByType?.[timeType] ?? [];
 
@@ -449,26 +466,25 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
           {drillDim !== '不下钻' && (
             <div style={S.row}>
               <span style={S.label}>下钻范围</span>
-              <PairMultiSelect
-                items={drillValueItems}
-                values={drillValues}
-                onChange={setDrillValues}
-                placeholder={drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认本人' : '默认本人所在，可多选'}
-                searchable={drillDim === '按人'}
-              />
-            </div>
-          )}
-
-          {showPersonPanel && (
-            <div style={S.row}>
-              <span style={S.label}>组内人员</span>
-              <PairMultiSelect
-                items={personItems}
-                values={personValues}
-                onChange={setPersonValues}
-                placeholder="组内人员（姓名/认证号模糊搜索，选择个人仅为整体缺陷密度使用）"
-                searchable
-              />
+              {/* 拍板⑭ (左右多级别展示): 左=维度值(统计组), 右=组内人员按左栏所选组级联过滤 */}
+              <div style={{ display: 'flex', gap: 8, flex: 1, alignItems: 'flex-start', minWidth: 0 }}>
+                <PairMultiSelect
+                  items={drillValueItems}
+                  values={drillValues}
+                  onChange={setDrillValues}
+                  placeholder={drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认本人' : '默认本人所在，可多选'}
+                  searchable={drillDim === '按人'}
+                />
+                {showPersonPanel && (
+                  <PairMultiSelect
+                    items={personItems}
+                    values={personValues}
+                    onChange={setPersonValues}
+                    placeholder="组内人员（按所选统计组级联，姓名/认证号模糊搜索）"
+                    searchable
+                  />
+                )}
+              </div>
             </div>
           )}
 

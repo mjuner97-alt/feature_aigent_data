@@ -8,7 +8,10 @@ import java.util.Map;
  *
  * @param slotMapping  通用槽位→该脚本 params_schema 参数名映射；key ∈
  *                     statDim/drillDim/drillValues/timeType/timeValue；value 为 null/缺失
- *                     表示该脚本不消费此槽位（该参数 required=false 不传）
+ *                     表示该脚本不消费此槽位（该参数 required=false 不传）。
+ *                     拍板⑬ (方案A1): drillValues 槽位值可为 Map（维度→参数名，如
+ *                     {统计组: stat_group, 产品线: product_line, 应用: app}），按当前下钻
+ *                     维度取对应参数；String = 所有维度共用同一参数
  * @param capabilities 脚本能力开关（拍板②/⑦）：drillToPerson（下钻到人）/ byDate（按日期）
  *                     / byHalfYear（按半年轴）；缺省均 false
  * @param featureParams 该脚本私有的特色化参数名清单（模块级特色化参数见模块 JSON appliesTo）
@@ -16,7 +19,7 @@ import java.util.Map;
 public record QFormMetricScript(
         String scriptId,
         String label,
-        Map<String, String> slotMapping,
+        Map<String, Object> slotMapping,
         Map<String, Boolean> capabilities,
         List<String> featureParams) {
 
