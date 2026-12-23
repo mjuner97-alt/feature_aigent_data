@@ -223,6 +223,16 @@ public interface SkillFlowMapper {
     /** 查某指标某数据日的就绪记录;null 或 status != READY 即视为未就绪(门控卡住)。 */
     SkillMetricReadiness selectMetricReadiness(@Param("metricId") Long metricId, @Param("dataDate") LocalDate dataDate);
 
+    /**
+     * 批量读取长任务预检的状态及就绪时间。
+     * @param metricIds 非空的去重指标 ID 列表
+     * @param dataDate 北京时间预检日期
+     * @return 当日有登记的指标状态，含过期记录
+     */
+    List<SkillMetricReadiness> selectMetricPrecheckStates(
+        @Param("metricIds") List<Long> metricIds, @Param("dataDate") LocalDate dataDate
+    );
+
     /** 批量查一组指标在指定日期已 READY 的记录,用于就绪进度展示。 */
     List<SkillMetricReadiness> selectReadyMetrics(
         @Param("metricIds") List<Long> metricIds,

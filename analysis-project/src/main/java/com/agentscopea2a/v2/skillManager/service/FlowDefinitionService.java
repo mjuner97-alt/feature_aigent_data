@@ -559,25 +559,38 @@ public class FlowDefinitionService {
     public List<FlowMetricReadinessDto> metricReadiness(Long id, String userId) {
         SkillFlow flow = requireReadable(id, userId);
         LocalDate dataDate = LocalDate.now(clock);
-        // 指标 -> 受影响节点列表
-        Map<Long, List<String>> affected = new LinkedHashMap<>();
-        for (SkillFlowNode node : definitionNodes(flow)) {
-            for (Long metricId : resolveNodeMetrics(node).metricIds()) {
-                affected.computeIfAbsent(metricId, k -> new ArrayList<>()).add(node.getNodeKey());
+        // 同一指标按节点编号去重并保留编排顺序，便于前端折叠展示。
+        Map<Long, Map<String, String>> affected = new LinkedHashMap<>();
+        var nodes = definitionNodes(flow);
+        var dependencies = loadNodeDependencies(nodes);
+        for (SkillFlowNode node : nodes) {
+            String displayName = dependencies.displayName(node);
+            for (Long metricId : dependencies.resolve(node).metricIds()) {
+                affected.computeIfAbsent(metricId, k -> new LinkedHashMap<>()).put(node.getNodeKey(), displayName);
             }
         }
+        if (affected.isEmpty()) return List.of();
+        // 批量获取状态，按节点首次引用顺序展示，缺失的指标仍保留。
+        var ids = List.copyOf(affected.keySet());
+        Map<Long, SkillDependencyMetric> metrics = new LinkedHashMap<>();
+        for (var metric : metricMapper.selectByIds(ids)) metrics.put(metric.getId(), metric);
+        Map<Long, SkillMetricReadiness> states = new LinkedHashMap<>();
+        for (var state : flowMapper.selectMetricPrecheckStates(ids, dataDate)) states.put(state.getMetricId(), state);
         return affected
             .entrySet()
             .stream()
             .map(entry -> {
-                SkillDependencyMetric metric = metricMapper.selectById(entry.getKey());
-                SkillMetricReadiness ready = flowMapper.selectMetricReadiness(entry.getKey(), dataDate);
+                SkillDependencyMetric metric = metrics.get(entry.getKey());
+                SkillMetricReadiness ready = states.get(entry.getKey());
                 return new FlowMetricReadinessDto(
                     entry.getKey(),
                     metric == null ? null : metric.getCode(),
                     metric == null ? null : metric.getName(),
                     ready == null ? "NOT_READY" : ready.getStatus().name(),
-                    entry.getValue()
+                    List.copyOf(entry.getValue().keySet()),
+                    entry.getValue(),
+                    dataDate,
+                    ready != null && ready.getStatus() == MetricReadinessStatus.READY ? ready.getReadyAt() : null
                 );
             })
             .toList();
@@ -872,36 +885,14 @@ public class FlowDefinitionService {
                       )
                       .toList();
         List<SkillFlowNode> definitionNodes = flow.getId() == null ? List.of() : definitionNodes(flow);
-        List<Long> skillIds = definitionNodes.stream().map(SkillFlowNode::getSkillId)
-            .filter(Objects::nonNull).distinct().toList();
-        Map<Long, Skill> skillsById = new LinkedHashMap<>();
-        if (!skillIds.isEmpty()) {
-            for (Skill skill : skillMapper.selectByIds(skillIds)) skillsById.put(skill.getId(), skill);
-        }
-        List<String> scriptIds = definitionNodes.stream().map(SkillFlowNode::getScriptId)
-            .filter(Objects::nonNull).filter(id -> !id.isBlank()).map(String::trim).distinct().toList();
-        Map<String, ScriptRegistryEntry> scriptsById = new LinkedHashMap<>();
-        if (!scriptIds.isEmpty()) {
-            for (ScriptRegistryEntry script : scriptRegistryMapper.selectByScriptIds(scriptIds)) {
-                scriptsById.put(script.getScriptId(), script);
-            }
-        }
+        var dependencies = loadNodeDependencies(definitionNodes);
         List<SkillFlowDto.Node> nodes = definitionNodes
                       .stream()
                       .map(node -> {
-                          Skill skill = skillsById.get(node.getSkillId());
+                          Skill skill = dependencies.skills().get(node.getSkillId());
                           List<Long> metricIds = List.of();
                           List<String> metricNames = List.of();
-                          String defaultMetricIds;
-                          if (node.getScriptId() != null && !node.getScriptId().isBlank()) {
-                              ScriptRegistryEntry script = scriptsById.get(node.getScriptId().trim());
-                              defaultMetricIds = script == null ? null : script.getDefaultMetricIds();
-                          } else {
-                              defaultMetricIds = skill == null ? null : skill.getDefaultMetricIds();
-                          }
-                          MetricDependencyResolver.Resolution resolved = MetricDependencyResolver.resolve(
-                              false, List.of(), MetricDependencyIds.parse(defaultMetricIds)
-                          );
+                          var resolved = dependencies.resolve(node);
                           String skillName = skill == null ? null : skill.getName();
                           return new SkillFlowDto.Node(
                               node.getId(),
@@ -982,17 +973,51 @@ public class FlowDefinitionService {
             .toList();
     }
 
-    private MetricDependencyResolver.Resolution resolveNodeMetrics(SkillFlowNode node) {
-        List<Long> defaults = List.of();
-        if (node.getScriptId() != null && !node.getScriptId().isBlank()) {
-            ScriptRegistryEntry script = scriptRegistryMapper.selectByScriptId(node.getScriptId().trim());
-            defaults = script == null ? List.of() : MetricDependencyIds.parse(script.getDefaultMetricIds());
-        } else if (node.getSkillId() != null) {
-            Skill skill = skillMapper.selectById(node.getSkillId());
-            defaults = skill == null ? List.of() : MetricDependencyIds.parse(skill.getDefaultMetricIds());
+    /** 详情与预检共用本次请求的依赖，避免逐节点查询。 */
+    private record NodeDependencies(Map<Long, Skill> skills, Map<String, ScriptRegistryEntry> scripts) {
+        /** 优先展示编排中的自定义名称，未填写时复用批量加载的脚本或技能名称。 */
+        private String displayName(SkillFlowNode node) {
+            String fallback;
+            if (node.getScriptId() != null && !node.getScriptId().isBlank()) {
+                var script = scripts.get(node.getScriptId().trim());
+                fallback = script == null ? null : script.getName();
+            } else {
+                var skill = skills.get(node.getSkillId());
+                fallback = skill == null ? null : skill.getName();
+            }
+            return Objects.toString(resolveNodeDisplayName(node.getNodeName(), fallback), "").trim();
         }
-        // Task-level overrides are retired, including historical selections.
-        return MetricDependencyResolver.resolve(false, List.of(), defaults);
+
+        private MetricDependencyResolver.Resolution resolve(SkillFlowNode node) {
+            String defaults;
+            if (node.getScriptId() != null && !node.getScriptId().isBlank()) {
+                var script = scripts.get(node.getScriptId().trim());
+                defaults = script == null ? null : script.getDefaultMetricIds();
+            } else {
+                var skill = skills.get(node.getSkillId());
+                defaults = skill == null ? null : skill.getDefaultMetricIds();
+            }
+            return MetricDependencyResolver.resolve(false, List.of(), MetricDependencyIds.parse(defaults));
+        }
+    }
+
+    /** 相同脚本或技能被多个节点引用时，只加载一次默认指标配置。 */
+    private NodeDependencies loadNodeDependencies(List<SkillFlowNode> definitionNodes) {
+        List<Long> skillIds = definitionNodes.stream().map(SkillFlowNode::getSkillId)
+            .filter(Objects::nonNull).distinct().toList();
+        Map<Long, Skill> skillsById = new LinkedHashMap<>();
+        if (!skillIds.isEmpty()) {
+            for (Skill skill : skillMapper.selectByIds(skillIds)) skillsById.put(skill.getId(), skill);
+        }
+        List<String> scriptIds = definitionNodes.stream().map(SkillFlowNode::getScriptId)
+            .filter(Objects::nonNull).filter(id -> !id.isBlank()).map(String::trim).distinct().toList();
+        Map<String, ScriptRegistryEntry> scriptsById = new LinkedHashMap<>();
+        if (!scriptIds.isEmpty()) {
+            for (ScriptRegistryEntry script : scriptRegistryMapper.selectByScriptIds(scriptIds)) {
+                scriptsById.put(script.getScriptId(), script);
+            }
+        }
+        return new NodeDependencies(skillsById, scriptsById);
     }
 
     private String resolveNotifyScheduleRules(SkillFlowDefinitionRequest request, String existing) {

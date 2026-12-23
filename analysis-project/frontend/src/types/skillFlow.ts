@@ -248,7 +248,10 @@ export interface FlowMetricPrecheck {
   metricCode?: string;
   metricName?: string;
   status: string;
+  dataDate?: string;
+  readyAt?: string | null;
   affectedNodeKeys?: string[];
+  affectedNodeNames?: Record<string, string>;
 }
 
 /** 手动触发返回:created=false 表示当日已有活跃执行,直接复用。 */

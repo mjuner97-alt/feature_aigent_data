@@ -380,7 +380,7 @@ onMounted(load);
         </template>
       </el-table-column>
       <el-table-column label="待我反馈" width="104" align="center">
-        <template #default="{ row }">{{ row.myPending }}项</template>
+        <template #default="{ row }">{{ row.myPending > 0 ? `${row.myPending}项` : '—' }}</template>
       </el-table-column>
       <el-table-column label="分析结果通知时间" width="166" align="center">
         <template #default="{ row }">

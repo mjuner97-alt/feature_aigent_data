@@ -9,6 +9,7 @@ import {
   runSkillFlow,
   setSkillFlowEnabled,
 } from '../api/skillFlow';
+import FlowMetricDialog from './FlowMetricDialog.vue';
 import TeamReportRunDialog from './TeamReportRunDialog.vue';
 import SkillFlowTypeDialog from './SkillFlowTypeDialog.vue';
 import { listAllLongTaskTypes, type LongTaskType } from '../api/longTaskConfig';
@@ -199,10 +200,6 @@ function statusText(value: string) {
 function metricLabel(item: { metricId: number; metricCode?: string; metricName?: string }) {
   return item.metricName || item.metricCode || `指标 #${item.metricId}`;
 }
-function today() {
-  const date = new Date();
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
 async function showMetrics(flow: SkillFlowSummary) {
   metricDialogFlow.value = flow;
   metricDialogOpen.value = true;
@@ -210,17 +207,15 @@ async function showMetrics(flow: SkillFlowSummary) {
   metricError.value = '';
   metricRows.value = [];
   try {
-    metricRows.value = await getSkillFlowMetricPrecheck(flow.id);
+    const rows = await getSkillFlowMetricPrecheck(flow.id);
+    // 快速切换任务时忽略上一次弹窗的迟到响应。
+    if (metricDialogFlow.value?.id === flow.id) metricRows.value = rows;
   } catch (e) {
-    metricError.value = e instanceof Error ? e.message : '加载指标状态失败';
+    if (metricDialogFlow.value?.id === flow.id) metricError.value = e instanceof Error ? e.message : '加载指标状态失败';
   } finally {
-    metricLoading.value = false;
+    if (metricDialogFlow.value?.id === flow.id) metricLoading.value = false;
   }
 }
-function metricStatusText(status: string) {
-  return status === 'READY' ? '已就绪' : '未就绪';
-}
-
 /** 手动执行:先查指标就绪,有未就绪的弹确认;确认后触发(未就绪时任务挂起等数据)。 */
 async function run(flow: SkillFlowSummary) {
   if (runLoading.value) return;
@@ -366,31 +361,8 @@ watch(
         </tbody>
       </table>
     </div>
-    <el-dialog v-model="metricDialogOpen" :title="(metricDialogFlow?.name || '') + ' · 依赖指标'" width="620px">
-      <div class="metric-date">状态日期：{{ today() }}</div>
-      <div v-if="metricLoading" class="empty">加载中…</div>
-      <div v-else-if="metricError" class="error">{{ metricError }}</div>
-      <div v-else-if="!metricRows.length" class="empty">该流程没有配置依赖指标</div>
-      <table v-else class="metric-detail-table">
-        <thead
-          ><tr><th>指标</th><th>状态</th><th>影响节点</th></tr></thead
-        >
-        <tbody
-          ><tr v-for="item in metricRows" :key="item.metricId">
-            <td
-              ><strong>{{ item.metricName || item.metricCode || '指标 #' + item.metricId }}</strong
-              ><span class="metric-code">{{ item.metricCode }}</span></td
-            >
-            <td
-              ><span class="status-badge" :class="item.status === 'READY' ? 'st-on' : 'st-off'">{{
-                metricStatusText(item.status)
-              }}</span></td
-            >
-            <td>{{ item.affectedNodeKeys?.join('、') || '-' }}</td>
-          </tr></tbody
-        >
-      </table>
-    </el-dialog>
+    <FlowMetricDialog v-model="metricDialogOpen" :name="metricDialogFlow?.name || ''"
+      :rows="metricRows" :loading="metricLoading" :error="metricError" />
     <div v-if="!loading && total > 0" class="pagination-bar">
       <el-pagination
         v-model:current-page="page"
@@ -581,27 +553,5 @@ watch(
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
   color: #fff;
   font-size: 14px;
-}
-.metric-date {
-  margin-bottom: 12px;
-  color: #64748b;
-  font-size: 13px;
-}
-.metric-detail-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.metric-detail-table th,
-.metric-detail-table td {
-  padding: 10px 8px;
-  border-bottom: 1px solid #e2e8f0;
-  text-align: left;
-}
-.metric-code {
-  display: block;
-  margin-top: 3px;
-  color: #94a3b8;
-  font-size: 11px;
 }
 </style>

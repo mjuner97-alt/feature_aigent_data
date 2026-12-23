@@ -627,6 +627,14 @@
         AND data_date = #{dataDate}
     </select>
 
+    <!-- 预检复用 (metric_id, data_date) 唯一索引，不读取回调元数据。 -->
+    <select id="selectMetricPrecheckStates" resultMap="ReadinessMap">
+        SELECT metric_id, status, ready_at
+        FROM skill_metric_readiness
+        WHERE data_date = #{dataDate} AND metric_id IN
+        <foreach collection="metricIds" item="metricId" open="(" separator="," close=")">#{metricId}</foreach>
+    </select>
+
     <!-- 批量查一组指标在指定日期已 READY 的记录,用于列表页展示就绪进度等 -->
     <select id="selectReadyMetrics" resultMap="ReadinessMap">
         SELECT
