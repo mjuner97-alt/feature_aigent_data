@@ -162,7 +162,7 @@ public interface PptAnomalyMapper {
     /** 判断指定材料版本是否启用自动通知。 */
     boolean materialNotificationsEnabled(@Param("versionId") long versionId);
     /**
-     * 发送前复查部门催办开关和提醒时段。
+     * 发送前复查材料类型的逾期总开关、部门催办开关和提醒时段。
      * @param versionId 材料版本 ID
      * @param department 本次催复的反馈部门
      * @param now 当前北京时间

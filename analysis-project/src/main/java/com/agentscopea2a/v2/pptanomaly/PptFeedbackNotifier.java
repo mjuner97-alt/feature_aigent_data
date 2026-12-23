@@ -92,7 +92,7 @@ public class PptFeedbackNotifier {
         return persistence.materialNotificationsEnabled(versionId);
     }
 
-    /** 发送前按部门复查催办开关和北京时间提醒时段。 */
+    /** 发送前复查材料类型和部门两层催复开关，以及北京时间提醒时段。 */
     private boolean overdueReminderAllowed(long versionId, String department) {
         var now = LocalDateTime.now(CHINA);
         return persistence.materialOverdueReminderAllowed(versionId, department, now, weekMinute(now));

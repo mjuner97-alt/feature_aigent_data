@@ -175,11 +175,11 @@
             WHERE v.id=#{versionId} AND <include refid="notificationEnabled"/>
         )
     </select>
-    <!-- 生成附件后复查部门催办开关和提醒时段。 -->
+    <!-- 生成附件后复查材料类型和部门的催复开关以及提醒时段。 -->
     <select id="materialOverdueReminderAllowed" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM digital_qa_ppt_material_version v
-            <include refid="feedbackReminderSettingsJoin"/>
+            <include refid="overdueReminderSettingsJoin"/>
             WHERE v.id=#{versionId} AND <include refid="overdueReminderAllowedNow"/>
               AND NOT EXISTS (
                   SELECT 1 FROM digital_qa_ppt_department_settings ds
@@ -189,7 +189,16 @@
               )
         )
     </select>
-    <!-- 关联批次材料类型和默认提醒设置。 -->
+    <!-- 催复按版本上传时的类型读取两层开关，只有未保存类型 ID 的历史版本才按批次名称匹配。 -->
+    <sql id="overdueReminderSettingsJoin">
+        JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
+        LEFT JOIN digital_qa_ppt_keyword_config c ON c.kind='material-type' AND (
+            c.id=v.notification_material_type_id
+            OR (v.notification_material_type_id IS NULL AND c.name=b.material_type)
+        )
+        LEFT JOIN digital_qa_ppt_feedback_reminder_settings d ON d.id=1
+    </sql>
+    <!-- 其他自动通知仍按批次当前的材料类型读取配置。 -->
     <sql id="feedbackReminderSettingsJoin">
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
         LEFT JOIN digital_qa_ppt_keyword_config c ON c.kind='material-type' AND c.name=b.material_type
@@ -203,9 +212,11 @@
     <sql id="reminderWindowMinute">
         (CASE WHEN w.daily THEN MOD(CAST(#{weekMinute} AS INTEGER),1440) ELSE #{weekMinute} END)
     </sql>
-    <!-- 校验当前周、通知开关和提醒时段是否允许催复。 -->
+    <!-- 扫描、锁内查询和发信前共用逾期总开关，避免生成附件期间关闭后仍发送。 -->
     <sql id="overdueReminderAllowedNow">
-        <include refid="notificationEnabled"/> AND <include refid="uploadedInCurrentWeek"/>
+        <include refid="notificationEnabled"/>
+        AND COALESCE(c.reminder_enabled,d.enabled,TRUE)=TRUE
+        AND <include refid="uploadedInCurrentWeek"/>
         AND (
             EXISTS (
                 SELECT 1 FROM digital_qa_ppt_reminder_window w WHERE w.config_id=c.id
@@ -244,7 +255,6 @@
               AND ds.department=<include refid="reminderDepartment"/>
               AND ds.supervisor_notification=FALSE
         )
-        AND COALESCE(c.reminder_enabled,d.enabled,TRUE)=TRUE
         AND f.first_feedback_notified_at &lt;= CAST(#{now} AS TIMESTAMP) - <include refid="feedbackReminderInterval"/>
         AND (f.last_feedback_reminded_at IS NULL OR
              f.last_feedback_reminded_at &lt;= CAST(#{now} AS TIMESTAMP) - <include refid="feedbackReminderInterval"/>)
@@ -268,7 +278,7 @@
         SELECT DISTINCT v.id AS version_id, <include refid="reminderDepartment"/> AS department
         FROM digital_qa_ppt_finding f
         JOIN digital_qa_ppt_material_version v ON v.id=f.version_id
-        <include refid="feedbackReminderSettingsJoin"/>
+        <include refid="overdueReminderSettingsJoin"/>
         WHERE <include refid="dueFeedbackReminder"/>
         AND EXISTS (SELECT 1 FROM digital_qa_ppt_finding_recipient r WHERE r.finding_id=f.id)
         ORDER BY version_id,department
@@ -289,7 +299,7 @@
         JOIN digital_qa_ppt_material_version v ON v.id=f.version_id
         JOIN digital_qa_ppt_finding_recipient r ON r.finding_id=f.id
         JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-        <include refid="feedbackReminderSettingsJoin"/>
+        <include refid="overdueReminderSettingsJoin"/>
         WHERE v.id=#{scope.versionId} AND <include refid="reminderDepartment"/>=#{scope.department}
             AND <include refid="dueFeedbackReminder"/>
             AND <include refid="handlerFeedbackPending"><property name="handler" value="r.user_id"/></include>
