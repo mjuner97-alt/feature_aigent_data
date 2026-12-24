@@ -60,13 +60,23 @@
       </div>
     </div>
     <div class="chat-composer" :style="S.composer">
-      <div v-if="iforms.length > 0" :style="S.iformRow">
-        <el-dropdown trigger="click" @command="openIform">
+      <div v-if="iforms.length > 0 || qformModules.length > 0" :style="S.iformRow">
+        <el-dropdown v-if="iforms.length > 0" trigger="click" @command="openIform">
           <button :style="S.iformBtn">分析表单 ▾</button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item v-for="cfg in iforms" :key="cfg.scriptId" :command="cfg.scriptId">
                 {{ cfg.title }}
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-dropdown v-if="qformModules.length > 0" trigger="click" @command="openQform">
+          <button :style="S.iformBtn">问数表单 ▾</button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-for="mod in qformModules" :key="mod.moduleKey" :command="mod.moduleKey">
+                {{ mod.title }}
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -95,6 +105,11 @@
         :script-id="activeIformScriptId"
         @send-to-chat="handleIformSendToChat"
       />
+      <QFormDialog
+        v-model="qformDialogVisible"
+        :module-key="activeQformModuleKey"
+        @send-to-chat="handleQformSendToChat"
+      />
     </div>
   </div>
 </template>
@@ -108,6 +123,9 @@ import ToolCallBlock from './ToolCallBlock.vue';
 import ActivityFeed from './ActivityFeed.vue';
 import Markdown from './Markdown.vue';
 import IFormDialog from './IFormDialog.vue';
+import QFormDialog from './QFormDialog.vue';
+import { listEnabledModules } from '../api/qform';
+import type { QFormModuleConfig, QFormScriptPayload } from '../types/qform';
 import { listEnabled } from '../api/iform';
 import type { IformFormConfig } from '../types/iform';
 
@@ -156,6 +174,24 @@ function openIform(scriptId: string) {
 function handleIformSendToChat(scriptId: string, params: Record<string, unknown>, summary: string) {
   iformDialogVisible.value = false;
   void sendMessage(summary, { scriptId, params });
+}
+
+// 问数表单入口 (问数方案 §8.2, 2026/12/21): 输入框上方「问数表单」下拉列出启用模块,
+// qform.enabled=false 时后端 404 → 静默降级为不显示。
+const qformModules = ref<QFormModuleConfig[]>([]);
+const qformDialogVisible = ref(false);
+const activeQformModuleKey = ref('');
+listEnabledModules().then(list => { qformModules.value = list; }).catch(() => { qformModules.value = []; });
+
+function openQform(moduleKey: string) {
+  activeQformModuleKey.value = moduleKey;
+  qformDialogVisible.value = true;
+}
+
+// 问数提交 (拍板⑤): scripts 数组走 /ai/chat 直执行轨, 复用多执行显示与逐文档围栏。
+function handleQformSendToChat(scripts: QFormScriptPayload[], summary: string) {
+  qformDialogVisible.value = false;
+  void sendMessage(summary, undefined, scripts);
 }
 
 const emit = defineEmits<{
@@ -225,7 +261,7 @@ async function handleSend() {
   await sendMessage(text);
 }
 
-async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }) {
+async function sendMessage(text: string, iform?: { scriptId: string; params: Record<string, unknown> }, scripts?: QFormScriptPayload[]) {
   let convId = props.conversationId;
   if (!convId) {
     convId = (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -262,6 +298,7 @@ async function sendMessage(text: string, iform?: { scriptId: string; params: Rec
     conversationId: convId,
     user_id: props.userId,
     ...(iform ? { scriptId: iform.scriptId, iformParams: iform.params } : {}),
+    ...(scripts && scripts.length > 0 ? { scripts } : {}),
   };
 
   try {
@@ -443,7 +480,7 @@ const S = {
   subagentDot: { width: 6, height: 6, borderRadius: '50%', background: '#6366f1', flexShrink: 0 },
   system: { alignSelf: 'center', background: 'transparent', color: '#94a3b8', fontSize: '0.85rem', fontStyle: 'italic' },
   composer: { borderTop: '1px solid #e2e8f0', padding: '18px 28px', display: 'flex', gap: 12, background: '#ffffff', flexWrap: 'wrap' },
-  iformRow: { flexBasis: '100%', marginBottom: -6 },
+  iformRow: { flexBasis: '100%', marginBottom: -6, display: 'flex', gap: 8 },
   iformBtn: { padding: '5px 14px', background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', borderRadius: 8, cursor: 'pointer', fontSize: '0.85rem', fontWeight: 500 },
   textarea: { flex: 1, padding: '12px 16px', background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: 10, color: '#0f172a', fontSize: '0.95rem', resize: 'none', minHeight: 48, maxHeight: 200, lineHeight: 1.55 },
   send: { padding: '0 24px', background: 'linear-gradient(135deg,#6366f1 0%,#8b5cf6 100%)', color: '#ffffff', border: 'none', borderRadius: 10, cursor: 'pointer', fontSize: '0.95rem', fontWeight: 600, boxShadow: '0 2px 6px rgba(99,102,241,0.35), inset 0 1px 0 rgba(255,255,255,0.18)' },

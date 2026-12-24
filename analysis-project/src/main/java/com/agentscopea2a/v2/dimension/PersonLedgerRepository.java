@@ -138,6 +138,14 @@ public class PersonLedgerRepository {
 
     private record CachedDepts(List<String> depts, long at) {}
 
+    /** 姓名+统一认证号 成对选项缓存 (问数方案拍板⑪: 按人下拉展示 姓名(认证号), 回传仅认证号)。 */
+    /** (姓名, 统一认证号, 所属统计组清单) 成对选项 (拍板⑭: 左右级联选人 — 右栏按左栏所选组过滤)。 */
+    public record PersonPair(String name, String perNo, List<String> groups) {}
+
+    private record CachedPairs(List<PersonPair> pairs, long at) {}
+
+    private final Map<String, CachedPairs> pairCache = new ConcurrentHashMap<>();
+
     // Q8 维度值→部门 per-key TTL 缓存（失败负缓存防反复打库）
     private final Map<String, CachedDepts> groupDeptCache = new ConcurrentHashMap<>();
 
@@ -534,10 +542,141 @@ public class PersonLedgerRepository {
         }
     }
 
+    /**
+     * Q11 维度值×部门域（2026/12/21 qform 问数弹窗方案 §5.3 下钻范围选项）：
+     * 按已选部门域过滤 DISTINCT 维度值；column 过 TRUTH_COLUMNS 白名单（统计组/产品线/应用）。
+     * depts 空 → 退化全量真值字典（同 {@link #dimensionTruthDictionary}）。
+     * 统计组固定排除 '离场'（同 Q9）。失败/查无 → 空列表（负缓存防反复打库，TTL 同 Q8）。
+     */
+    public List<String> dimensionValuesByDepts(String column, List<String> depts) {
+        if (column == null || !TRUTH_COLUMNS.contains(column)) {
+            throw new IllegalArgumentException("unsupported truth column: " + column);
+        }
+        List<String> ds = normalize(depts);
+        if (ds.isEmpty()) {
+            Set<String> dict = dimensionTruthDictionary(column);
+            return dict == null ? List.of() : dict.stream().sorted().toList();
+        }
+        String cacheKey = "Q11:" + column + ":" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedDepts cached = groupDeptCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.depts();
+        }
+        List<String> out = new ArrayList<>();
+        String exclude = column.equals("统计组") ? " AND \"" + column + "\" != '离场'" : "";
+        try {
+            jdbcTemplate.query("SELECT DISTINCT \"" + column + "\" FROM " + TABLE
+                            + " WHERE \"部门\" IN (" + placeholders(ds.size()) + ")"
+                            + " AND \"" + column + "\" IS NOT NULL" + exclude
+                            + " AND " + SNAPSHOT_FILTER,
+                    rs -> {
+                        String value = blankToNull(rs.getString(column));
+                        if (value != null && !out.contains(value)) {
+                            out.add(value);
+                        }
+                    }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository dimensionValuesByDepts({}, {}) failed (no options): {}",
+                    column, ds, ex.getMessage());
+            groupDeptCache.put(cacheKey, new CachedDepts(List.of(), now));
+            return List.of();
+        }
+        List<String> result = out.stream().sorted().toList();
+        groupDeptCache.put(cacheKey, new CachedDepts(result, now));
+        return result;
+    }
+
+    /**
+     * Q12 部门域→人员姓名清单（qform「按人」下钻选项，方案 §5.3）。
+     * depts 空 → 退化全量姓名字典。失败/查无 → 空列表（负缓存，TTL 同 Q8）。
+     */
+    public List<String> peopleByDepts(List<String> depts) {
+        List<String> ds = normalize(depts);
+        if (ds.isEmpty()) {
+            Set<String> dict = nameDictionary();
+            return dict == null ? List.of() : dict.stream().sorted().toList();
+        }
+        String cacheKey = "Q12:" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedDepts cached = groupDeptCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.depts();
+        }
+        List<String> out = new ArrayList<>();
+        try {
+            jdbcTemplate.query("SELECT DISTINCT \"姓名\" FROM " + TABLE
+                            + " WHERE \"部门\" IN (" + placeholders(ds.size()) + ")"
+                            + " AND \"姓名\" IS NOT NULL AND " + SNAPSHOT_FILTER,
+                    rs -> {
+                        String name = blankToNull(rs.getString("姓名"));
+                        if (name != null && !out.contains(name)) {
+                            out.add(name);
+                        }
+                    }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository peopleByDepts({}) failed (no options): {}",
+                    ds, ex.getMessage());
+            groupDeptCache.put(cacheKey, new CachedDepts(List.of(), now));
+            return List.of();
+        }
+        List<String> result = out.stream().sorted().toList();
+        groupDeptCache.put(cacheKey, new CachedDepts(result, now));
+        return result;
+    }
+
+    /**
+     * Q12P 按部门域取 (姓名, 统一认证号) 成对清单 (问数方案拍板⑪, 2026/12/22)。
+     * DISTINCT 到 (姓名, 认证号) 粒度: 重名不同认证号各自成行; 同认证号兼岗合并去重。
+     * 按姓名排序; 失败/查无 → 空列表。展示层拼 姓名(认证号), 回传脚本仅统一认证号。
+     */
+    public List<PersonPair> peopleWithPerNoByDepts(List<String> depts) {
+        List<String> ds = normalize(depts);
+        String cacheKey = "Q12P:" + String.join("|", ds);
+        long now = System.currentTimeMillis();
+        CachedPairs cached = pairCache.get(cacheKey);
+        if (cached != null && now - cached.at() < ttlMillis) {
+            return cached.pairs();
+        }
+        // 拍板⑭ (左右级联选人): 带 所属统计组 清单 — 右栏人员按左栏所选组过滤
+        java.util.Map<String, PersonPair> merged = new java.util.LinkedHashMap<>();
+        try {
+            String sql = "SELECT \"姓名\", \"统一认证号\", \"统计组\" FROM " + TABLE
+                    + " WHERE \"姓名\" IS NOT NULL AND \"统一认证号\" IS NOT NULL AND " + SNAPSHOT_FILTER
+                    + (ds.isEmpty() ? "" : " AND \"部门\" IN (" + placeholders(ds.size()) + ")");
+            jdbcTemplate.query(sql, rs -> {
+                String name = blankToNull(rs.getString("姓名"));
+                String perNo = blankToNull(rs.getString("统一认证号"));
+                String group = blankToNull(rs.getString("统计组"));
+                if (name == null || perNo == null) return;
+                PersonPair cur = merged.get(perNo);
+                if (cur == null) {
+                    List<String> groups = new ArrayList<>();
+                    if (group != null) groups.add(group);
+                    merged.put(perNo, new PersonPair(name, perNo, groups));
+                } else if (group != null && !cur.groups().contains(group)) {
+                    cur.groups().add(group);
+                }
+            }, ds.toArray());
+        } catch (Exception ex) {
+            log.warn("PersonLedgerRepository peopleWithPerNoByDepts({}) failed (no options): {}",
+                    ds, ex.getMessage());
+            pairCache.put(cacheKey, new CachedPairs(List.of(), now));
+            return List.of();
+        }
+        List<PersonPair> result = merged.values().stream()
+                .sorted(java.util.Comparator.comparing(PersonPair::name)
+                        .thenComparing(PersonPair::perNo))
+                .toList();
+        pairCache.put(cacheKey, new CachedPairs(result, now));
+        return result;
+    }
+
     /** 测试与运维口：清除缓存强制下次重读。 */
     public void invalidate() {
         userCache.clear();
         groupDeptCache.clear();
+        pairCache.clear();
         synchronized (lock) {
             nameDictionary = null;
             dictExpireAt = 0;
