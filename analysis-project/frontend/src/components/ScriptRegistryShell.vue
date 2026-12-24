@@ -18,6 +18,7 @@ const nav = [
   { to: '/script-registry/dimension-alias', label: '维度同义词' },
   { to: '/script-registry/dimension-key', label: '维度键字典' },
   { to: '/script-registry/iform', label: 'Python 脚本分析配置' },
+  { to: '/script-registry/qform', label: 'Python 脚本问数配置' },
 ];
 </script>
 

@@ -117,6 +117,9 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     /** iform 弹窗表单配置服务 (2026/12/15 方案A: chat 请求带 scriptId 时直执行); optional 注入。 */
     private volatile com.agentscopea2a.v2.iform.IformFormConfigService iformFormConfigService;
 
+    /** qform 问数模块配置服务 (2026/12/21 问数方案 §7.2: chat scripts 数组直执行); optional 注入。 */
+    private volatile com.agentscopea2a.v2.qform.QFormModuleConfigService qFormModuleConfigService;
+
     /** tool_call_start 事件的 toolInput JSON 序列化用; ObjectMapper 读写线程安全。 */
     private static final com.fasterxml.jackson.databind.ObjectMapper EVENT_JSON =
             new com.fasterxml.jackson.databind.ObjectMapper();
@@ -178,6 +181,12 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
     public void setIformFormConfigService(
             com.agentscopea2a.v2.iform.IformFormConfigService iformFormConfigService) {
         this.iformFormConfigService = iformFormConfigService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setQFormModuleConfigService(
+            com.agentscopea2a.v2.qform.QFormModuleConfigService qFormModuleConfigService) {
+        this.qFormModuleConfigService = qFormModuleConfigService;
     }
 
     /**
@@ -367,6 +376,8 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
         // 跳过 NLP 维度管线（clarify 消费/登记、planAll），参数经 normalizeSubmit 白名单
         // 重过滤后走 runDirectExecution 复用 script_exec SSE 渲染。
         boolean iformExec = StringUtils.isNotBlank(req.getScriptId());
+        boolean qformExec = req.getScripts() != null && !req.getScripts().isEmpty();
+        boolean structuredExec = iformExec || qformExec;
 
         // 构造调用键：同一 (userId, conversationId) 只允许一个进行中的流式调用
         String callKey = callKey(userId, conversationId);
@@ -384,13 +395,13 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
         // ── P3 歧义反问状态机（docs/dimension-alias-config-plan.md §6，确定性短路）──
         // 上一轮登记了待确认歧义 → 本轮回复先做确定性匹配（序号/候选名），命中则把
         // 口语词替换为标准名作为本轮问题；未命中丢弃 pending，按普通问题放行。
-        String clarifiedQuestion = iformExec ? null : dimensionStateManager.consumeClarification(text);
+        String clarifiedQuestion = structuredExec ? null : dimensionStateManager.consumeClarification(text);
         if (clarifiedQuestion != null) {
             req.setQuestion(clarifiedQuestion);
             text = clarifiedQuestion;
         }
         // 本轮问题仍含同维度一对多歧义 → 登记 pending，后续短路反问（不启 agent）
-        String clarifyPrompt = iformExec ? null : dimensionStateManager.startClarificationIfAmbiguous(text);
+        String clarifyPrompt = structuredExec ? null : dimensionStateManager.startClarificationIfAmbiguous(text);
 
         ToolCallCollector collector = new ToolCallCollector(text);
 
@@ -509,6 +520,45 @@ public class V2ChatStreamServiceImpl implements V2ChatStreamService {
                     strategy.sendError(streamCtx, e);
                 } catch (Exception se) {
                     log.warn("发送 iform 直执行错误事件失败: sessionId={}", conversationId);
+                }
+                emitter.complete();
+                cleanup.run();
+            }
+            return emitter;
+        }
+
+        if (qformExec) {
+            // qform 问数直执行（2026/12/21 问数方案 §7.2，拍板⑤）：scripts 数组逐脚本
+            // normalizeScriptParams（挂启用问数模块校验 + 白名单重过滤）→ runDirectExecutionMulti
+            // 复用多 skill 直接执行显示与逐文档围栏。
+            try {
+                if (qFormModuleConfigService == null) {
+                    throw new IllegalStateException("qform 功能未装配");
+                }
+                java.util.List<DirectSkillExecutor.DirectExecutionPlan> qformPlans = new java.util.ArrayList<>();
+                for (ChatRequest.ScriptExecPayload payload : req.getScripts()) {
+                    var norm = qFormModuleConfigService.normalizeScriptParams(
+                            payload.getScriptId(), payload.getParams());
+                    qformPlans.add(new DirectSkillExecutor.DirectExecutionPlan(
+                            DirectSkillExecutor.DimensionExtraction.empty(),
+                            norm.label(), norm.scriptId(), norm.params()));
+                }
+                log.info("qform direct-exec via chat: sessionId={} scripts={}",
+                        conversationId,
+                        qformPlans.stream().map(DirectSkillExecutor.DirectExecutionPlan::scriptId).toList());
+                reactor.core.publisher.Mono.fromRunnable(
+                                () -> runDirectExecutionMulti(streamCtx, strategy, qformPlans, cleanup))
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .subscribe();
+            } catch (Exception e) {
+                log.warn("qform direct-exec rejected: sessionId={} scripts={}: {}",
+                        conversationId,
+                        req.getScripts().stream().map(ChatRequest.ScriptExecPayload::getScriptId).toList(),
+                        e.getMessage());
+                try {
+                    strategy.sendError(streamCtx, e);
+                } catch (Exception se) {
+                    log.warn("发送 qform 直执行错误事件失败: sessionId={}", conversationId);
                 }
                 emitter.complete();
                 cleanup.run();

@@ -35,6 +35,7 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    fs: { allow: [__dirname, path.resolve(__dirname, '../frontend-pm/src/qform')] },
     proxy: {
       '/v2': {
         target: 'http://localhost:8085',

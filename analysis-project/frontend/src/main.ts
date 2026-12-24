@@ -146,6 +146,7 @@ const routes: RouteRecordRaw[] = [
           { path: 'dimension-alias', component: DimensionAliasPage, meta: { requiresAuth: true, title: '维度同义词' } },
           { path: 'dimension-key', component: () => import('./pages/DimensionKeyPage.vue'), meta: { requiresAuth: true, title: '维度键字典' } },
           { path: 'iform', component: () => import('./pages/IFormConfigPage.vue'), meta: { requiresAuth: true, title: 'Python 脚本分析配置' } },
+          { path: 'qform', component: () => import('./pages/QFormConfigPage.vue'), meta: { requiresAuth: true, title: 'Python 脚本问数配置' } },
         ],
       },
       // 兼容旧书签: /sql-registry -> /script-registry

@@ -173,4 +173,13 @@ class IformOptionsServiceTest {
     void compareTypeAssignRenamedToRange() {
         assertEquals("对比范围", IformOptionsService.COMPARE_ASSIGN);
     }
+
+    @Test
+    void halfYearWindowOptionsNaturalYearAligned() {
+        // qform「按半年」新轴（2026/12/21 拍板⑦）：(最新在建年份-2)年上半年 → 最新在建半年
+        // 锚点 2027年1月份版本 → 上半年 → 窗口 2025年上半年..2027年上半年，降序
+        List<String> halfYears = service.halfYearWindowOptions();
+        assertEquals(List.of("2027年上半年", "2026年下半年", "2026年上半年",
+                "2025年下半年", "2025年上半年"), halfYears);
+    }
 }

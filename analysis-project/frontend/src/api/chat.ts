@@ -26,6 +26,8 @@ export interface ChatRequest {
   /** iform 弹窗表单直执行载荷 (2026/12/15 方案A): scriptId 非空时后端跳过 LLM 直接执行脚本。 */
   scriptId?: string;
   iformParams?: Record<string, unknown>;
+  /** qform 问数弹窗多脚本直执行载荷 (2026/12/21 问数方案 §7.2 拍板⑤)。 */
+  scripts?: { scriptId: string; params: Record<string, unknown> }[];
 }
 
 /** Process event types forwarded by the backend (process-event-streaming.md). */

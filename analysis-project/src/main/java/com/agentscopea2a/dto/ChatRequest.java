@@ -62,4 +62,18 @@ public class ChatRequest {
     private String scriptId;
 
     private Map<String, Object> iformParams;
+
+    /** qform 问数弹窗多脚本直执行载荷（2026/12/21 问数方案 §7.2，拍板⑤）：非空时逐脚本
+     *  白名单过滤（挂启用问数模块校验）后走 runDirectExecutionMulti 复用多执行显示与围栏。 */
+    private java.util.List<ScriptExecPayload> scripts;
+
+    /** scripts 数组元素：单脚本直执行载荷。 */
+    @lombok.Data
+    @lombok.Builder
+    @lombok.NoArgsConstructor
+    @lombok.AllArgsConstructor
+    public static class ScriptExecPayload {
+        private String scriptId;
+        private Map<String, Object> params;
+    }
 }

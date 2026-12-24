@@ -1,0 +1,18 @@
+[
+  {"name": "deptName", "type": "array", "required": false, "description": "部门", "dimensionKey": "deptName"},
+  {"name": "dimension", "type": "array", "required": false, "description": "统计维度", "dimensionKey": "dimension"},
+  {"name": "groupName", "type": "array", "required": false, "description": "统计组", "dimensionKey": "groupName"},
+  {"name": "productLine", "type": "array", "required": false, "description": "产品线", "dimensionKey": "productLine"},
+  {"name": "appName", "type": "array", "required": false, "description": "应用", "dimensionKey": "appName"},
+  {"name": "perName", "type": "string", "required": false, "description": "人员认证号或姓名，多人用逗号分隔", "dimensionKey": "perNo"},
+  {"name": "versionPlan", "type": "array", "required": false, "description": "所属版本", "dimensionKey": "versionPlan"},
+  {"name": "quarterPlan", "type": "array", "required": false, "description": "所属季度", "dimensionKey": "vestQuarter"},
+  {"name": "halfYearPlan", "type": "array", "required": false, "description": "半年度", "dimensionKey": "vestYear"},
+  {"name": "yearPlan", "type": "array", "required": false, "description": "年度", "dimensionKey": "vestYear"},
+  {"name": "timeRange", "type": "array", "required": false, "description": "时间快照", "dimensionKey": "timeRange"},
+  {"name": "defectLevel", "type": "array", "required": false, "description": "缺陷级别", "dimensionKey": "defectLevel", "enum": ["一类缺陷（瓶颈）", "二类缺陷（严重）", "三类缺陷（一般）", "四类缺陷（轻微）"]},
+  {"name": "discoveryActivity", "type": "array", "required": false, "description": "发现活动", "dimensionKey": "discoveryActivity", "enum": ["文档检查", "代码检查", "系统测试", "功能测试", "单元测试", "开发自测", "专项测试", "回归测试", "验收测试", "性能容量测试", "业务体验", "接口测试", "接入测试"]},
+  {"name": "isPerfIssue", "type": "array", "required": false, "description": "性能问题", "dimensionKey": "isPerfIssue", "enum": ["是"]},
+  {"name": "topN", "type": "string", "required": false, "description": "前N名", "dimensionKey": "topN"},
+  {"name": "minCount", "type": "string", "required": false, "description": "最少缺陷数", "dimensionKey": "minCount"}
+]
