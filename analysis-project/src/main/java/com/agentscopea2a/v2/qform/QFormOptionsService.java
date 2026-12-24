@@ -1,12 +1,15 @@
 package com.agentscopea2a.v2.qform;
 
 import com.agentscopea2a.v2.dimension.PersonLedgerRepository;
+import com.agentscopea2a.v2.dimension.DimensionKeyConfig;
+import com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository;
 import com.agentscopea2a.v2.iform.IformOptionsService;
 import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 问数表单选项与默认值（问数方案 §5/§7.1，2026/12/21 八项拍板）。
@@ -38,8 +41,12 @@ public class QFormOptionsService {
     private final PersonLedgerRepository personLedgerRepository;
     private final IformOptionsService iformOptionsService;
 
+    private final DimensionKeyConfigRepository dictionary;
+
     public QFormOptionsService(PersonLedgerRepository personLedgerRepository,
-                               IformOptionsService iformOptionsService) {
+                               IformOptionsService iformOptionsService,
+                               DimensionKeyConfigRepository dictionary) {
+        this.dictionary = dictionary;
         this.personLedgerRepository = personLedgerRepository;
         this.iformOptionsService = iformOptionsService;
     }
@@ -59,7 +66,25 @@ public class QFormOptionsService {
                                Map<String, List<String>> drillOptionsByDim,
                                List<PersonOption> personOptions,
                                Map<String, List<String>> timeOptionsByType,
-                               QFormDefaults defaults) {}
+                               QFormDefaults defaults,
+                               Map<String, List<String>> dictionaryValues) {}
+
+    // 仅发送可供表单选择的标准值。正则捕获组和待消歧标记不能直接传给脚本。
+    Map<String, List<String>> dictionaryValues(Set<String> requestedKeys) {
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        if (requestedKeys.isEmpty()) return result;
+        for (var key : dictionary.findAllEnabled()) {
+            if (!requestedKeys.contains(key.key())) continue;
+            var values = key.aliases().stream()
+                    .filter(DimensionKeyConfig.AliasMapping::valid)
+                    .filter(DimensionKeyConfig.AliasMapping::isSynonym)
+                    .map(DimensionKeyConfig.AliasMapping::value)
+                    .filter(v -> !v.contains("$") && !v.startsWith("AMBIGUOUS:"))
+                    .distinct().toList();
+            result.put(key.key(), values);
+        }
+        return result;
+    }
 
     /**
      * 表单选项与默认值（方案 §7.1）。
@@ -68,6 +93,10 @@ public class QFormOptionsService {
      *                     下钻选项随该域惰性刷新。
      */
     public QFormOptions options(String userId, List<String> statDimParam) {
+        return options(userId, statDimParam, Set.of());
+    }
+
+    public QFormOptions options(String userId, List<String> statDimParam, Set<String> requestedKeys) {
         List<String> statDimDefault = personDeptDefaults(userId);
         List<String> domain = statDimParam != null && !statDimParam.isEmpty()
                 ? statDimParam : statDimDefault;
@@ -120,7 +149,7 @@ public class QFormOptionsService {
         QFormDefaults defaults = new QFormDefaults(statDimDefault, DRILL_DEFAULT,
                 defaultDrillValues, Map.copyOf(drillValuesByDim), TIME_TYPE_DEFAULT, defaultTimeValue);
         return new QFormOptions(STAT_DIM_OPTIONS, statDimDefault, DRILL_DIM_OPTIONS,
-                Map.copyOf(drillOptions), List.copyOf(personOptions), Map.copyOf(timeOptions), defaults);
+                Map.copyOf(drillOptions), List.copyOf(personOptions), Map.copyOf(timeOptions), defaults, dictionaryValues(requestedKeys));
     }
 
     /** 拍板⑫: 下钻范围默认 = 本人所在 ∩ 部门域选项 (保选项域原序); 空交集兜底全选。 */

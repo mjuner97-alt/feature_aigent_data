@@ -153,6 +153,10 @@ public class QFormModuleConfigService {
             Map<String, Object> mapping = new LinkedHashMap<>();
             Map<String, Object> provided = script.slotMapping() == null ? Map.of() : script.slotMapping();
             for (String slot : QFormMetricScript.SLOT_KEYS) {
+                if (QFormMetricScript.SLOT_TIME_TYPE.equals(slot)
+                        && provided.get(QFormMetricScript.SLOT_TIME_VALUE) instanceof Map<?, ?>) {
+                    continue; // 按时间类型映射到真实参数时，不再自动补 time_type
+                }
                 Object explicit = provided.get(slot);
                 if (explicit instanceof String s && !s.isBlank()) {
                     mapping.put(slot, s.trim());
@@ -187,7 +191,8 @@ public class QFormModuleConfigService {
             String label = script.label() == null || script.label().isBlank()
                     ? registry.getName() : script.label();
             normalizedScripts.add(new QFormMetricScript(script.scriptId(), label,
-                    Map.copyOf(mapping), script.capabilities(), script.featureParams()));
+                    Map.copyOf(mapping), script.capabilities(), script.featureParams(),
+                    script.dimensionKeys(), script.paramTypes()));
         }
 
         List<QFormFeatureParam> features = parseFeatureParams(input.featureParams());

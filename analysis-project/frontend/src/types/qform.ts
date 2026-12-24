@@ -2,11 +2,13 @@
 
 /** 问数模块下的单个指标脚本 (后端 QFormMetricScript) */
 export interface QFormMetricScript {
+  dimensionKeys?: Record<string, string>;
+  paramTypes?: Record<string, string>;
   scriptId: string;
   label?: string;
   /** 通用槽位→该脚本参数名映射; key ∈ statDim/drillDim/drillValues/timeType/timeValue;
    *  值为空 = 该脚本不消费此槽位 (不传参) */
-  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...}, 其余槽位为参数名 */
+  /** drillValues 按下钻维度、timeValue 按时间类型映射到脚本参数。 */
   slotMapping?: Record<string, string | Record<string, string>>;
   /** 能力开关 (拍板②/⑦): drillToPerson 下钻到人 / byDate 按日期 / byHalfYear 按半年 */
   capabilities?: Record<string, boolean>;
@@ -69,6 +71,7 @@ export interface QFormPersonOption {
 
 /** 表单选项与默认值 (后端 QFormOptionsService.QFormOptions, 默认值后端算好) */
 export interface QFormOptions {
+  dictionaryValues?: Record<string, string[]>;
   statDimOptions: string[];
   statDimDefault: string[];
   drillDimOptions: string[];
@@ -87,26 +90,16 @@ export interface QFormScriptPayload {
   params: Record<string, unknown>;
 }
 
-export const QFORM_SLOT_KEYS = ['statDim', 'drillDim', 'drillValues', 'timeType', 'timeValue'] as const;
+export const QFORM_SLOT_KEYS = ['statDim', 'drillDim', 'drillValues', 'timeValue'] as const;
 export type QFormSlotKey = (typeof QFORM_SLOT_KEYS)[number];
 
 export const QFORM_SLOT_LABELS: Record<QFormSlotKey, string> = {
   statDim: '统计维度',
   drillDim: '下钻维度',
   drillValues: '下钻范围',
-  timeType: '时间维度',
   timeValue: '时间范围',
 };
 
 export const QFORM_DRILL_DIMS = ['统计组', '产品线', '应用', '按人', '不下钻'];
-export const QFORM_TIME_TYPES = ['按版本', '按季度', '按半年', '按年度'];
-export const QFORM_TIME_TYPE_DATE = '按日期';
-export const QFORM_CONTROLS = ['单选下拉', '多选下拉', '文本', '日期'];
-// 拍板⑩终版 (2026/12/22): 「下钻到人」不是配置页手动开关 — 由脚本 params_schema 的
-// 惯例人名参数自动识别 (新增脚本零操作); 能力开关 UI 仅保留 按日期/按半年 两项。
-export const QFORM_CAPABILITY_LABELS: Record<string, string> = {
-  byDate: '按日期',
-  byHalfYear: '按半年',
-};
 /** 标准人名维度键 (维度键字典, 拍板⑬: 不另起词汇 — params_schema 含其一即支持到人)。 */
 export const QFORM_PERSON_PARAM_CONVENTIONS = ['perNo', 'perName'];

@@ -18,6 +18,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Python 脚本问数弹窗表单（qform）REST 接口（问数方案 §7/§9）。
@@ -112,15 +114,29 @@ public class QFormConfigController {
             @RequestParam(name = "statDim", required = false) String statDim,
             @RequestHeader("X-User-Id") String userId) {
         requireEnabled();
+        Set<String> requestedKeys = new HashSet<>();
         if (moduleKey != null && !moduleKey.isBlank()) {
-            configService.getByModuleKey(moduleKey)
+            var module = configService.getByModuleKey(moduleKey)
                     .filter(cfg -> Integer.valueOf(1).equals(cfg.enabled()))
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
                             "问数模块不存在或未启用: " + moduleKey));
+            // 仅发送当前模块实际使用的下钻、快照和特色参数枚举。
+            requestedKeys.add("timeRange");
+            var features = configService.parseFeatureParams(module.featureParams());
+            for (var script : configService.parseMetricScripts(module.metricScripts())) {
+                var keys = script.dimensionKeys();
+                if (keys == null) continue;
+                requestedKeys.add("dimension");
+                requestedKeys.add("drillDown");
+                for (var feature : features) {
+                    String key = keys.get(feature.param());
+                    if (key != null) requestedKeys.add(key);
+                }
+            }
         }
         List<String> statDimParam = statDim == null || statDim.isBlank()
                 ? List.of() : Arrays.asList(statDim.split(","));
         log.info("QForm options: user={} moduleKey={} statDim={}", userId, moduleKey, statDimParam);
-        return optionsService.options(userId, statDimParam);
+        return optionsService.options(userId, statDimParam, requestedKeys);
     }
 }

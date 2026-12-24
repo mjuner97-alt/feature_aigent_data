@@ -1,25 +1,18 @@
 <script setup lang="ts">
-/**
- * Python 脚本问数配置页 (问数方案 §8.1, 2026/12/21 八项拍板).
- *
- * 模块列表 (qform_module_config) + 编辑弹窗: 指标脚本多选 (script_registry 已启用),
- * 选中即按惯例参数名自动带出 slotMapping (读该脚本 params_schema, 拍板⑤同源直接执行配置),
- * 识别不到的槽位可人工指定; capabilities 能力开关; 特色化参数编辑 (拍板⑥四种控件)。
- * 保存期由后端校验 param 白名单与脚本存在性。
- */
+import { detectBindings, mappedParams, isArrayType, normalizeTimeSlots, TIME_TYPES } from '../../../frontend-pm/src/qform/mapping';
+import { listDimensionKeys } from '../api/dimensionKey';
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import type { QFormFeatureParam, QFormMetricScript, QFormModuleConfig } from '../types/qform';
-import { QFORM_CAPABILITY_LABELS, QFORM_CONTROLS, QFORM_PERSON_PARAM_CONVENTIONS, QFORM_SLOT_KEYS, QFORM_SLOT_LABELS, type QFormSlotKey } from '../types/qform';
+import { QFORM_SLOT_KEYS, QFORM_SLOT_LABELS, type QFormSlotKey } from '../types/qform';
 import { createModule, deleteModule, listModules, updateModule } from '../api/qform';
 import { getEntry, listAllEnabledEntries } from '../api/scriptRegistry';
 import type { ParamSchemaItem, ScriptRegistryListItem } from '../types/scriptRegistry';
 import { listSkillRouting } from '../api/skillRouting';
 
-interface ScriptDraft {
+interface ScriptDraft extends QFormMetricScript {
   scriptId: string;
   label: string;
-  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...}, 其余槽位为参数名字符串 */
   slotMapping: Record<string, string | Record<string, string>>;
   capabilities: Record<string, boolean>;
   featureParams: string[];
@@ -45,13 +38,8 @@ const scriptDrafts = ref<ScriptDraft[]>([]);
 /** 拍板⑮: 槽位下拉可选 — 每脚本 params_schema 参数名清单 (2026/12/23 内网反馈) */
 const paramOptionsByScript = ref<Record<string, string[]>>({});
 
-async function ensureParamOptions(scriptId: string): Promise<string[]> {
-  const cached = paramOptionsByScript.value[scriptId];
-  if (cached) return cached;
-  const names = await paramNamesOf(scriptId);
-  paramOptionsByScript.value = { ...paramOptionsByScript.value, [scriptId]: names };
-  return names;
-}
+const recognizing = ref(false);
+const dimensionLabels = ref<Record<string, string>>({});
 const featureDrafts = ref<FeatureDraft[]>([]);
 
 const scriptOptions = computed(() =>
@@ -76,180 +64,90 @@ async function loadScripts() {
   }
 }
 
-async function paramNamesOf(scriptId: string): Promise<string[]> {
-  const script = scripts.value.find(s => s.scriptId === scriptId);
-  if (!script) return [];
+async function recognize(scriptId: string) {
+  if (!scriptId || recognizing.value) return;
+  recognizing.value = true;
   try {
-    const detail = script.paramsSchema
-      ? ({ paramsSchema: script.paramsSchema } as never)
-      : await getEntry(script.id);
-    const schema = JSON.parse(detail.paramsSchema || '[]') as ParamSchemaItem[];
-    return schema.map(item => item.name);
-  } catch {
-    return [];
-  }
-}
-
-/** 惯例参数名自动识别 (方案 §4.1): stat_targets/drill_dim/drill_values/time_type/time_value。 */
-function autoDetect(names: string[]): Record<string, string> {
-  const conventions: Record<string, string[]> = {
-    statDim: ['stat_targets'],
-    drillDim: ['drill_dim'],
-    drillValues: ['drill_values'],
-    timeType: ['time_type'],
-    timeValue: ['time_value'],
-  };
-  const out: Record<string, string> = {};
-  for (const [slot, candidates] of Object.entries(conventions)) {
-    const hit = candidates.find(c => names.includes(c));
-    if (hit) out[slot] = hit;
-  }
-  return out;
-}
-
-// ==================== 拍板⑬ (方案A, 2026/12/23): 直接执行配置 paramMapping 自动转换 ====================
-// 参数映射不重复配置: 选脚本时反查 Skill 配置 → 直接执行配置 (skill_routing_metadata.paramMapping,
-// param→维度键字典标准维度), 按下表转换成 qform 槽位; 转换不了的维度键自动落特色化参数兜底 (拍板⑥);
-// 无直接执行配置/转换不出的槽位回落惯例识别 (方案 §4.1)。词汇全部取维度键字典, 不另起一套。
-const DIM_KEY_TO_SLOT: Record<string, string> = { deptName: 'statDim', drillDown: 'drillDim' };
-const DRILL_VALUES_DIM_KEY: Record<string, string> = {
-  groupName: '统计组', productLine: '产品线', appName: '应用', perNo: '按人',
-};
-const STANDARD_PERSON_DIM_KEYS = ['perNo', 'perName'];
-
-interface SlotConversion {
-  slotMapping: Record<string, string | Record<string, string>>;
-  personCapable: boolean;
-  featureParams: { param: string; label: string; control: string; appliesTo: string[]; options: string[] }[];
-}
-
-function convertDirectExecMapping(
-  paramMapping: Record<string, string>,
-  schema: ParamSchemaItem[],
-): SlotConversion {
-  const slotMapping: Record<string, string | Record<string, string>> = {};
-  const featureParams: SlotConversion['featureParams'] = [];
-  let timeValueTaken = false;
-  for (const [param, dimKey] of Object.entries(paramMapping)) {
-    const slot = DIM_KEY_TO_SLOT[dimKey];
-    if (slot) {
-      slotMapping[slot] = param;
-      continue;
-    }
-    if (dimKey === 'versionPlan') {
-      if (!('timeValue' in slotMapping)) slotMapping.timeValue = param;
-      continue;
-    }
-    const drillDim = DRILL_VALUES_DIM_KEY[dimKey];
-    if (drillDim) {
-      const map = (typeof slotMapping.drillValues === 'object' && slotMapping.drillValues)
-        ? { ...(slotMapping.drillValues as Record<string, string>) } : {};
-      if (!map[drillDim]) {
-        map[drillDim] = param;
-        slotMapping.drillValues = map;
-        continue;
-      }
-      // 同维度键被第二个参数复用 (如 maxMinValue 型) → 落特色化参数
-    }
-    featureParams.push({
-      param,
-      label: param,
-      control: schema.find(i => i.name === param)?.type === 'array' ? '多选下拉' : '文本',
-      appliesTo: [],
-      options: [],
-    });
-  }
-  const personCapable = STANDARD_PERSON_DIM_KEYS.some(k => Object.values(paramMapping).includes(k))
-    || schema.some(i => STANDARD_PERSON_DIM_KEYS.includes(i.name));
-  return { slotMapping, personCapable, featureParams };
-}
-
-async function onScriptAdd(scriptId: string) {
-  if (!scriptId || scriptDrafts.value.some(s => s.scriptId === scriptId)) return;
-  const registry = scripts.value.find(s => s.scriptId === scriptId);
-  const schema: ParamSchemaItem[] = (() => {
-    const raw = registry?.paramsSchema;
-    if (raw) { try { return JSON.parse(raw) as ParamSchemaItem[]; } catch { /* fallthrough */ } }
-    return [];
-  })();
-  const names = schema.map(i => i.name);
-  paramOptionsByScript.value = { ...paramOptionsByScript.value, [scriptId]: names };
-
-  // 反查直接执行配置 (同脚本可能挂多个 skill → 合并 paramMapping, 首见优先)
-  let conversion: SlotConversion | null = null;
-  try {
-    const allItems: { scriptId: string | null; paramMapping: Record<string, string> }[] = [];
-    for (let pg = 1; pg <= 5; pg++) {
-      const r = await listSkillRouting(undefined, undefined, false, pg, 100);
-      allItems.push(...(r.items || []));
-      if (!r.items || r.items.length < 100 || allItems.length >= r.total) break;
-    }
-    const matched = allItems.filter(
-      m => m.scriptId === scriptId && m.paramMapping && Object.keys(m.paramMapping).length > 0);
-    if (matched.length > 0) {
-      const merged: Record<string, string> = {};
-      for (const m of matched) {
-        for (const [p, k] of Object.entries(m.paramMapping)) {
-          if (!merged[p]) merged[p] = k;
+    const registry = scripts.value.find(s => s.scriptId === scriptId);
+    if (!registry) throw new Error('找不到已启用的脚本 ' + scriptId);
+    const raw = registry.paramsSchema || (await getEntry(registry.id)).paramsSchema;
+    const schema = JSON.parse(raw || '[]') as ParamSchemaItem[];
+    if (!schema.length) throw new Error('脚本未声明参数，请检查 params_schema');
+    const mapping: Record<string, string> = {};
+    for (let page = 1; ; page++) {
+      const result = await listSkillRouting(undefined, true, false, page, 100);
+      for (const item of result.items) {
+        if (item.scriptId !== scriptId) continue;
+        for (const [param, key] of Object.entries(item.paramMapping ?? {})) {
+          if (mapping[param] && mapping[param] !== key) {
+            throw new Error(scriptId + ' 的参数 ' + param + ' 在多个启用技能中的维度配置冲突');
+          }
+          mapping[param] = key;
         }
       }
-      conversion = convertDirectExecMapping(merged, schema);
+      if (!result.items.length || page * 100 >= result.total) break;
     }
-  } catch { /* 直接执行配置不可得 → 惯例识别兜底 */ }
-
-  // 合成 slotMapping: 转换结果优先, 空槽位由惯例识别兜底 (转换已占用的参数不重复绑定)
-  const conv = conversion?.slotMapping ?? {};
-  const usedParams = new Set(Object.values(conv).flatMap(v => (typeof v === 'string' ? [v] : Object.values(v))));
-  const auto = autoDetect(names);
-  const slotMapping: Record<string, string | Record<string, string>> = { ...auto, ...conv };
-  for (const slot of QFORM_SLOT_KEYS) {
-    if (slotMapping[slot] !== undefined) continue;
-    const hit = auto[slot];
-    if (hit && !usedParams.has(hit)) slotMapping[slot] = hit;
+    // 脚本可声明默认维度，启用的 Skill 显式映射始终优先。
+    for (const item of schema) {
+      if (item.dimensionKey && !mapping[item.name]) mapping[item.name] = item.dimensionKey;
+    }
+    const binding = detectBindings(schema, mapping);
+    paramOptionsByScript.value[scriptId] = schema.map(i => i.name);
+    const old = scriptDrafts.value.find(s => s.scriptId === scriptId);
+    const draft: ScriptDraft = {
+      scriptId, label: old?.label || registry.name || scriptId, ...binding,
+      capabilities: {
+        byDate: false, byHalfYear: false, ...old?.capabilities,
+        drillToPerson: Object.values(binding.dimensionKeys).some(k => ['perNo', 'perName'].includes(k)),
+      },
+      featureParams: [],
+    };
+    const labels = Object.fromEntries(featureDrafts.value.map(f => [f.param, f.label]));
+    detachFeatures(scriptId);
+    if (old) Object.assign(old, draft);
+    else scriptDrafts.value.push(draft);
+    const used = mappedParams(draft.slotMapping);
+    for (const { name, enum: choices, description } of schema) {
+      if (used.has(name) || (!mapping[name] && !dimensionLabels.value[name])) continue;
+      if (!featureDrafts.value.some(f => f.param === name)) {
+        featureDrafts.value.push({param: name, label: labels[name] || dimensionLabels.value[binding.dimensionKeys[name]] || (description?.length <= 12 ? description : name),
+          control: '单选下拉', appliesTo: [scriptId], options: Array.isArray(choices) ? choices : []});
+      }
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '识别脚本参数失败');
+  } finally {
+    recognizing.value = false;
   }
-
-  // 自动特色化参数: 转换兜底产物, 同名去重, appliesTo 指向本脚本
-  const newFeatures = (conversion?.featureParams ?? [])
-    .filter(fp => !featureDrafts.value.some(f => f.param === fp.param))
-    .map(fp => ({ ...fp, appliesTo: [scriptId] }));
-  featureDrafts.value = [...featureDrafts.value, ...newFeatures];
-
-  scriptDrafts.value = [...scriptDrafts.value, {
-    scriptId,
-    label: registry?.name || scriptId,
-    slotMapping,
-    // 拍板⑩终版+⑬: 「下钻到人」由标准人名维度键 (直接执行映射/params_schema) 自动识别
-    capabilities: {
-      drillToPerson: conversion ? conversion.personCapable
-        : QFORM_PERSON_PARAM_CONVENTIONS.some(p => names.includes(p)),
-      byDate: false,
-      byHalfYear: false,
-    },
-    featureParams: [],
-  }];
 }
 
-async function refreshScriptParams(scriptId: string) {
-  const names = await paramNamesOf(scriptId);
-  const auto = autoDetect(names);
-  scriptDrafts.value = scriptDrafts.value.map(d => d.scriptId === scriptId
-    ? { ...d, slotMapping: { ...auto, ...d.slotMapping } } : d);
+function detachFeatures(id: string) {
+  featureDrafts.value = featureDrafts.value.filter(f => {
+    if (!f.appliesTo.includes(id)) return true;
+    f.appliesTo = f.appliesTo.filter(x => x !== id);
+    return f.appliesTo.length > 0;
+  });
 }
 
 function removeScript(scriptId: string) {
+  detachFeatures(scriptId);
   scriptDrafts.value = scriptDrafts.value.filter(s => s.scriptId !== scriptId);
 }
 
-/** 拍板⑬: drillValues 按维度映射对象的只读展示文案 (统计组→stat_group，产品线→product_line)。 */
-function fmtDrillValuesMap(v: unknown): string {
-  if (!v || typeof v !== 'object') return '';
-  return Object.entries(v as Record<string, string>).map(([dim, p]) => `${dim}→${p}`).join('，');
+function targets(param: string) {
+  return scriptDrafts.value.filter(s => paramOptionsByScript.value[s.scriptId]?.includes(param)
+    && !mappedParams(s.slotMapping).has(param));
 }
 
+const availableFeatures = computed(() => [...new Set(scriptDrafts.value.flatMap(s =>
+  paramOptionsByScript.value[s.scriptId] ?? []))].filter(p => targets(p).length));
+
 function addFeature() {
-  featureDrafts.value = [...featureDrafts.value, {
-    param: '', label: '', control: '单选下拉', appliesTo: [], options: [],
-  }];
+  featureDrafts.value.push({param: '', label: '', control: '单选下拉', appliesTo: [], options: []});
+}
+
+function fmtMapping(v: Record<string, string>) {
+  return Object.entries(v).map(([dim, p]) => dim + ' → ' + p).join('，');
 }
 
 function removeFeature(index: number) {
@@ -265,7 +163,7 @@ function openCreate() {
   dialogVisible.value = true;
 }
 
-function openEdit(row: QFormModuleConfig) {
+async function openEdit(row: QFormModuleConfig) {
   editingId.value = row.id;
   form.value = { moduleKey: row.moduleKey, title: row.title, enabled: row.enabled };
   const scriptsParsed = (() => {
@@ -273,9 +171,10 @@ function openEdit(row: QFormModuleConfig) {
     catch { return [] as QFormMetricScript[]; }
   })();
   scriptDrafts.value = scriptsParsed.map(s => ({
+    ...s,
     scriptId: s.scriptId,
     label: s.label || s.scriptId,
-    slotMapping: { ...(s.slotMapping || {}) },
+    slotMapping: normalizeTimeSlots(s.slotMapping || {}),
     capabilities: { drillToPerson: false, byDate: false, byHalfYear: false, ...(s.capabilities || {}) },
     featureParams: [...(s.featureParams || [])],
   }));
@@ -290,10 +189,15 @@ function openEdit(row: QFormModuleConfig) {
     appliesTo: [...(fp.appliesTo || [])],
     options: [...(fp.options || [])],
   }));
-  void loadScripts();
-  // 拍板⑮: 存量脚本槽位下拉需要 params_schema 参数选项
-  for (const d of scriptDrafts.value) void ensureParamOptions(d.scriptId);
-
+  await loadScripts();
+  try {
+    await Promise.all(scriptDrafts.value.map(async d => {
+      const entry = scripts.value.find(s => s.scriptId === d.scriptId);
+      if (!entry) return;
+      const raw = entry.paramsSchema || (await getEntry(entry.id)).paramsSchema;
+      paramOptionsByScript.value[d.scriptId] = (JSON.parse(raw || '[]') as ParamSchemaItem[]).map(i => i.name);
+    }));
+  } catch { ElMessage.error('获取脚本参数失败，请重试'); return; }
   dialogVisible.value = true;
 }
 
@@ -302,16 +206,23 @@ async function save() {
   if (!form.value.title.trim()) { ElMessage.warning('请填写模块名称'); return; }
   if (scriptDrafts.value.length === 0) { ElMessage.warning('至少配置一个指标脚本'); return; }
   for (const d of scriptDrafts.value) {
-    if (!d.slotMapping.timeType || !d.slotMapping.timeValue) {
-      ElMessage.warning(`「${d.label}」时间维度/时间范围槽位未映射参数名`);
+    const { timeValue, timeType } = d.slotMapping;
+    if (!timeValue || (typeof timeValue === 'object' ? !TIME_TYPES.some(t => timeValue[t]) : !timeType)) {
+      ElMessage.warning(`「${d.label}」未识别时间范围，请检查脚本直接执行配置后重识别`);
       return;
     }
   }
   for (const fp of featureDrafts.value) {
     if (!fp.param.trim()) { ElMessage.warning('特色化参数缺少参数名'); return; }
-    if ((fp.control === '单选下拉' || fp.control === '多选下拉') && fp.options.length === 0) {
-      ElMessage.warning(`特色化参数「${fp.label || fp.param}」下拉控件需配置选项`);
-      return;
+    const matched = targets(fp.param);
+    if (matched.length && matched.every(s => !s.dimensionKeys) && fp.options.length) continue;
+    if (!matched.length) { ElMessage.warning('请检查特色化参数 ' + fp.param + ' 是否已被映射'); return; }
+    const keys = new Set(matched.map(s => s.dimensionKeys?.[fp.param] || fp.param));
+    if (keys.size > 1) { ElMessage.warning(fp.param + ' 在不同脚本绑定了不同维度，请拆分模块'); return; }
+    fp.appliesTo = matched.map(s => s.scriptId);
+    if (matched.some(s => s.dimensionKeys)) {
+      fp.control = isArrayType(matched[0].paramTypes?.[fp.param]) ? '多选下拉' : '单选下拉';
+      // 保留脚本提供的备选枚举，运行时优先读取维度字典。
     }
   }
   saving.value = true;
@@ -320,6 +231,7 @@ async function save() {
       moduleKey: form.value.moduleKey.trim(),
       title: form.value.title.trim(),
       metricScripts: JSON.stringify(scriptDrafts.value.map(d => ({
+        dimensionKeys: d.dimensionKeys, paramTypes: d.paramTypes,
         scriptId: d.scriptId,
         label: d.label,
         slotMapping: d.slotMapping,
@@ -392,6 +304,10 @@ function featureCountOf(row: QFormModuleConfig): number {
 
 onMounted(async () => {
   await Promise.all([refresh(), loadScripts()]);
+  try {
+    const keys = await listDimensionKeys();
+    dimensionLabels.value = Object.fromEntries(keys.filter(k => k.enabled).map(k => [k.key, k.label]));
+  } catch { ElMessage.warning('维度字典加载失败，请刷新后重试'); }
 });
 </script>
 
@@ -426,7 +342,7 @@ onMounted(async () => {
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialogVisible" :title="editingId == null ? '新增问数模块' : '编辑问数模块'" width="860px">
+    <el-dialog v-model="dialogVisible" :title="editingId == null ? '新增问数模块' : '编辑问数模块'" width="min(1220px, 96vw)">
       <el-form label-width="90px">
         <el-form-item label="模块标识">
           <el-input v-model="form.moduleKey" :disabled="editingId != null"
@@ -439,20 +355,26 @@ onMounted(async () => {
           <el-switch v-model="form.enabled" :active-value="1" :inactive-value="0" />
         </el-form-item>
 
-        <el-divider content-position="left">指标脚本（多选，参数映射自动识别自 params_schema）</el-divider>
+        <el-divider content-position="left">指标脚本（多选，按直接执行配置和脚本参数自动识别）</el-divider>
         <el-form-item label="添加脚本">
-          <el-select style="width: 360px" filterable value="" placeholder="选择已启用脚本" @change="(v: string) => onScriptAdd(v)">
+          <el-select style="width: 360px" filterable :disabled="recognizing" value="" placeholder="选择已启用脚本" @change="(v: string) => recognize(v)">
             <el-option v-for="s in scriptOptions" :key="s.scriptId" :label="s.label" :value="s.scriptId" />
           </el-select>
         </el-form-item>
         <el-table :data="scriptDrafts" border size="small">
-          <el-table-column prop="scriptId" label="脚本" width="170" />
-          <el-table-column v-for="slot in QFORM_SLOT_KEYS" :key="slot" :label="QFORM_SLOT_LABELS[slot as QFormSlotKey]" min-width="110">
+          <el-table-column prop="scriptId" label="脚本" width="165" />
+          <el-table-column v-for="slot in QFORM_SLOT_KEYS" :key="slot" :label="QFORM_SLOT_LABELS[slot as QFormSlotKey]" min-width="140">
             <template #default="{ row }">
-              <div v-if="slot === 'drillValues' && row.slotMapping.drillValues && typeof row.slotMapping.drillValues === 'object'"
-                style="font-size: 0.78rem; color: #475569; line-height: 1.5">
-                {{ fmtDrillValuesMap(row.slotMapping.drillValues) }}
-                <div style="color: #94a3b8">(拍板⑬ 按维度自动映射)</div>
+              <div v-if="slot === 'timeValue'" style="line-height: 1.6">
+                <template v-if="typeof row.slotMapping.timeValue === 'object'">
+                  <div v-for="t in TIME_TYPES.filter(t => row.slotMapping.timeValue[t])" :key="t">
+                    {{ t }} → {{ row.slotMapping.timeValue[t] }}
+                  </div>
+                </template>
+                <span v-else>{{ row.slotMapping.timeValue || '未识别' }}</span>
+              </div>
+              <div v-else-if="typeof row.slotMapping[slot] === 'object'" style="line-height: 1.6">
+                {{ fmtMapping(row.slotMapping[slot]) }}
               </div>
               <el-select
                 v-else
@@ -463,16 +385,9 @@ onMounted(async () => {
               </el-select>
             </template>
           </el-table-column>
-          <el-table-column label="能力" width="200">
+          <el-table-column label="操作" fixed="right" width="118">
             <template #default="{ row }">
-              <el-checkbox
-                v-for="(labelText, cap) in QFORM_CAPABILITY_LABELS" :key="cap"
-                v-model="row.capabilities[cap]" :label="labelText" style="margin-right: 4px" />
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="90">
-            <template #default="{ row }">
-              <el-button link size="small" @click="refreshScriptParams(row.scriptId)">重识别</el-button>
+              <el-button link size="small" @click="recognize(row.scriptId)">重识别</el-button>
               <el-button link type="danger" size="small" @click="removeScript(row.scriptId)">移除</el-button>
             </template>
           </el-table-column>
@@ -483,36 +398,14 @@ onMounted(async () => {
         <el-table v-if="featureDrafts.length > 0" :data="featureDrafts" border size="small" style="margin-top: 8px">
           <el-table-column label="参数名" width="150">
             <template #default="{ row }">
-              <el-input v-model="row.param" size="small" placeholder="如 stat_date" />
+              <el-select v-model="row.param" filterable size="small" @change="row.label = row.param">
+                <el-option v-for="p in availableFeatures" :key="p" :value="p" :label="p" />
+              </el-select>
             </template>
           </el-table-column>
-          <el-table-column label="展示名" width="130">
+          <el-table-column label="展示名">
             <template #default="{ row }">
               <el-input v-model="row.label" size="small" />
-            </template>
-          </el-table-column>
-          <el-table-column label="控件" width="110">
-            <template #default="{ row }">
-              <el-select v-model="row.control" size="small">
-                <el-option v-for="c in QFORM_CONTROLS" :key="c" :label="c" :value="c" />
-              </el-select>
-            </template>
-          </el-table-column>
-          <el-table-column label="适用指标（空=全部）" min-width="160">
-            <template #default="{ row }">
-              <el-select v-model="row.appliesTo" multiple size="small" style="width: 100%">
-                <el-option v-for="d in scriptDrafts" :key="d.scriptId"
-                  :label="d.label" :value="d.scriptId" />
-              </el-select>
-            </template>
-          </el-table-column>
-          <el-table-column label="选项（下拉控件，逗号分隔）" min-width="200">
-            <template #default="{ row }">
-              <el-input
-                v-model="row.optionsText" size="small"
-                :model-value="row.options.join(',')"
-                @update:model-value="(v: string) => row.options = v.split(/[,，]/).map((s: string) => s.trim()).filter(Boolean)"
-                placeholder="选项1,选项2（文本/日期控件留空）" />
             </template>
           </el-table-column>
           <el-table-column label="操作" width="70">
@@ -524,7 +417,7 @@ onMounted(async () => {
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
+        <el-button type="primary" :loading="saving || recognizing" @click="save">保存</el-button>
       </template>
     </el-dialog>
   </div>

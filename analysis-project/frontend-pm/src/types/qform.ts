@@ -5,9 +5,11 @@
 
 /** 单指标脚本 (模块 metricScripts JSON 元素): slotMapping + 能力 + 脚本私有特色化参数 */
 export interface QFormMetricScript {
+  dimensionKeys?: Record<string, string>;
+  paramTypes?: Record<string, string>;
   scriptId: string;
   label: string;
-  /** 拍板⑬: drillValues 可为按维度映射对象 {统计组: stat_group, ...} */
+  /** drillValues 按下钻维度、timeValue 按时间类型映射到脚本参数。 */
   slotMapping: Record<string, string | Record<string, string>>;
   capabilities: Record<string, boolean>;
   featureParams: string[];
@@ -51,6 +53,7 @@ export interface QFormPersonOption {
 }
 
 export interface QFormOptions {
+  dictionaryValues?: Record<string, string[]>;
   statDimOptions: string[];
   statDimDefault: string[];
   drillDimOptions: string[];
@@ -69,8 +72,6 @@ export interface QFormScriptPayload {
 }
 
 export const QFORM_DRILL_DIMS = ['统计组', '产品线', '应用', '按人', '不下钻'];
-export const QFORM_TIME_TYPES = ['按版本', '按季度', '按半年', '按年度'];
-export const QFORM_TIME_TYPE_DATE = '按日期';
 export const QFORM_CONTROLS = ['单选下拉', '多选下拉', '文本', '日期'];
 
 // 拍板⑩终版: 「下钻到人」不是手动开关 — 由脚本 params_schema 惯例人名参数自动识别;

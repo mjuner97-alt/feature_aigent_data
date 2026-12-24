@@ -59,6 +59,9 @@ export interface ScriptRegistryInput {
 
 /** params_schema 中的单条参数定义 */
 export interface ParamSchemaItem {
+  /** 未配置直接执行映射或本地维度字典时的表单默认值。 */
+  dimensionKey?: string;
+  enum?: string[];
   name: string;
   type: string; // string | int | date | boolean | int[] | string[] | date[]
   required: boolean;

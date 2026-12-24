@@ -1,6 +1,6 @@
 /** Python 脚本问数弹窗表单 (qform) API 封装 (问数方案 §7)。X-User-Id 走登录用户。 */
 import type { QFormModuleConfig, QFormModuleConfigInput, QFormOptions } from '../types/qform';
-import { apiError } from '../utils/apiError';
+import { apiErrorDetail } from '../utils/apiError';
 
 const BASE = '/api/qform';
 

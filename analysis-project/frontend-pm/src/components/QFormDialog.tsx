@@ -21,7 +21,7 @@ import type {
   QFormPersonOption,
   QFormScriptPayload,
 } from '../types/qform';
-import { QFORM_TIME_TYPES, QFORM_TIME_TYPE_DATE } from '../types/qform';
+import { buildScriptParams, featureChoices, rangeOptions, timeChoices, TIME_TYPES } from '../qform/mapping';
 import { getConfig, getOptions } from '../api/qform';
 
 const S: Record<string, React.CSSProperties> = {
@@ -100,12 +100,13 @@ const S: Record<string, React.CSSProperties> = {
 };
 
 /** 自绘多选 (拍板⑪): 支持 label≠value 成对选项 + 菜单内模糊搜索 (按 label 过滤)。 */
-function PairMultiSelect({ items, values, onChange, placeholder, searchable }: {
+function PairMultiSelect({ items, values, onChange, placeholder, searchable, clearable }: {
   items: { label: string; value: string }[];
   values: string[];
   onChange: (next: string[]) => void;
   placeholder?: string;
   searchable?: boolean;
+  clearable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -139,6 +140,9 @@ function PairMultiSelect({ items, values, onChange, placeholder, searchable }: {
       </div>
       {open && (
         <div style={S.msMenu}>
+          {clearable && values.length > 0 && (
+            <button type="button" style={S.btnAll} onClick={() => onChange([])}>清空范围</button>
+          )}
           {searchable && (
             <input
               style={S.msSearch}
@@ -177,11 +181,6 @@ function parseJson<T>(raw: string | undefined, fallback: T): T {
   }
 }
 
-function todayStr(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 interface Props {
   moduleKey: string;
   open: boolean;
@@ -204,22 +203,15 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   const [personValues, setPersonValues] = useState<string[]>([]);
   const [timeType, setTimeType] = useState('按版本');
   const [timeValue, setTimeValue] = useState('');
-  const [statDate, setStatDate] = useState(todayStr());
   const [featureVals, setFeatureVals] = useState<Record<string, string | string[]>>({});
 
   const metricScripts: QFormMetricScript[] = parseJson(config?.metricScripts, []);
   const featureParams: QFormFeatureParam[] = parseJson(config?.featureParams, []);
   const personEntries: QFormPersonOption[] = options?.personOptions ?? [];
 
-  /** 能力收敛 (拍板②): 所选指标全部支持才可选。 */
-  const allSupport = (cap: string): boolean => {
-    const selected = metricScripts.filter(s => selectedMetrics.includes(s.scriptId));
-    return selected.length > 0 && selected.every(s => s.capabilities?.[cap] === true);
-  };
-
-  // 拍板⑨: 按版本/按季度/按半年/按年度 恒展示; 按日期维持「全部支持」口径
-  const timeTypeOptions: string[] = [...QFORM_TIME_TYPES];
-  if (allSupport('byDate')) timeTypeOptions.push(QFORM_TIME_TYPE_DATE);
+  const selected = metricScripts.filter(s => selectedMetrics.includes(s.scriptId));
+  const dictionary = options?.dictionaryValues ?? {};
+  const timeTypeOptions = timeChoices(selected);
 
   /** 任一已选指标支持到人 → 统计组下钻显示二级选人面板 (拍板⑩终版)。 */
   const showPersonPanel = drillDim === '统计组' && metricScripts.some(
@@ -244,7 +236,6 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
     setPersonValues([]);
     setTimeType(opts.defaults.timeType || '按版本');
     setTimeValue(opts.defaults.timeValue || '');
-    setStatDate(todayStr());
     setFeatureVals({});
   }
 
@@ -274,6 +265,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   // 统计维度变化 → 下钻选项随部门域惰性刷新, 默认按拍板⑫本人所在 ∩ 新域
   async function onStatDimChange(next: string[]) {
     setStatDim(next);
+    setPersonValues([]);
     try {
       const opts = await getOptions(moduleKey, next);
       setOptions(opts);
@@ -288,74 +280,21 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
     setDrillValues(ownDefaultsFor(next, options));
   }
 
-  // 时间维度变化 → 换选项源并回默认; 按日期回今天
   function onTimeTypeChange(next: string) {
     setTimeType(next);
-    if (next === QFORM_TIME_TYPE_DATE) {
-      setStatDate(todayStr());
-    } else {
-      setTimeValue(options?.timeOptionsByType?.[next]?.[0] ?? '');
-    }
+    setTimeValue(rangeOptions(next, options?.timeOptionsByType, dictionary)[0] ?? '');
   }
 
-  // 指标勾选变化 → 按日期失效回收 (拍板⑨: 全部支持口径); 按半年恒可用不回收
   useEffect(() => {
-    if (timeType === QFORM_TIME_TYPE_DATE && !allSupport('byDate')) {
-      setTimeType('按版本');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedMetrics]);
+    if (!timeTypeOptions.includes(timeType)) onTimeTypeChange(timeTypeOptions[0] ?? '');
+  }, [selectedMetrics, config]);
 
-  /** 可渲染的特色化参数 (appliesTo ∩ 已选指标 ≠ ∅, 方案 §6.2)。 */
-  const visibleFeatureParams = featureParams.filter(fp =>
-    !fp.appliesTo || fp.appliesTo.length === 0
-    || fp.appliesTo.some(id => selectedMetrics.includes(id)));
+  const visibleFeatureParams = featureChoices(featureParams, selected, dictionary);
 
-  /** 单脚本的参数拆装 (方案 §7.2): 按该脚本 slotMapping 拆参, 选人经拍板③按脚本能力收发。 */
-  function buildParams(script: QFormMetricScript): Record<string, unknown> | null {
-    const params: Record<string, unknown> = {};
-    const mapping = script.slotMapping || {};
-    const mapOf = (slot: string) => mapping[slot] as string | undefined;
-
-    const statDimParam = mapOf('statDim');
-    if (statDimParam) params[statDimParam] = [...statDim];
-
-    const drillDimParam = mapOf('drillDim');
-    if (drillDimParam && drillDim !== '不下钻') {
-      params[drillDimParam] = drillDim;
-      // 拍板⑬ (方案A1): drillValues 槽位可为按维度映射 {统计组: stat_group, ...} — 按当前下钻维度取参数;
-      // String = 所有维度共用同一参数 (拍板③剥人口径不变)
-      const dvRaw = mapping.drillValues;
-      const dvMap = (typeof dvRaw === 'object' && dvRaw !== null ? dvRaw : null) as Record<string, string> | null;
-      const drillValuesParam = dvMap ? dvMap[drillDim] : (dvRaw as string | undefined);
-      const personCapable = script.capabilities?.drillToPerson === true;
-      const withPersons = drillDim === '统计组' && personCapable
-        ? [...drillValues, ...personValues]
-        : [...drillValues];
-      if (drillValuesParam) {
-        params[drillValuesParam] = withPersons;
-      } else if (personCapable && drillDim === '统计组' && personValues.length > 0 && dvMap?.['按人']) {
-        // 拍板⑬投递补丁: 当前维度无参数时, 选人写标准人名参数 (维度键 perNo)
-        params[dvMap['按人']] = [...personValues];
-      }
-    }
-
-    const timeTypeParam = mapOf('timeType');
-    const timeValueParam = mapOf('timeValue');
-    if (timeTypeParam) params[timeTypeParam] = timeType;
-    if (timeValueParam) {
-      params[timeValueParam] = timeType === QFORM_TIME_TYPE_DATE ? statDate : timeValue;
-    }
-
-    // 特色化参数 (§6.2): 仅 appliesTo 命中的脚本带上; 文本/日期空值不传
-    for (const fp of visibleFeatureParams) {
-      const val = featureVals[fp.param];
-      if (val == null || (Array.isArray(val) && val.length === 0)
-        || (typeof val === 'string' && val.trim() === '')) continue;
-      if (fp.appliesTo && fp.appliesTo.length > 0 && !fp.appliesTo.includes(script.scriptId)) continue;
-      params[fp.param] = Array.isArray(val) ? [...val] : val;
-    }
-    return params;
+  function buildParams(script: QFormMetricScript) {
+    return buildScriptParams(script, {
+      statDim, drillDim, drillValues, personValues, timeType, timeValue, featureVals,
+    }, visibleFeatureParams, dictionary);
   }
 
   /** 用户气泡摘要 (方案 §7.2): 表单值拼可读文案, 选人回显 姓名(认证号)。 */
@@ -373,23 +312,21 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
       const rangeText = drillDim === '按人'
         ? drillValues.map(noLabel).join('、')
         : drillValues.join('、');
-      const parts = [`下钻维度: ${drillDim}`, `下钻范围: ${rangeText}`];
+      const parts = [`下钻维度: ${drillDim}`, `下钻范围: ${rangeText || '不限'}`];
       if (showPersonPanel && personValues.length > 0) {
         parts.push(`人员: ${personValues.map(noLabel).join('、')}`);
       }
       lines.push(parts.join('，'));
     }
-    const tv = timeType === QFORM_TIME_TYPE_DATE ? statDate : timeValue;
-    lines.push(`时间维度: ${timeType}，时间范围: ${tv}`);
+    lines.push('时间维度: ' + timeType + '，时间范围: ' + timeValue);
     return lines.join('\n');
   }
 
   function submit() {
     if (selectedMetrics.length === 0) { setError('请选择指标名称'); return; }
     if (statDim.length === 0) { setError('请选择统计维度（部门）'); return; }
-    if (drillDim !== '不下钻' && drillValues.length === 0) { setError('请选择下钻范围'); return; }
-    if (timeType !== QFORM_TIME_TYPE_DATE && !timeValue) { setError('请选择时间范围'); return; }
-    if (timeType === QFORM_TIME_TYPE_DATE && !statDate) { setError('请选择统计日期'); return; }
+    if (!timeTypeOptions.includes(timeType)) { setError('所选指标没有共同时间维度，请分开查询'); return; }
+    if (!timeValueOptions.includes(timeValue)) { setError('请选择有效时间范围'); return; }
     const scripts: QFormScriptPayload[] = [];
     for (const scriptId of selectedMetrics) {
       const script = metricScripts.find(s => s.scriptId === scriptId);
@@ -411,15 +348,13 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   const drillValueItems: { label: string; value: string }[] = drillDim === '按人'
     ? personEntries.map(o => ({ label: o.label, value: o.perNo }))
     : (options?.drillOptionsByDim?.[drillDim] ?? []).map(v => ({ label: v, value: v }));
-  // 拍板⑭ (左右级联): 右栏组内人员按左栏所选统计组过滤 — 空交集兜底全量
+  // 组内人员范围随统计组联动。
   const effectivePersons = drillDim !== '统计组' || drillValues.length === 0
     ? personEntries
-    : (personEntries.filter(p => (p.groups ?? []).some(g => drillValues.includes(g))).length > 0
-      ? personEntries.filter(p => (p.groups ?? []).some(g => drillValues.includes(g)))
-      : personEntries);
+    : personEntries.filter(p => (p.groups ?? []).some(g => drillValues.includes(g)));
   const personItems = effectivePersons.map(o => ({ label: o.label, value: o.perNo }));
   const statDimAll: string[] = options?.statDimOptions ?? [];
-  const timeValueOptions: string[] = options?.timeOptionsByType?.[timeType] ?? [];
+  const timeValueOptions: string[] = rangeOptions(timeType, options?.timeOptionsByType, dictionary);
 
   return (
     <div style={S.overlay} onClick={onClose}>
@@ -469,10 +404,17 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
               {/* 拍板⑭ (左右多级别展示): 左=维度值(统计组), 右=组内人员按左栏所选组级联过滤 */}
               <div style={{ display: 'flex', gap: 8, flex: 1, alignItems: 'flex-start', minWidth: 0 }}>
                 <PairMultiSelect
+                  clearable
                   items={drillValueItems}
                   values={drillValues}
-                  onChange={setDrillValues}
-                  placeholder={drillDim === '按人' ? '人员多选（姓名/认证号模糊搜索），默认本人' : '默认本人所在，可多选'}
+                  onChange={next => {
+                    setDrillValues(next);
+                    if (drillDim === '统计组' && next.length) {
+                      const valid = new Set(personEntries.filter(p => p.groups?.some(g => next.includes(g))).map(p => p.perNo));
+                      setPersonValues(prev => prev.filter(no => valid.has(no)));
+                    }
+                  }}
+                  placeholder={drillDim === '按人' ? '按姓名或认证号搜索，留空不限' : '可多选，留空不限'}
                   searchable={drillDim === '按人'}
                 />
                 {showPersonPanel && (
@@ -491,10 +433,12 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
           <div style={S.row}>
             <span style={S.label}>时间维度</span>
             <div style={S.radioGroup}>
-              {timeTypeOptions.map(t => (
+              {TIME_TYPES.map(t => (
                 <button
                   key={t}
-                  style={{ ...S.radio, ...(timeType === t ? S.radioActive : {}) }}
+                  disabled={!timeTypeOptions.includes(t)}
+                  style={{ ...S.radio, ...(timeType === t ? S.radioActive : {}),
+                    ...(!timeTypeOptions.includes(t) ? { opacity: 0.45, cursor: 'not-allowed' } : {}) }}
                   onClick={() => onTimeTypeChange(t)}
                 >{t}</button>
               ))}
@@ -503,19 +447,10 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
 
           <div style={S.row}>
             <span style={S.label}>时间范围</span>
-            {timeType === QFORM_TIME_TYPE_DATE ? (
-              <input
-                type="date"
-                style={S.control}
-                value={statDate}
-                onChange={e => setStatDate(e.target.value)}
-              />
-            ) : (
-              <select style={S.control} value={timeValue} onChange={e => setTimeValue(e.target.value)}>
-                {timeValueOptions.length === 0 && <option value="">(无选项)</option>}
-                {timeValueOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
-              </select>
-            )}
+            <select style={S.control} value={timeValue} onChange={e => setTimeValue(e.target.value)}>
+              {!timeValueOptions.length && <option value="">{timeTypeOptions.length ? '该维度暂无可用时间范围' : '所选指标没有共同时间维度'}</option>}
+              {timeValueOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+            </select>
           </div>
 
           {visibleFeatureParams.length > 0 && (
@@ -524,7 +459,19 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
               {visibleFeatureParams.map(fp => (
                 <div style={S.row} key={fp.param}>
                   <span style={S.label}>{fp.label || fp.param}</span>
-                  {fp.control === '单选下拉' ? (
+                  {!fp.options?.length && (fp.control === '单选下拉' || fp.control === '多选下拉') ? (
+                    <>
+                      <input list={'qform-' + fp.param} style={S.control} placeholder="输入参数值"
+                        value={featureVals[fp.param] || ''}
+                        onChange={e => {
+                          const value = e.target.value;
+                          setFeatureVals(v => ({ ...v, [fp.param]: value }));
+                        }} />
+                      <datalist id={'qform-' + fp.param}>
+                        {['topN', 'minCount'].includes(fp.param) && ['1','3','5','10','20','50'].map(v => <option key={v} value={v} />)}
+                      </datalist>
+                    </>
+                  ) : fp.control === '单选下拉' ? (
                     <select
                       style={S.control}
                       value={(featureVals[fp.param] as string) || ''}

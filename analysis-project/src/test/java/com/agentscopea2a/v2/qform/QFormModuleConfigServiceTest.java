@@ -116,6 +116,35 @@ class QFormModuleConfigServiceTest {
     }
 
     @Test
+    void periodBindingsAndFeatureTypesSurviveSaveAndSubmission() {
+        ScriptRegistryEntry entry = new ScriptRegistryEntry();
+        entry.setScriptId("quality");
+        entry.setParamsSchema("""
+                [{"name":"quarterPlan","type":"array"},{"name":"yearPlan","type":"array"},
+                 {"name":"halfYearPlan","type":"array"},{"name":"timeRange","type":"array"},
+                 {"name":"perName","type":"string"},{"name":"dimension","type":"array"}]""");
+        when(scriptRegistryMapper.selectByScriptId("quality")).thenReturn(entry);
+        when(repository.insert(any())).thenAnswer(inv -> inv.getArgument(0));
+        var created = service.create(new QFormModuleConfig(null, "quality", "质量模块", """
+                [{"scriptId":"quality","slotMapping":{"drillDim":"dimension","drillValues":{"按人":"perName"},
+                "timeValue":{"按季度":"quarterPlan","按半年":"halfYearPlan","按年度":"yearPlan","按日期":"timeRange"}},
+                "dimensionKeys":{"perName":"perNo","yearPlan":"YearPlan","halfYearPlan":"YearPlan"},
+                "paramTypes":{"perName":"string","dimension":"array"}}]""", "[]", 1, null, null, null), "admin");
+        var metric = service.parseMetricScripts(created.metricScripts()).get(0);
+        assertFalse(metric.slotMapping().containsKey("timeType"));
+        assertEquals("perNo", metric.dimensionKeys().get("perName"));
+        assertEquals("array", metric.paramTypes().get("dimension"));
+        when(repository.findEnabled()).thenReturn(List.of(created));
+        Map<String, Object> params = Map.of("quarterPlan", List.of("2026年4季度"), "timeRange", List.of("TODAY"),
+                "dimension", List.of("人员"), "perName", "001,002", "vestQuarter", "错误参数");
+        var result = service.normalizeScriptParams("quality", params).params();
+        assertEquals(4, result.size());
+        assertEquals(List.of("TODAY"), result.get("timeRange"));
+        assertEquals("001,002", result.get("perName"));
+        assertFalse(result.containsKey("vestQuarter"));
+    }
+
+    @Test
     void createRejectsUnknownScriptOrParam() {
         when(repository.findByModuleKey("quality")).thenReturn(Optional.empty());
         // 脚本不存在

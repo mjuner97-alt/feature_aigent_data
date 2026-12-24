@@ -1,6 +1,9 @@
 package com.agentscopea2a.v2.qform;
 
 import com.agentscopea2a.v2.dimension.PersonLedgerRepository;
+import com.agentscopea2a.v2.dimension.DimensionKeyConfig;
+import com.agentscopea2a.v2.dimension.DimensionKeyConfig.AliasMapping;
+import com.agentscopea2a.v2.dimension.DimensionKeyConfigRepository;
 import com.agentscopea2a.v2.iform.IformOptionsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,7 +36,19 @@ class QFormOptionsServiceTest {
         when(iformOptions.halfYearWindowOptions()).thenReturn(List.of(
                 "2026年下半年", "2026年上半年", "2024年上半年"));
         when(iformOptions.yearWindowOptions()).thenReturn(List.of("2026年", "2025年", "2024年"));
-        service = new QFormOptionsService(ledger, iformOptions);
+        var dictionary = mock(DimensionKeyConfigRepository.class);
+        when(dictionary.findAllEnabled()).thenReturn(List.of(new DimensionKeyConfig(
+                1L, "timeRange", "时间范围", false, List.of(
+                new AliasMapping("本周", "THIS_WEEK"), new AliasMapping("当周", "THIS_WEEK"),
+                new AliasMapping("相对时间", "$1"), new AliasMapping("投产前", "AMBIGUOUS:PROD"),
+                new AliasMapping("忽略", "block", "regex"), new AliasMapping("今天", "TODAY")), true, null)));
+        service = new QFormOptionsService(ledger, iformOptions, dictionary);
+    }
+
+    @Test
+    void exposesDistinctLiteralDictionaryValuesOnly() {
+        assertEquals(List.of("THIS_WEEK", "TODAY"), service.dictionaryValues(java.util.Set.of("timeRange")).get("timeRange"));
+        assertTrue(service.dictionaryValues(java.util.Set.of("defectLevel")).isEmpty());
     }
 
     @Test
