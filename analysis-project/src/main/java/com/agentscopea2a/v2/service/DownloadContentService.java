@@ -50,7 +50,7 @@ public class DownloadContentService {
     private static final Logger log = LoggerFactory.getLogger(DownloadContentService.class);
 
     /** 业务侧内容上限 5MB. */
-    private static final int MAX_CONTENT_BYTES = 5 * 1024 * 1024;
+    private static final int MAX_CONTENT_BYTES = 20 * 1024 * 1024;
 
     /** MIME 白名单, 防 XSS (拒 text/html 等). */
     private static final Set<String> ALLOWED_MIME = Set.of(
