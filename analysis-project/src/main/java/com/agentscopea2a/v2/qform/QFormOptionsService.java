@@ -7,6 +7,7 @@ import com.agentscopea2a.v2.iform.IformOptionsService;
 import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -16,8 +17,7 @@ import java.util.Set;
  *
  * <p>业务默认值全部在后端算好（前端不重复实现）：
  * <ul>
- *   <li>统计维度：需求 8 部门固定清单（拍板①），默认人员所在部门（台账 Q1，不在清单
- *       内退化空 + 前端提示手工选择）；</li>
+ *   <li>统计维度默认选中本人台账部门，固定清单外的部门仅追加到本人的选项。</li>
  *   <li>下钻范围选项按已选部门域过滤（台账 Q11/Q12，2026/12/21 新增）；</li>
  *   <li>时间窗口滚 3 年复用 iform IformOptionsService 公开出口（版本/季度/年度），
  *       按半年为新轴（拍板⑦，有半年列脚本才启用，capabilities 收敛在前端 §5.6）。</li>
@@ -26,7 +26,7 @@ import java.util.Set;
 @Service
 public class QFormOptionsService {
 
-    /** 统计维度选项（拍板①：需求 8 部门固定清单，不用杭研标准枚举 9 部门）。 */
+    /** 所有用户共享的基础部门选项。 */
     public static final List<String> STAT_DIM_OPTIONS = List.of(
             "杭州开发一部", "杭州开发二部", "杭州开发三部", "杭州开发四部", "杭州开发五部",
             "杭州技术部", "杭州服务支持部", "云计算实验室");
@@ -97,7 +97,16 @@ public class QFormOptionsService {
     }
 
     public QFormOptions options(String userId, List<String> statDimParam, Set<String> requestedKeys) {
-        List<String> statDimDefault = personDeptDefaults(userId);
+        var row = personLedgerRepository.byUserId(userId);
+        Set<String> ownDepts = new LinkedHashSet<>();
+        if (row != null && row.depts() != null) {
+            for (String dept : row.depts()) {
+                if (dept != null && !dept.isBlank()) ownDepts.add(dept.strip());
+            }
+        }
+        Set<String> options = new LinkedHashSet<>(STAT_DIM_OPTIONS);
+        options.addAll(ownDepts);
+        List<String> statDimDefault = options.stream().filter(ownDepts::contains).toList();
         List<String> domain = statDimParam != null && !statDimParam.isEmpty()
                 ? statDimParam : statDimDefault;
 
@@ -131,7 +140,6 @@ public class QFormOptionsService {
 
         // 拍板⑫ (2026/12/22): 下钻范围默认勾选本人所在 (台账 Q1) ∩ 部门域选项; 空交集兜底全选。
         // 按人默认=本人统一认证号 (userId 即认证号)。
-        PersonLedgerRepository.PersonLedgerRow row = personLedgerRepository.byUserId(userId);
         List<String> ownGroups = row == null ? List.of() : row.groups();
         List<String> ownProducts = row == null ? List.of() : row.productLines();
         List<String> ownApps = row == null ? List.of() : row.apps();
@@ -148,7 +156,7 @@ public class QFormOptionsService {
 
         QFormDefaults defaults = new QFormDefaults(statDimDefault, DRILL_DEFAULT,
                 defaultDrillValues, Map.copyOf(drillValuesByDim), TIME_TYPE_DEFAULT, defaultTimeValue);
-        return new QFormOptions(STAT_DIM_OPTIONS, statDimDefault, DRILL_DIM_OPTIONS,
+        return new QFormOptions(List.copyOf(options), statDimDefault, DRILL_DIM_OPTIONS,
                 Map.copyOf(drillOptions), List.copyOf(personOptions), Map.copyOf(timeOptions), defaults, dictionaryValues(requestedKeys));
     }
 
@@ -160,14 +168,5 @@ public class QFormOptionsService {
         }
         List<String> hit = domain.stream().filter(own::contains).toList();
         return hit.isEmpty() ? List.copyOf(domain) : hit;
-    }
-
-    /** 统计维度默认值：本人所在部门 ∩ 8 部门清单（按清单序；查无此人/不在清单 → 空）。 */
-    private List<String> personDeptDefaults(String userId) {
-        PersonLedgerRepository.PersonLedgerRow row = personLedgerRepository.byUserId(userId);
-        if (row == null || row.depts() == null) {
-            return List.of();
-        }
-        return STAT_DIM_OPTIONS.stream().filter(row.depts()::contains).toList();
     }
 }

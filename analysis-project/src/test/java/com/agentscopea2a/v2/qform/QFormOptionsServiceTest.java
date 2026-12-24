@@ -52,7 +52,7 @@ class QFormOptionsServiceTest {
     }
 
     @Test
-    void statDimDefaultIsPersonsDeptsWithinEightDeptList() {
+    void defaultsIncludeBothStandardAndAdditionalLedgerDepartments() {
         PersonLedgerRepository.PersonLedgerRow row = new PersonLedgerRepository.PersonLedgerRow(
                 List.of("杭州开发二部", "产品赋能团队"), List.of(), List.of(), List.of(), "张三", "u1");
         when(ledger.byUserId("u1")).thenReturn(row);
@@ -61,15 +61,26 @@ class QFormOptionsServiceTest {
                 .thenReturn(List.of("质量一组", "质量二组"));
 
         QFormOptionsService.QFormOptions opts = service.options("u1", null);
-        assertEquals(QFormOptionsService.STAT_DIM_OPTIONS, opts.statDimOptions());
-        // 产品赋能团队不在 8 部门清单 → 被滤掉
-        assertEquals(List.of("杭州开发二部"), opts.statDimDefault());
+        assertEquals(List.of("杭州开发二部", "产品赋能团队"), opts.statDimDefault());
+        assertEquals(opts.statDimDefault(), opts.defaults().statDim());
+        assertTrue(opts.statDimOptions().containsAll(opts.statDimDefault()));
         assertEquals(List.of("质量一组", "质量二组"), opts.drillOptionsByDim().get("统计组"));
         // 默认值矩阵：统计组默认全选；时间默认按版本在建最新
         assertEquals("统计组", opts.defaults().drillDim());
         assertEquals(List.of("质量一组", "质量二组"), opts.defaults().drillValues());
         assertEquals("按版本", opts.defaults().timeType());
         assertEquals("2026年12月份版本", opts.defaults().timeValue());
+    }
+
+    @Test
+    void nonStandardDepartmentIsSelectedAndOnlyVisibleToItsMember() {
+        when(ledger.byUserId("555153205")).thenReturn(new PersonLedgerRepository.PersonLedgerRow(
+                List.of(" 产品部 ", "产品部", " "), List.of(), List.of(), List.of(), "测试用户", "555153205"));
+        var opts = service.options("555153205", null);
+        assertEquals(List.of("产品部"), opts.defaults().statDim());
+        assertEquals(1, opts.statDimOptions().stream().filter("产品部"::equals).count());
+        verify(ledger).dimensionValuesByDepts("统计组", List.of("产品部"));
+        assertEquals(QFormOptionsService.STAT_DIM_OPTIONS, service.options("other", null).statDimOptions());
     }
 
     @Test

@@ -95,6 +95,14 @@ export function rangeOptions(axis: string, periods?: Dictionary, dictionary?: Di
   return (axis === '按日期' ? dictionary?.timeRange : periods?.[axis]) ?? [];
 }
 
+// 指定日期只接受真实的日历日期，不把任意文本当作字典值放行。
+export function validTimeRange(axis: string, value: string, options: string[], calendar: boolean) {
+  if (!calendar) return !!value && options.includes(value);
+  if (axis !== '按日期' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const day = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
+}
+
 export function featureChoices<T extends Feature>(features: T[], selected: Metric[], dict: Dictionary) {
   return features.flatMap(fp => {
     const targets = selected.filter(s => !fp.appliesTo?.length || fp.appliesTo.includes(s.scriptId));

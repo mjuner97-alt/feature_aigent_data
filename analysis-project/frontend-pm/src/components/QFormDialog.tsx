@@ -21,7 +21,7 @@ import type {
   QFormPersonOption,
   QFormScriptPayload,
 } from '../types/qform';
-import { buildScriptParams, featureChoices, rangeOptions, timeChoices, TIME_TYPES } from '../qform/mapping';
+import { buildScriptParams, featureChoices, rangeOptions, timeChoices, TIME_TYPES, validTimeRange } from '../qform/mapping';
 import { getConfig, getOptions } from '../api/qform';
 
 const S: Record<string, React.CSSProperties> = {
@@ -203,6 +203,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   const [personValues, setPersonValues] = useState<string[]>([]);
   const [timeType, setTimeType] = useState('按版本');
   const [timeValue, setTimeValue] = useState('');
+  const [calendar, setCalendar] = useState(false);
   const [featureVals, setFeatureVals] = useState<Record<string, string | string[]>>({});
 
   const metricScripts: QFormMetricScript[] = parseJson(config?.metricScripts, []);
@@ -234,6 +235,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
     setDrillDim(opts.defaults.drillDim || '统计组');
     setDrillValues([...(opts.defaults.drillValues || [])]);
     setPersonValues([]);
+    setCalendar(false);
     setTimeType(opts.defaults.timeType || '按版本');
     setTimeValue(opts.defaults.timeValue || '');
     setFeatureVals({});
@@ -281,6 +283,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
   }
 
   function onTimeTypeChange(next: string) {
+    setCalendar(next === '按日期' && !dictionary.timeRange?.length);
     setTimeType(next);
     setTimeValue(rangeOptions(next, options?.timeOptionsByType, dictionary)[0] ?? '');
   }
@@ -326,7 +329,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
     if (selectedMetrics.length === 0) { setError('请选择指标名称'); return; }
     if (statDim.length === 0) { setError('请选择统计维度（部门）'); return; }
     if (!timeTypeOptions.includes(timeType)) { setError('所选指标没有共同时间维度，请分开查询'); return; }
-    if (!timeValueOptions.includes(timeValue)) { setError('请选择有效时间范围'); return; }
+    if (!validTimeRange(timeType, timeValue, timeValueOptions, calendar)) { setError('请选择有效时间范围'); return; }
     const scripts: QFormScriptPayload[] = [];
     for (const scriptId of selectedMetrics) {
       const script = metricScripts.find(s => s.scriptId === scriptId);
@@ -439,7 +442,7 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
                   disabled={!timeTypeOptions.includes(t)}
                   style={{ ...S.radio, ...(timeType === t ? S.radioActive : {}),
                     ...(!timeTypeOptions.includes(t) ? { opacity: 0.45, cursor: 'not-allowed' } : {}) }}
-                  onClick={() => onTimeTypeChange(t)}
+                  onClick={() => { if (t !== timeType) onTimeTypeChange(t); }}
                 >{t}</button>
               ))}
             </div>
@@ -447,10 +450,28 @@ export default function QFormDialog({ moduleKey, open, onClose, onSendToChat }: 
 
           <div style={S.row}>
             <span style={S.label}>时间范围</span>
-            <select style={S.control} value={timeValue} onChange={e => setTimeValue(e.target.value)}>
-              {!timeValueOptions.length && <option value="">{timeTypeOptions.length ? '该维度暂无可用时间范围' : '所选指标没有共同时间维度'}</option>}
-              {timeValueOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
-            </select>
+            <div style={{ display: 'flex', gap: 8, flex: 1, flexWrap: 'wrap', minWidth: 0 }}>
+              {timeType === '按日期' && [false, true].map(mode => (
+                <button key={String(mode)} type="button" aria-pressed={calendar === mode}
+                  disabled={!mode && !timeValueOptions.length}
+                  style={{ ...S.radio, ...(calendar === mode ? S.radioActive : {}) }}
+                  onClick={() => {
+                    if (calendar === mode) return;
+                    setCalendar(mode);
+                    setTimeValue(mode ? '' : timeValueOptions[0] ?? '');
+                    setError('');
+                  }}>{mode ? '指定日期' : '快捷选项'}</button>
+              ))}
+              {calendar ? (
+                <input type="date" aria-label="指定日期" style={S.control} value={timeValue}
+                  onChange={e => setTimeValue(e.target.value)} />
+              ) : (
+                <select style={S.control} value={timeValue} onChange={e => setTimeValue(e.target.value)}>
+                  {!timeValueOptions.length && <option value="">{timeTypeOptions.length ? '该维度暂无可用时间范围' : '所选指标没有共同时间维度'}</option>}
+                  {timeValueOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                </select>
+              )}
+            </div>
           </div>
 
           {visibleFeatureParams.length > 0 && (

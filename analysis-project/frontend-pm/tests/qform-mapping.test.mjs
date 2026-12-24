@@ -1,7 +1,7 @@
 // node --experimental-strip-types --test tests/qform-mapping.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildScriptParams, detectBindings, featureChoices, timeChoices, rangeOptions, TIME_TYPES } from '../src/qform/mapping.ts';
+import { buildScriptParams, detectBindings, featureChoices, timeChoices, rangeOptions, TIME_TYPES, validTimeRange } from '../src/qform/mapping.ts';
 
 const mapping = {
   topN:'topN', deptName:'deptName', yearPlan:'YearPlan', dimension:'dimension',
@@ -102,4 +102,20 @@ test('本地缺少特色字典时显示脚本候选项，有字典时以字典�
   const features = [{param:'defectLevel', options:['模拟级别']}];
   assert.deepEqual(featureChoices(features,[script],{})[0].options,['模拟级别']);
   assert.deepEqual(featureChoices(features,[script],{defectLevel:['正式级别']})[0].options,['正式级别']);
+});
+
+test('按日期支持快捷值和日历，切换时不接受另一种模式的残留值', () => {
+  const opts = ['THIS_WEEK', 'TODAY'];
+  assert.ok(validTimeRange('按日期', 'TODAY', opts, false));
+  assert.ok(validTimeRange('按日期', '2024-02-29', [], true));
+  for (const value of ['', '2026-02-29', '2026-13-02', 'TODAY']) {
+    assert.equal(validTimeRange('按日期', value, opts, true), false);
+  }
+  assert.equal(validTimeRange('按日期', '2026-12-01', opts, false), false);
+  assert.equal(validTimeRange('按季度', '2026-12-01', opts, true), false);
+  for (const value of ['2026-12-01', 'THIS_WEEK']) {
+    const result = build({timeType:'按日期', timeValue:value});
+    assert.deepEqual(result.timeRange,[value]);
+    assert.ok(!('quarterPlan' in result));
+  }
 });

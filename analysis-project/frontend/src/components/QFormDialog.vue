@@ -11,7 +11,7 @@
  */
 import { computed, nextTick, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { buildScriptParams, featureChoices, rangeOptions, timeChoices, TIME_TYPES } from '../../../frontend-pm/src/qform/mapping';
+import { buildScriptParams, featureChoices, rangeOptions, timeChoices, TIME_TYPES, validTimeRange } from '../../../frontend-pm/src/qform/mapping';
 import type { QFormFeatureParam, QFormMetricScript, QFormModuleConfig, QFormOptions, QFormScriptPayload } from '../types/qform';
 import { QFORM_DRILL_DIMS } from '../types/qform';
 import { getModule, getQFormOptions } from '../api/qform';
@@ -45,6 +45,7 @@ const drillValues = ref<string[]>([]);
 const personValues = ref<string[]>([]); // 统计组下钻的二级选人 (拍板③: 仅支持到人的脚本接收)
 const timeType = ref('按版本');
 const timeValue = ref('');
+const calendar = ref(false);
 const featureVals = ref<Record<string, string | string[]>>({});
 
 const title = computed(() => config.value?.title || '问数表单');
@@ -128,6 +129,7 @@ function applyDefaults(opts: QFormOptions) {
   drillDim.value = opts.defaults.drillDim || '统计组';
   drillValues.value = [...(opts.defaults.drillValues || [])]; // 默认全选当前选项域
   personValues.value = [];
+  calendar.value = false;
   timeType.value = opts.defaults.timeType || '按版本';
   timeValue.value = opts.defaults.timeValue || '';
   featureVals.value = {};
@@ -160,7 +162,12 @@ function ownDefaultsFor(dim: string, opts: QFormOptions | null): string[] {
     : [...(opts?.drillOptionsByDim?.[dim] ?? [])];
 }
 
-watch(timeType, () => { timeValue.value = timeValueOptions.value[0] ?? ''; });
+function selectDateMode(useCalendar: boolean) {
+  calendar.value = useCalendar;
+  timeValue.value = useCalendar ? '' : timeValueOptions.value[0] ?? '';
+}
+
+watch(timeType, axis => selectDateMode(axis === '按日期' && !timeValueOptions.value.length));
 
 watch(timeTypeOptions, choices => {
   if (!choices.includes(timeType.value)) timeType.value = choices[0] ?? '';
@@ -187,7 +194,7 @@ function submit() {
     ElMessage.warning('所选指标没有共同时间维度，请分开查询');
     return;
   }
-  if (!timeValueOptions.value.includes(timeValue.value)) {
+  if (!validTimeRange(timeType.value, timeValue.value, timeValueOptions.value, calendar.value)) {
     ElMessage.warning('请选择有效时间范围');
     return;
   }
@@ -298,11 +305,18 @@ watch(visible, (v) => {
         </el-form-item>
 
         <el-form-item label="时间范围">
-          <el-select v-model="timeValue" filterable style="width: 300px" placeholder="请选择时间范围">
+          <el-radio-group v-if="timeType === '按日期'" :model-value="calendar" style="margin-right: 12px"
+            @change="(v: unknown) => selectDateMode(v === true)">
+            <el-radio-button :value="false" :disabled="!timeValueOptions.length">快捷选项</el-radio-button>
+            <el-radio-button :value="true">指定日期</el-radio-button>
+          </el-radio-group>
+          <el-date-picker v-if="calendar" v-model="timeValue" type="date" value-format="YYYY-MM-DD"
+            placeholder="请选择日期" style="width: 220px" />
+          <el-select v-else v-model="timeValue" filterable style="width: 300px" placeholder="请选择时间范围">
             <el-option v-for="opt in timeValueOptions" :key="opt" :label="opt" :value="opt" />
           </el-select>
           <span v-if="!timeTypeOptions.length">所选指标没有共同时间维度</span>
-          <span v-else-if="!timeValueOptions.length">该维度暂无可用时间范围</span>
+          <span v-else-if="!calendar && !timeValueOptions.length">该维度暂无可用时间范围</span>
         </el-form-item>
 
         <template v-if="visibleFeatureParams.length > 0">
