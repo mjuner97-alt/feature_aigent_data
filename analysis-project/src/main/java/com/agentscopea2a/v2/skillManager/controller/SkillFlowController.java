@@ -572,7 +572,8 @@ public class SkillFlowController {
                 flow.getName(),
                 FlowReportNaming.notificationTitle(execution),
                 FlowReportNaming.value(execution, "dev_dept"),
-                FlowReportNaming.value(execution, "stat_group")
+                FlowReportNaming.value(execution, "stat_group"),
+                null
             );
         }
         var settings = definitionService.getNotifySettings(flow.getId(), flow.getCreatedBy());
@@ -585,7 +586,8 @@ public class SkillFlowController {
             settings.ccReceiversByTrigger(),
             flow.getNotifyBodyTemplate(),
             flow.getName(),
-            FlowReportNaming.notificationTitle(execution)
+            FlowReportNaming.notificationTitle(execution),
+            null, null, completionService.preparePartialReport(execution)
         );
     }
 
@@ -599,9 +601,17 @@ public class SkillFlowController {
         if (request != null && !Boolean.TRUE.equals(request.confirmed())) {
             throw new IllegalArgumentException("NotificationConfirmationRequired: 请先确认收件人");
         }
-        queryService.requireOwner(id, userId);
+        var execution = queryService.requireOwner(id, userId);
+        if (FlowCompletionService.partialMode(execution) || (request != null && request.partialReportVersion() != null)) {
+            if (request == null || request.partialReportVersion() == null) {
+                throw new IllegalArgumentException("请先确认剔除失败节点后发送报告");
+            }
+            completionService.resendPartial(id, request.partialReportVersion(), request.notifyReceivers(),
+                request.ccReceivers(), request.notifyBodyTemplate());
+            return;
+        }
         completionService.resend(
-            mapper.selectFlowExecutionById(id),
+            execution,
             request == null ? null : request.notifyReceivers(),
             request == null ? null : request.ccReceivers(),
             request == null ? null : request.notifyBodyTemplate()

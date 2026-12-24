@@ -342,6 +342,8 @@ function formatMessages(msgs: unknown): string {
 /** 从 Msg.content blocks 提取文本（优先 text，其次 thinking，最后块摘要）。 */
 function extractMsgText(msg: any): string {
   if (!msg) return '';
+  if (typeof msg === 'string') return msg;
+  if (typeof msg.content === 'string') return msg.content;
   return collectBlockText(msg.content, 'text', 'text')
     || collectBlockText(msg.content, 'thinking', 'thinking')
     || summarizeBlocks(msg.content);

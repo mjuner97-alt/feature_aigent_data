@@ -20,31 +20,50 @@ import com.agentscopea2a.v2.trace.model.TraceConversation;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
-import java.util.Collections;
+import com.agentscopea2a.v2.trace.model.TraceFilter;
+import java.util.HashMap;
+import com.agentscopea2a.v2.auth.mapper.DeveloperPlPersonInfoMapper;
+import org.springframework.dao.DataAccessException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Trace 查询服务，提供会话列表和单会话详情查询 */
+@lombok.extern.slf4j.Slf4j
 @Service
 public class TraceQueryService {
 
     private final TraceCkMapper traceCkMapper;
 
-    public TraceQueryService(TraceCkMapper traceCkMapper) {
+    private final DeveloperPlPersonInfoMapper people;
+
+    /** 注入会话查询接口 traceCkMapper 和提问人台账 people。 */
+    public TraceQueryService(TraceCkMapper traceCkMapper, DeveloperPlPersonInfoMapper people) {
+        this.people = people;
         this.traceCkMapper = traceCkMapper;
     }
 
-    /** 会话列表（分页）。 */
-    public Map<String, Object> listConversations(String source, String userId, String keyword, int page, int size, String environment) {
-        int offset = page * size;
-        List<TraceConversation> rows = traceCkMapper.listConversations(source, userId, keyword, environment, offset, size);
-        List<Map<String, Object>> items = rows == null || rows.isEmpty()
-                ? Collections.emptyList()
-                : rows.stream().map(TraceQueryService::toSummary).toList();
+    /** 以 filter 筛选，返回从第 page 页（零起）开始的会话和总数，每页 size 上限 100。 */
+    public Map<String, Object> listConversations(TraceFilter filter, int page, int size) {
+        size = Math.max(1, Math.min(size, 100));
+        page = Math.max(0, Math.min(page, Integer.MAX_VALUE / size));
+        List<TraceConversation> rows = traceCkMapper.listConversations(filter, page * size, size);
+        if (rows == null) rows = List.of();
+        Map<String, String> names = new HashMap<>();
+        try {
+            TraceUserNames.load(people, rows, names);
+        } catch (DataAccessException e) {
+            // 人员台账不可用时仍可查看 CK 会话，前端退回展示原始账号。
+            log.warn("会话提问人姓名查询失败，改为显示账号", e);
+        }
+        List<Map<String, Object>> items = rows.stream().map(row -> {
+            var item = toSummary(row);
+            item.put("userName", names.getOrDefault(row.getUserId(), ""));
+            return item;
+        }).toList();
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("conversations", items);
-        resp.put("total", traceCkMapper.countConversations(source, userId, keyword, environment));
+        resp.put("total", traceCkMapper.countConversations(filter));
         resp.put("page", page);
         resp.put("size", size);
         return resp;
@@ -57,7 +76,7 @@ public class TraceQueryService {
         List<String> events = traceCkMapper.listEventJsons(conversationId);
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("conversation", toSummary(c));
-        resp.put("events", events == null ? Collections.emptyList() : events);
+        resp.put("events", events == null ? List.of() : events);
         return resp;
     }
 

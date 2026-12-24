@@ -281,6 +281,7 @@ public class FlowQueryService {
     /** 读取 HTML 报告；不限制下载人（报告链接可被邮件直接打开）；终态执行的文件丢失时，使用已落库的节点结果即时重建。 */
     public synchronized ReportDownload report(Long id, String userId) {
         SkillFlowExecution e = readable(id);
+        requireReportContent(e);
         Path report = resolveReportPath(e);
         if (report == null || !Files.isRegularFile(report)) {
             if (!e.getStatus().terminal()) {
@@ -301,8 +302,15 @@ public class FlowQueryService {
         return new ReportDownload(new FileSystemResource(report), downloadName(e));
     }
 
+    /** 历史报告和新生成的报告共用过滤规则，空结果不进入通用文件补建分支。 */
+    private void requireReportContent(SkillFlowExecution execution) {
+        var partial = completionService.preparePartialReport(execution);
+        if (partial != null && !partial.available()) throw new IllegalStateException("暂无可预览的报告内容");
+    }
+
     public String readFlowReportSource(Long id, String userId) {
         SkillFlowExecution e = requireOwner(id, userId);
+        requireReportContent(e);
         Path report = resolveReportPath(e);
         if (report == null || !Files.isRegularFile(report)) throw new IllegalStateException(
             "FlowReportNotFound: " + id

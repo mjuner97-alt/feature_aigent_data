@@ -1,7 +1,7 @@
 /**
  * Trace API client.
  *
- * 后端只有 2 个端点：
+ * GET /api/trace/conversations/export → 问答 Excel
  *   GET /api/trace/conversations       → ConversationListResponse
  *   GET /api/trace/{conversationId}    → TraceDetailResponse
  */
@@ -37,15 +37,31 @@ export function listConversations(
   page = 0,
   size = 20,
   environment?: string,
+  startDate?: string,
+  endDate?: string,
 ): Promise<ConversationListResponse> {
   return http<ConversationListResponse>(
-    `${BASE}/conversations${toQuery({ source, userId, keyword, page, size, environment })}`,
+    `${BASE}/conversations${toQuery({ source, userId, keyword, page, size, environment, startDate, endDate })}`,
   );
+}
+
+/** 下载符合条件的全部轮次，空结果返回 null，请求或生成失败时抛出错误。 */
+export async function exportConversations(filters: {
+  scope: 'mine' | 'all'; environment: string; userId?: string; keyword?: string;
+  startDate?: string; endDate?: string;
+}): Promise<Blob | null> {
+  const response = await fetch(`${BASE}/conversations/export${toQuery(filters)}`);
+  if (response.status === 204) return null;
+  if (!response.ok) throw await apiError(response, '会话导出失败');
+  if (!response.headers.get('content-type')?.includes('spreadsheetml.sheet')) {
+    throw new Error('未收到 Excel 文件，请刷新后重试');
+  }
+  return response.blob();
 }
 
 /** 单会话详情（含事件 JSON 字符串列表）。 */
 export function getTraceDetail(conversationId: string): Promise<TraceDetailResponse> {
-  return http<TraceDetailResponse>(`${BASE}/${conversationId}`);
+  return http<TraceDetailResponse>(`${BASE}/${encodeURIComponent(conversationId)}`);
 }
 
 /**

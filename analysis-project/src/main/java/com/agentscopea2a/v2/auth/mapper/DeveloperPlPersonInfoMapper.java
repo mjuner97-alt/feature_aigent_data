@@ -34,6 +34,10 @@ public interface DeveloperPlPersonInfoMapper {
      */
     List<DeveloperPlPersonInfo> selectByUserIds(@Param("userIds") List<String> userIds);
 
+    /** 按非空统一认证号列表 userIds 批量返回当前版本的账号和姓名，多岗位按台账 ID 排序。 */
+    List<DeveloperPlPersonInfo> selectNamesByUserIds(@Param("userIds") List<String> userIds);
+
+
     /**
      * 根据 user_id 查询是否存在记录(登录校验)。
      */

@@ -28,7 +28,7 @@ import org.springframework.stereotype.Component;
  *   <li>章节按 nodeKeys 顺序渲染绑定节点的结果(同一章节可挂多个节点,兼容旧单 nodeKey);</li>
  *   <li>结果开头第一个标题(Markdown/HTML)与叶子标题相同(剥编号、去空白、忽略大小写)时移除该标题;</li>
  *   <li>结果内部标题整体降为正文小节层级(最小层级映射到 h5,相对层级保留,封顶 h6),不覆盖大纲层级;</li>
- *   <li>失败/缺失节点渲染统一占位正文,不中断其他章节;</li>
+ *   <li>单份部分报告跳过无结果节点，按实际展示的章节重新编号；</li>
  *   <li>快照为空或解析失败返回 null,调用方回退旧版按节点顺序拼接的兼容逻辑。</li>
  * </ul>
  */
@@ -102,6 +102,14 @@ public class ReportOutlineComposer {
 
     /** 对象报告使用已包含日期的快照标题，跨天重试时也保持一致。 */
     public List<ReportPart> compose(String outlineJson, List<SkillFlowNodeExecution> nodes, String exactTitle) {
+        return compose(outlineJson, nodes, exactTitle, false);
+    }
+
+    /**
+     * 以快照、执行节点及可选固定标题生成内容块。partial 为真时仅保留有效正文及其祖先。
+     * 返回 null 表示快照不可用，空列表表示有效大纲下没有可展示内容。
+     */
+    public List<ReportPart> compose(String outlineJson, List<SkillFlowNodeExecution> nodes, String exactTitle, boolean partial) {
         if (outlineJson == null || outlineJson.isBlank()) return null;
         Outline outline;
         try {
@@ -127,40 +135,47 @@ public class ReportOutlineComposer {
             ));
         }
         Numbering numbering = outline.numbering() == null ? new Numbering(null, null, null) : outline.numbering();
-        composeItems(outline.items(), numbering, new ArrayList<>(), byNodeKey, report, 1);
+        composeItems(outline.items(), numbering, new ArrayList<>(), byNodeKey, report, 1, partial);
+        if (partial && report.stream().noneMatch(ReportPart::node)) return List.of();
         return report.isEmpty() ? null : report;
     }
 
-    /** 深度优先遍历:counters[0..2] 为各层级当前计数,进入兄弟项自增、更深层清零。 */
+    /** 深度优先遍历，counters 按树路径记录各级有效章节的序号。 */
     private void composeItems(
         List<Item> items,
         Numbering numbering,
         List<Integer> counters,
         Map<String, SkillFlowNodeExecution> byNodeKey,
         List<ReportPart> report,
-        int depth
+        int depth, boolean partial
     ) {
+        int visible = 0;
         for (Item item : items) {
             // The tree is the source of truth.  Ignore stale/legacy level values so
             // arbitrarily deep outlines render consistently and cannot be clamped.
             int level = depth;
             while (counters.size() < level) counters.add(0);
-            counters.set(level - 1, counters.get(level - 1) + 1);
+            // 子章节需要父级序号，先预留，整棵子树被剔除时由下一个兄弟复用。
+            counters.set(level - 1, visible + 1);
             while (counters.size() > level) counters.remove(counters.size() - 1);
             List<ReportPart> section = new ArrayList<>();
             for (String key : item.nodeKeys()) {
                 if (!key.isEmpty()) {
-                    String body = sectionBody(byNodeKey.get(key), item.title());
+                    SkillFlowNodeExecution node = byNodeKey.get(key);
+                    if (partial && (node == null || node.getStatus() != FlowNodeExecutionStatus.SUCCESS)) continue;
+                    String body = sectionBody(node, item.title(), partial);
                     if (!isEmptyHtml(body)) section.add(ReportPart.node(body));
                 }
             }
             List<ReportPart> children = new ArrayList<>();
             if (item.children() != null && !item.children().isEmpty()) {
-                composeItems(item.children(), numbering, counters, byNodeKey, children, depth + 1);
+                composeItems(item.children(), numbering, counters, byNodeKey, children, depth + 1, partial);
             }
-            // 章节描述属于大纲本身，即使绑定节点没有结果或全部失败，也必须保留在最终报告中。
+            // 部分报告中，仅有说明文字的失败章节不占用序号。
+            if (partial && section.isEmpty() && children.isEmpty()) continue;
             boolean hasDescription = item.description() != null && !item.description().isBlank();
             if (!section.isEmpty() || !children.isEmpty() || hasDescription) {
+                visible++;
                 StringBuilder heading = new StringBuilder()
                     .append("<h")
                     .append(level + 1)
@@ -187,7 +202,7 @@ public class ReportOutlineComposer {
     }
 
     /** 空 HTML/Markdown 不生成报告节点，避免空章节留下布局高度。 */
-    static boolean isEmptyHtml(String value) {
+    public static boolean isEmptyHtml(String value) {
         if (value == null || value.isBlank()) return true;
         String stripped = value
             .replaceAll("(?is)<!--.*?-->", "")
@@ -235,11 +250,30 @@ public class ReportOutlineComposer {
         return sb.toString();
     }
 
+    /**
+     * 提取部分报告中成功节点的正文，空结果和没有正文的 JSON 包装对象返回空串。
+     * 兼容旧节点直接保存 Markdown 或 HTML 的情况。
+     */
+    public static String partialResultText(SkillFlowNodeExecution node) {
+        if (node == null || node.getStatus() != FlowNodeExecutionStatus.SUCCESS) return "";
+        String raw = node.getResultJson();
+        if (raw == null || raw.isBlank()) return "";
+        try {
+            var root = JSON.readTree(raw);
+            if (root == null || root.isNull()) return "";
+            if (root.isObject()) return root.path("text").asText("");
+            if (root.isArray() && root.isEmpty()) return "";
+            return root.isTextual() ? root.asText() : raw;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
+            return raw;
+        }
+    }
+
     /** 叶子章节正文:失败/缺失给统一占位;成功结果先剥重复外层标题,再把内部标题降为正文小节层级。 */
-    private String sectionBody(SkillFlowNodeExecution node, String leafTitle) {
+    private String sectionBody(SkillFlowNodeExecution node, String leafTitle, boolean partial) {
         if (node == null || node.getStatus() != FlowNodeExecutionStatus.SUCCESS) return "执行失败，暂无结果";
-        String text = extractResultText(node.getResultJson());
-        if (text == null || text.isBlank()) return "暂无结果";
+        String text = partial ? partialResultText(node) : extractResultText(node.getResultJson());
+        if (text == null || text.isBlank()) return partial ? "" : "暂无结果";
         String body = demoteHeadings(stripDuplicateLeadingTitle(text, leafTitle)).strip();
         if (SHOW_NODE_NAMES_IN_REPORT && node.getNodeName() != null && !node.getNodeName().isBlank()) {
             body = "### " + node.getNodeName().trim() + "\n" + body;

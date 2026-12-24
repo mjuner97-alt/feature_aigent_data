@@ -30,6 +30,9 @@ import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import com.agentscopea2a.v2.skillManager.dto.NotifySettingsDto.PartialReport;
+import com.fasterxml.jackson.core.JsonToken;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Clock;
@@ -162,8 +165,66 @@ public class FlowCompletionService {
             storage,
             promptRenderer,
             reportStorage,
-            null
+            new ReportOutlineComposer(json, skillFlowClock)
         );
+    }
+
+    /** 仅单份长任务使用部分报告，团队报告仍走原有批次规则。 */
+    public static boolean partialMode(SkillFlowExecution execution) {
+        return execution.getBatchId() == null && isFailure(execution);
+    }
+
+    /** 读取本次汇总时记录的确认信息，旧报告没有版本标记，需要先按节点重建。 */
+    PartialReport partialReport(SkillFlowExecution execution) {
+        if (!partialMode(execution) || execution.getSummaryJson() == null) return null;
+        // 节点正文可能很大，读取版本时跳过 results，避免再次构建整份报告的 JSON 树。
+        try (var parser = json.getFactory().createParser(execution.getSummaryJson())) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) return null;
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                String field = parser.currentName();
+                parser.nextToken();
+                if ("partialReport".equals(field)) return json.readValue(parser, PartialReport.class);
+                parser.skipChildren();
+            }
+        } catch (java.io.IOException ignored) {
+            // 旧版异常摘要可能未保存结构化结果，由调用方按原始节点重建。
+        }
+        return null;
+    }
+
+    /**
+     * 为预览和通知准备单份失败执行的报告并返回确认信息。必要时锁定并补建旧版报告，
+     * 同步传入执行对象的报告路径。重试中或存储失败时拒绝使用旧文件。
+     */
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
+    public PartialReport preparePartialReport(SkillFlowExecution execution) {
+        if (!partialMode(execution)) return null;
+        PartialReport report = partialReport(execution);
+        if (ready(execution, report)) return report;
+        SkillFlowExecution current = mapper.selectFlowExecutionForUpdate(execution.getId());
+        if (current == null || !partialMode(current)) throw new IllegalStateException("执行状态已变化，请刷新后重试");
+        report = partialReport(current);
+        if (!ready(current, report)) {
+            List<SkillFlowNodeExecution> nodes = mapper.selectNodeExecutions(current.getId());
+            // 指标超时等未产生结果的任务保留原始错误诊断，不用空汇总覆盖。
+            if (nodes.stream().noneMatch(n -> n.getStatus() == FlowNodeExecutionStatus.SUCCESS)) {
+                execution.setReportPath(null);
+                return new PartialReport(null, 0, 0, false);
+            }
+            Summary rebuilt = summarize(current, nodes);
+            current.setReportPath(rebuilt.reportPath());
+            current.setSummaryJson(rebuilt.summaryJson());
+            report = partialReport(current);
+            if (!ready(current, report)) throw new IllegalStateException("部分报告生成失败，请稍后重试");
+            mapper.updateExecution(current);
+        }
+        execution.setReportPath(current.getReportPath());
+        execution.setSummaryJson(current.getSummaryJson());
+        return report;
+    }
+
+    private boolean ready(SkillFlowExecution execution, PartialReport report) {
+        return report != null && (!report.available() || Files.isRegularFile(Path.of(resolveReportPath(execution))));
     }
 
     /** 汇总结果:summaryJson 入库,reportPath 为报告文件相对路径。 */
@@ -172,6 +233,7 @@ public class FlowCompletionService {
     /** 按节点配置顺序拼接结果并生成 HTML 报告，不调用汇总模型。 */
     public Summary summarize(SkillFlowExecution flow, List<SkillFlowNodeExecution> nodes) {
         try {
+            boolean partial = partialMode(flow);
             List<ReportPart> reportParts = orderedReportParts(flow, nodes);
             flow.setRenderedSummaryQuestion(null);
             mapper.updateExecution(flow);
@@ -194,6 +256,20 @@ public class FlowCompletionService {
                     )
                 )
                 .toList();
+            Map<String, Object> summary = new LinkedHashMap<>();
+            if (!partial) summary.put("results", results);
+            if (partial) {
+                boolean available = reportParts.stream().anyMatch(ReportPart::node);
+                summary.put("partialReport", new PartialReport(
+                    UUID.randomUUID().toString(),
+                    nodes.stream().filter(n -> n.getStatus() == FlowNodeExecutionStatus.FAILED).count(),
+                    nodes.stream().filter(n -> n.getStatus() == FlowNodeExecutionStatus.BLOCKED).count(),
+                    available
+                ));
+                summary.put("results", results);
+                // 保留失败明细供排障和重试，禁止生成只有封面或章节标题的空附件。
+                if (!available) return new Summary(json.writeValueAsString(summary), null);
+            }
             try {
                 String renderedReport = renderer.renderWithoutFullscreen(
                     reportParts,
@@ -201,9 +277,11 @@ public class FlowCompletionService {
                         ? Objects.toString(flow.getFlowName(), "长任务报告")
                         : FlowReportNaming.datedTitle(flow.getFlowName(), flow)
                 );
-                String reportPath = reportStorage.write(flow.getTriggerUserId(), flow.getId(), renderedReport);
+                String reportPath = partial
+                    ? reportStorage.write(flow.getTriggerUserId(), flow.getId(), renderedReport, true)
+                    : reportStorage.write(flow.getTriggerUserId(), flow.getId(), renderedReport);
                 log.info("Long task HTML report saved: executionId={}, reportPath={}", flow.getId(), reportPath);
-                return new Summary(json.writeValueAsString(Map.of("results", results)), reportPath);
+                return new Summary(json.writeValueAsString(summary), reportPath);
             } catch (FlowReportStorage.ReportStorageException e) {
                 // 保留已经成功的节点和汇总数据，由调用方根据触发方式决定执行状态。
                 // 节点结果仍保存在 summaryJson，释放空间后可通过“重新生成汇总”补建报告。
@@ -231,6 +309,7 @@ public class FlowCompletionService {
     }
 
     private List<ReportPart> orderedReportParts(SkillFlowExecution execution, List<SkillFlowNodeExecution> nodes) {
+        boolean partial = partialMode(execution);
         if (
             execution != null &&
             execution.getReportOutlineSnapshot() != null &&
@@ -239,7 +318,7 @@ public class FlowCompletionService {
             List<ReportPart> composed = outlineComposer.compose(
                 execution.getReportOutlineSnapshot(),
                 nodes,
-                execution.getBatchId() == null ? null : FlowReportNaming.datedTitle(execution.getFlowName(), execution)
+                execution.getBatchId() == null ? null : FlowReportNaming.datedTitle(execution.getFlowName(), execution), partial
             );
             if (composed != null) return composed;
         }
@@ -253,7 +332,7 @@ public class FlowCompletionService {
                     definition.getReportOutline() != null &&
                     !definition.getReportOutline().isBlank()
                 ) {
-                    List<ReportPart> composed = outlineComposer.compose(definition.getReportOutline(), nodes);
+                    List<ReportPart> composed = outlineComposer.compose(definition.getReportOutline(), nodes, null, partial);
                     if (composed != null) return composed;
                 }
             } catch (RuntimeException ignored) {
@@ -261,15 +340,17 @@ public class FlowCompletionService {
             }
         }
         List<ReportPart> report = new ArrayList<>();
-        for (int index = 0; index < nodes.size(); index++) {
-            SkillFlowNodeExecution node = nodes.get(index);
+        int visible = 0;
+        for (SkillFlowNodeExecution node : nodes) {
+            String content = partial ? ReportOutlineComposer.partialResultText(node) : extractResultText(node.getResultJson());
+            if (partial && ReportOutlineComposer.isEmptyHtml(content)) continue;
+            visible++;
             if (SHOW_NODE_NAMES_IN_LEGACY_REPORT) {
                 String nodeName = node.getNodeName() == null || node.getNodeName().isBlank()
                     ? Objects.toString(node.getSkillName(), node.getNodeKey())
                     : node.getNodeName();
-                report.add(ReportPart.heading("## " + chineseNumber(index + 1) + "、" + nodeName));
+                report.add(ReportPart.heading("## " + chineseNumber(visible) + "、" + nodeName));
             }
-            String content = extractResultText(node.getResultJson());
             if (!content.isBlank()) report.add(ReportPart.node(content));
         }
         return report;
@@ -401,13 +482,31 @@ public class FlowCompletionService {
             "flow:" + execution.getId() + ":RESEND:" + UUID.randomUUID(),
             confirmedReceivers,
             confirmedCcReceivers,
-            notifyBodyTemplate
+            notifyBodyTemplate, false
         );
+    }
+
+    /**
+     * 按触发人确认的版本发送部分报告。id 为执行 ID，to/cc 为本次名单，template 为邮件模板。
+     * 锁定执行记录后核对版本和文件，若已重试或没有正文则拒绝入队。
+     */
+    @org.springframework.transaction.annotation.Transactional("gaussCustomerTransactionManager")
+    public void resendPartial(Long id, String version, List<String> to, List<String> cc, String template) {
+        SkillFlowExecution execution = mapper.selectFlowExecutionForUpdate(id);
+        PartialReport report = execution == null ? null : partialReport(execution);
+        if (version == null || report == null || !version.equals(report.version())) {
+            throw new IllegalStateException("报告已变化，请重新打开通知并确认剔除失败节点");
+        }
+        if (!report.available() || !Files.isRegularFile(Path.of(resolveReportPath(execution)))) {
+            throw new IllegalStateException("暂无可发送的报告，请先重新生成汇总");
+        }
+        if (to == null || to.isEmpty()) throw new IllegalArgumentException("请至少选择一位收件人");
+        send(execution, "flow:" + id + ":RESEND:" + UUID.randomUUID(), to, cc, template, true);
     }
 
     /** 落通知记录 -> 真正发送 -> 回写结果状态;deliveryKey 重复(首次已发过)则直接跳过。 */
     private void send(SkillFlowExecution execution, String key) {
-        send(execution, key, null, null, null);
+        send(execution, key, null, null, null, false);
     }
 
     private void send(
@@ -415,8 +514,10 @@ public class FlowCompletionService {
         String key,
         List<String> confirmedReceivers,
         List<String> confirmedCcReceivers,
-        String notifyBodyTemplate
+        String notifyBodyTemplate,
+        boolean partialConfirmed
     ) {
+        boolean failureMail = isFailure(execution) && !partialConfirmed;
         boolean explicit = confirmedReceivers != null || confirmedCcReceivers != null;
         boolean automaticInitialFailure =
             isFailure(execution) &&
@@ -500,11 +601,11 @@ public class FlowCompletionService {
                 }
             }
         }
-        List<SkillFlowNodeExecution> failedNodes = isFailure(execution)
+        List<SkillFlowNodeExecution> failedNodes = failureMail
             ? mapper.selectNodeExecutions(execution.getId())
             : List.of();
         Map<String, String> scriptOwnerNames = new LinkedHashMap<>();
-        if (isFailure(execution) && scriptRegistryMapper != null) {
+        if (failureMail && scriptRegistryMapper != null) {
             List<String> ownerIds = failedNodes
                 .stream()
                 .filter(n -> n != null && n.getStatus() == FlowNodeExecutionStatus.FAILED)
@@ -536,7 +637,7 @@ public class FlowCompletionService {
         String link = automaticInitialFailure
             ? withReportBaseUrl("/skills/jobs?tab=flow-execution&executionId=" + execution.getId())
             : reportUrl(execution);
-        String content = isFailure(execution)
+        String content = failureMail
             ? failureNotificationHtml(execution, failedNodes, scriptOwnerNames, automaticInitialFailure ? link : "")
             : notificationHtml(execution, notifyBodyTemplate);
         // 仅自动失败首告在邮件主题中提醒处理，正文和报告名沿用执行快照。
@@ -562,7 +663,7 @@ public class FlowCompletionService {
                 ccReceivers,
                 contactName,
                 contactPhone,
-                isFailure(execution) ? null : execution.getDataDate()
+                failureMail ? null : execution.getDataDate()
             )
         );
     }

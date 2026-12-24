@@ -43,6 +43,7 @@ import ToolRoutingPage from './pages/ToolRoutingPage.vue';
 import RoutingOverlapPage from './pages/RoutingOverlapPage.vue';
 import DimensionAliasPage from './pages/DimensionAliasPage.vue';
 import ChatWorkspacePage from './pages/ChatWorkspacePage.vue';
+import SessionDetailPage from './pages/SessionDetailPage.vue';
 import SessionHistoryPage from './pages/SessionHistoryPage.vue';
 import { getLoggedInUserId, isAdmin } from './utils/auth';
 import { hasAuthSession } from './api/auth';
@@ -121,7 +122,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'sessions/:id',
         name: 'SessionDetail',
-        component: () => import('./pages/SessionDetailPage.vue'),
+        component: SessionDetailPage,
         meta: { requiresAuth: true, title: '会话详情' },
       },
       // 🌟 新增：比对结果详情页路由

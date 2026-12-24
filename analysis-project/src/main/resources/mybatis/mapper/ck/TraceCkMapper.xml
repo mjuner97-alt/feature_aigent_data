@@ -55,27 +55,36 @@
 
     <!-- ==================== 查询 ==================== -->
 
-    <!--
-        One row per conversation. DateTime truncates subsecond end times, so joining on max(end_ts)
-        can select several rounds. LIMIT 1 BY with a trace-id tie-breaker selects one complete row.
-    -->
+    <!-- 先按轮次筛选，再做列表去重。分区范围多取一天，兼容服务器时区与北京时间不同。 -->
+    <sql id="filters">
+        <if test="f.environment != null and f.environment.length() > 0 and f.environment != 'ALL'">AND environment = #{f.environment}</if>
+        <if test="f.source != null and f.source.length() > 0">AND source = #{f.source}</if>
+        <if test="f.userId != null and f.userId.length() > 0">AND user_id = #{f.userId}</if>
+        <if test="f.keyword != null and f.keyword.length() > 0">
+            AND (conversation_id LIKE concat('%', #{f.keyword}, '%') OR user_id LIKE concat('%', #{f.keyword}, '%')
+                 OR agent_name LIKE concat('%', #{f.keyword}, '%'))
+        </if>
+        <if test="f.startDate != null">
+            AND event_date >= toDate(#{f.startDate}) - 1
+            AND start_ts >= toDateTime(toDate(#{f.startDate}), 'Asia/Shanghai')
+        </if>
+        <if test="f.endDate != null">
+            AND event_date &lt;= toDate(#{f.endDate}) + 1
+            AND start_ts &lt; toDateTime(toDate(#{f.endDate}) + 1, 'Asia/Shanghai')
+        </if>
+    </sql>
+
+    <!-- 每个会话仅展示最新匹配轮次，秒级时间相同时通过 trace_id 确定顺序。 -->
     <select id="listConversations" resultMap="ConversationMap">
         SELECT t.conversation_id, t.trace_id, t.user_id, t.source,
                t.agent_id, t.agent_name, t.start_ts, t.end_ts,
                t.duration_ms, t.status, t.error_message,
                t.event_count, t.token_input, t.token_output, t.model, t.environment
         FROM (
-            SELECT * FROM trace_conversation
-            <where>
-            <if test="environment != null and environment != '' and environment != 'ALL'">AND environment = #{environment}</if>
-                <if test="source != null and source != ''">
-                    AND source = #{source}
-                </if>
-                <if test="userId != null and userId != ''">
-                    AND user_id = #{userId}
-                </if>
-                <if test="keyword != null and keyword != ''">AND (conversation_id LIKE concat('%', #{keyword}, '%') OR user_id LIKE concat('%', #{keyword}, '%') OR agent_name LIKE concat('%', #{keyword}, '%'))</if>
-            </where>
+            SELECT conversation_id, trace_id, user_id, source, agent_id, agent_name, start_ts, end_ts,
+                   duration_ms, status, error_message, event_count, token_input, token_output, model, environment
+            FROM trace_conversation
+            <where><include refid="filters"/></where>
             ORDER BY end_ts DESC, trace_id DESC, start_ts DESC
             LIMIT 1 BY conversation_id
         ) AS t
@@ -83,20 +92,39 @@
         LIMIT #{offset}, #{limit}
     </select>
 
-    <!-- 总会话数（按 conversation_id 去重），供分页 total 使用 -->
+    <!-- 统计列表中的独立会话。 -->
     <select id="countConversations" resultType="long">
-        SELECT count(DISTINCT conversation_id)
+        SELECT count(DISTINCT conversation_id) FROM trace_conversation
+        <where><include refid="filters"/></where>
+    </select>
+
+    <!-- 导出保留所有轮次，使用与排序一致的游标避免深分页和新增记录造成的偏移。 -->
+    <select id="exportRounds" resultMap="ConversationMap">
+        SELECT conversation_id, trace_id, user_id, start_ts, end_ts, duration_ms, status, error_message
         FROM trace_conversation
         <where>
-            <if test="environment != null and environment != '' and environment != 'ALL'">AND environment = #{environment}</if>
-            <if test="source != null and source != ''">
-                AND source = #{source}
+            <include refid="filters"/>
+            <if test="after != null">
+                AND (toUnixTimestamp(start_ts), trace_id, conversation_id)
+                    &lt; (#{after.startTs,typeHandler=com.agentscopea2a.mapper.ck.typehandler.ClickHouseTimestampTypeHandler}, #{after.traceId}, #{after.conversationId})
             </if>
-            <if test="userId != null and userId != ''">
-                AND user_id = #{userId}
-            </if>
-            <if test="keyword != null and keyword != ''">AND (conversation_id LIKE concat('%', #{keyword}, '%') OR user_id LIKE concat('%', #{keyword}, '%') OR agent_name LIKE concat('%', #{keyword}, '%'))</if>
         </where>
+        ORDER BY toUnixTimestamp(start_ts) DESC, trace_id DESC, conversation_id DESC
+        LIMIT 1 BY conversation_id, trace_id
+        LIMIT #{limit}
+    </select>
+
+    <!-- 仅提取本批次的输入、最终回复和失败记录，避免加载工具调用和中间推理。 -->
+    <select id="exportEvents" resultType="map">
+        SELECT conversation_id AS cid, trace_id AS tid, event_json AS payload
+        FROM trace_event
+        WHERE event_date BETWEEN toDate(#{firstDay}) AND toDate(#{lastDay})
+          AND event_type IN ('USER_INPUT', 'POST_CALL', 'ERROR', 'CANCELLED')
+          AND (conversation_id, trace_id) IN
+          <foreach collection="rounds" item="r" open="(" separator="," close=")">
+              (#{r.conversationId}, #{r.traceId})
+          </foreach>
+        ORDER BY timestamp, JSONExtractString(event_json, 'createdAt'), event_id
     </select>
 
     <!--

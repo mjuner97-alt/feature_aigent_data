@@ -9,26 +9,41 @@
     </aside>
 
     <main class="history-content" :style="rootStyle">
-      <!-- 会话历史 Header -->
-      <div v-show="activeTab === 'sessions'" class="session-header" :style="headerStyle">
-        <div>
-          <div :style="titleStyle">会话历史</div>
-          <div :style="subtitleStyle">Session History</div>
+      <header v-show="activeTab === 'sessions'" class="session-header">
+        <div class="session-heading">
+          <h2>会话历史</h2>
+          <span v-if="error" class="session-error" role="alert">{{ error }}</span>
+          <span v-else-if="lastUpdated" class="session-updated">上次更新 {{ lastUpdated }}</span>
+          <div class="session-actions">
+            <el-button :icon="Refresh" :loading="loading" @click="syncQuery">刷新</el-button>
+            <el-button type="primary" :icon="Download" :loading="exportingSessions" @click="downloadSessions">导出 Excel</el-button>
+          </div>
         </div>
-        <div class="session-header-actions" :style="headerRight">
-          <el-radio-group v-model="scope" size="small" @change="currentPage = 1; syncQuery(); refreshConversations()">
+        <div class="session-filters">
+          <el-radio-group v-model="scope" aria-label="会话范围" @change="handleUserFilter">
             <el-radio-button label="mine">我的</el-radio-button>
             <el-radio-button label="all">全部</el-radio-button>
           </el-radio-group>
-          <el-select v-model="sessionEnvironment" aria-label="环境" style="width: 130px" @change="handleUserFilter"><el-option label="生产环境" value="prod"/><el-option label="开发环境" value="dev"/><el-option label="全部环境" value="ALL"/></el-select>
-          <el-input v-model="selectedUserId" placeholder="提问人" style="width: 140px" clearable @keyup.enter="handleUserFilter" @clear="handleUserFilter" />
-          <el-button size="small" @click="handleUserFilter">查询</el-button>
-          <el-input v-model="searchKeyword" placeholder="搜索会话ID / Agent名称" style="width: 260px" clearable @keyup.enter="handleSearch" @clear="handleClearSearch" />
-          <span :style="updateStyle">上次更新: {{ lastUpdated }}</span>
-          <span v-if="error" :style="errorStyle">⚠ {{ error }}</span>
-          <el-button size="small" :loading="loading" @click="refreshConversations">刷新</el-button>
+          <el-select v-model="sessionEnvironment" class="session-environment" aria-label="环境" @change="handleUserFilter">
+            <el-option label="生产环境" value="prod" />
+            <el-option label="开发环境" value="dev" />
+            <el-option label="全部环境" value="ALL" />
+          </el-select>
+          <el-input v-if="scope === 'all'" v-model="selectedUserId" class="session-user"
+            placeholder="提问人" clearable @keyup.enter="handleUserFilter" @clear="handleUserFilter" />
+          <el-input v-model="searchKeyword" class="session-keyword" :prefix-icon="Search"
+            placeholder="搜索会话 ID 或 Agent 名称" clearable @keyup.enter="handleUserFilter" @clear="handleUserFilter" />
+          <div class="session-date-actions">
+            <el-date-picker v-model="sessionDates" type="daterange" value-format="YYYY-MM-DD"
+              start-placeholder="提问开始日期" end-placeholder="结束日期" range-separator="至"
+              @change="handleUserFilter" />
+            <div class="session-actions">
+              <el-button type="primary" @click="handleUserFilter">查询</el-button>
+              <el-button @click="resetSessions">重置</el-button>
+            </div>
+          </div>
         </div>
-      </div>
+      </header>
 
       <!-- 会话历史 Table -->
       <div v-show="activeTab === 'sessions'" :style="tableContainerStyle">
@@ -36,8 +51,8 @@
           <el-table-column label="会话ID" min-width="180">
             <template #default="{ row }"><span :style="idStyle" :title="row.conversationId">{{ row.conversationId?.slice(0, 12) }}…</span></template>
           </el-table-column>
-          <el-table-column label="提问人" min-width="120">
-            <template #default="{ row }"><span>{{ row.agentName || row.userId || '-' }}</span></template>
+          <el-table-column label="提问人" min-width="220" show-overflow-tooltip>
+            <template #default="{ row }"><span>{{ row.userName ? `${row.userName}（${row.userId}）` : (row.userId || '-') }}</span></template>
           </el-table-column>
           <el-table-column label="状态" width="100" align="center">
             <template #default="{ row }"><el-tag :type="statusTagType(row.status)" size="small" effect="dark">{{ statusLabel(row.status) }}</el-tag></template>
@@ -204,14 +219,14 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { listConversations } from '../api/trace';
+import { listConversations, exportConversations } from '../api/trace';
 import { setConversationAsCase, listConversationCases, deleteConversationCase } from '../api/skillRecord';
 import type { Conversation, TraceStatus } from '../types/trace';
 import { STATUS_TAG_TYPE } from '../types/trace';
 import dayjs from 'dayjs';
 import { getLoggedInUserId } from '../utils/auth';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ArrowDown } from '@element-plus/icons-vue';
+import { Download, Refresh, Search } from '@element-plus/icons-vue';
 import LongTaskNodeLogPanel from '../components/LongTaskNodeLogPanel.vue';
 
 const router = useRouter();
@@ -405,7 +420,7 @@ async function exportAccess() {
 
 const loading = ref(false);
 const error = ref<string | null>(null);
-const lastUpdated = ref('--');
+const lastUpdated = ref('');
 
 // ==================== 会话历史状态 ====================
 const sessionEnvironment = ref('');
@@ -576,11 +591,67 @@ async function setAsCase(row: Conversation) {
   }
 }
 
+const sessionDates = ref<string[] | null>(null);
+const exportingSessions = ref(false);
+
+function sessionFilters() {
+  return {
+    scope: scope.value,
+    environment: sessionEnvironment.value,
+    userId: scope.value === 'mine' ? getLoggedInUserId() || undefined : selectedUserId.value.trim() || undefined,
+    keyword: searchKeyword.value.trim() || undefined,
+    startDate: sessionDates.value?.[0],
+    endDate: sessionDates.value?.[1],
+  };
+}
+
+async function downloadSessions() {
+  if (exportingSessions.value) return;
+  exportingSessions.value = true;
+  try {
+    const filters = sessionFilters();
+    const blob = await exportConversations(filters);
+    if (!blob) return ElMessage.info('当前筛选条件下没有可导出的问答');
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const dates = filters.startDate && filters.endDate
+      ? [filters.startDate, filters.endDate].join('_').replaceAll('-', '') : '全部日期';
+    link.href = url;
+    link.download = `会话历史_${dates}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    ElMessage.success('会话历史已生成');
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '导出失败，请重试');
+  } finally {
+    exportingSessions.value = false;
+  }
+}
+
+function resetSessions() {
+  selectedUserId.value = '';
+  searchKeyword.value = '';
+  sessionDates.value = null;
+  sessionEnvironment.value = accessEnvironment.value || 'dev';
+  scope.value = 'mine';
+  handleUserFilter();
+}
+
 function syncQuery() {
-  router.replace({ query: { ...route.query, scope: scope.value, environment: sessionEnvironment.value || undefined, user: selectedUserId.value || undefined, q: searchKeyword.value || undefined, page: currentPage.value > 1 ? String(currentPage.value) : undefined } });
+  const f = sessionFilters();
+  const query = { ...route.query, scope: f.scope, environment: f.environment,
+    user: f.scope === 'all' ? f.userId : undefined, q: f.keyword,
+    startDate: f.startDate, endDate: f.endDate, page: currentPage.value > 1 ? String(currentPage.value) : undefined };
+  // 路由变化时由 watch 发起唯一一次查询，原条件刷新则直接请求。
+  if (router.resolve({ query }).fullPath === route.fullPath) void refreshConversations();
+  else void router.replace({ query });
 }
 
 function applyRouteState() {
+  const { startDate, endDate } = route.query;
+  sessionDates.value = typeof startDate === 'string' && typeof endDate === 'string' ? [startDate, endDate] : null;
   sessionEnvironment.value = (route.query.environment as string) || accessEnvironment.value || 'dev';
   scope.value = route.query.scope === 'all' ? 'all' : 'mine';
   selectedUserId.value = (route.query.user as string) || '';
@@ -619,77 +690,35 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
+let sessionRequest = 0;
 async function refreshConversations() {
+  const request = ++sessionRequest;
   loading.value = true;
   error.value = null;
   try {
-    const data = await listConversations(
-        undefined,
-        scope.value === 'mine' ? (selectedUserId.value || getLoggedInUserId() || undefined) : (selectedUserId.value || undefined),
-        searchKeyword.value.trim() || undefined,
-        currentPage.value - 1,
-        pageSize,
-        sessionEnvironment.value,
-    );
+    const f = sessionFilters();
+    const data = await listConversations(undefined, f.userId, f.keyword, currentPage.value - 1,
+      pageSize, f.environment, f.startDate, f.endDate);
+    if (request !== sessionRequest) return;
     conversations.value = data.conversations ?? [];
     total.value = data.total ?? 0;
     // 案例状态属于列表的附加信息，后台刷新，避免案例服务变慢时阻塞会话列表首屏。
     void refreshCaseState().catch(() => undefined);
     lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   } catch (e: any) {
-    error.value = '会话列表加载失败';
+    if (request === sessionRequest) error.value = '会话列表加载失败';
   } finally {
-    loading.value = false;
+    if (request === sessionRequest) loading.value = false;
   }
-}
-
-async function handleSearch() {
-  if (!searchKeyword.value.trim()) {
-    handleClearSearch();
-    return;
-  }
-  loading.value = true;
-  error.value = null;
-  try {
-    const data = await listConversations(
-        undefined,
-        selectedUserId.value || undefined,
-        searchKeyword.value.trim() || undefined,
-        currentPage.value - 1,
-        pageSize,
-        sessionEnvironment.value,
-    );
-    conversations.value = data.conversations ?? [];
-    total.value = data.total ?? 0;
-    void refreshCaseState().catch(() => undefined);
-    lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  } catch {
-    error.value = '搜索失败';
-  } finally {
-    loading.value = false;
-  }
-}
-
-function handleClearSearch() {
-  searchKeyword.value = '';
-  currentPage.value = 1;
-  refreshConversations();
-  syncQuery();
 }
 
 function handleUserFilter() {
   currentPage.value = 1;
-  refreshConversations();
   syncQuery();
 }
 
 function handlePageChange(page: number) {
   currentPage.value = page;
-  if (searchKeyword.value.trim()) {
-    handleSearch();
-  } else {
-    refreshConversations();
-  }
   syncQuery();
 }
 
@@ -697,8 +726,14 @@ function handleRowClick(row: Conversation) {
   goDetail(row.conversationId);
 }
 
-function goDetail(conversationId: string) {
-  router.push({ path: `/sessions/${encodeURIComponent(conversationId)}`, query: { ...route.query } });
+async function goDetail(conversationId: string) {
+  if (!conversationId) return ElMessage.error('缺少会话 ID，无法打开详情');
+  try {
+    const failed = await router.push({ path: `/sessions/${encodeURIComponent(conversationId)}`, query: { ...route.query } });
+    if (failed && route.name !== 'SessionDetail') ElMessage.error('未能进入详情页，请重试');
+  } catch {
+    ElMessage.error('详情页加载失败，请刷新页面后重试');
+  }
 }
 
 onMounted(async () => {
@@ -709,7 +744,9 @@ onMounted(async () => {
   if (activeTab.value === 'behavior') loadCurrentOperationRecords();
 });
 
-watch(() => route.query, () => { applyRouteState(); refreshConversations(); });
+watch(() => route.query, () => {
+  if (route.name === 'SessionHistory') { applyRouteState(); refreshConversations(); }
+});
 
 watch(activeTab, (tab) => {
   if (tab === 'cases' && cases.value.length === 0) loadCases();
@@ -717,12 +754,6 @@ watch(activeTab, (tab) => {
 
 // ---- Styles ----
 const rootStyle: any = { display: 'flex', flexDirection: 'column', height: '100%', background: '#f1f5f9', overflow: 'hidden' };
-const headerStyle: any = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 20px', flexShrink: 0, background: '#ffffff', borderBottom: '1px solid #e2e8f0' };
-const titleStyle: any = { fontSize: 18, fontWeight: 700, color: '#0f172a' };
-const subtitleStyle: any = { fontSize: 11, color: '#94a3b8', marginTop: 2 };
-const headerRight: any = { display: 'flex', alignItems: 'center', gap: 12 };
-const updateStyle: any = { fontSize: 11, color: '#94a3b8', fontFamily: 'ui-monospace, monospace' };
-const errorStyle: any = { fontSize: 12, color: '#ef4444', fontWeight: 500 };
 const tableContainerStyle: any = { flex: 1, overflow: 'auto', padding: '0 20px' };
 const paginationStyle: any = { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', padding: '12px 20px', background: '#ffffff', borderTop: '1px solid #e2e8f0', flexShrink: 0 };
 const idStyle: any = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '0.82rem', color: '#475569' };
@@ -752,9 +783,21 @@ function durationStyle(ms: number): any {
 .case-panel { flex: 1; overflow: hidden; display: flex; flex-direction: column; padding: 16px 20px; box-sizing: border-box; }
 .case-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; flex-shrink: 0; }
 .access-header { gap: 16px; flex-wrap: wrap; }
-.session-header { gap: 16px; }
-.session-header-actions { flex: 1; min-width: 0; justify-content: flex-end; flex-wrap: wrap; row-gap: 8px; }
-.session-header-actions :deep(.el-input) { max-width: 260px; }
+.session-header { flex: none; padding: 16px 20px; background: #fff; border-bottom: 1px solid #e2e8f0; }
+.session-heading, .session-filters, .session-actions, .session-date-actions { display: flex; align-items: center; gap: 10px; }
+.session-heading, .session-filters { flex-wrap: wrap; }
+.session-heading { margin-bottom: 14px; gap: 14px; }
+.session-heading h2 { margin: 0; color: #0f172a; font-size: 18px; line-height: 1.5; }
+.session-heading .session-actions { margin-left: auto; }
+.session-updated, .session-error { font-size: 13px; color: #64748b; }
+.session-error { color: #b91c1c; }
+.session-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.session-filters .session-environment { flex: 0 0 130px; }
+.session-filters .session-user { flex: 0 1 144px; }
+.session-filters .session-keyword { flex: 1 1 235px; max-width: 360px; }
+.session-date-actions { flex-wrap: wrap; flex: 0 1 428px; }
+.session-filters :deep(.el-date-editor.el-range-editor) { flex: 1 1 268px; min-width: 0; width: 100%; }
+
 .record-type-switch { display: flex; align-items: center; gap: 10px; margin-left: auto; max-width: 100%; }
 .record-type-select { width: 150px; flex-shrink: 0; }
 .record-type-select :deep(.el-select__wrapper) { font-weight: 600; }
@@ -826,10 +869,10 @@ function durationStyle(ms: number): any {
 .behavior-pagination { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 14px 2px 0; color: #64748b; font-size: 13px; }
 .behavior-pagination :deep(.el-pagination) { padding: 0; flex-wrap: wrap; row-gap: 8px; }
 @media (max-width: 900px) {
-  .session-header { align-items: flex-start !important; flex-wrap: wrap; }
-  .session-header-actions { width: 100%; justify-content: flex-start; }
-  .session-header-actions :deep(.el-input) { flex: 1 1 180px; max-width: none; }
-  .session-header-actions :deep(.el-radio-group) { flex: 0 0 auto; }
+  .session-header { padding: 12px; }
+  .session-heading { gap: 8px; margin-bottom: 10px; }
+  .session-filters .session-keyword { max-width: none; }
+  .session-date-actions { flex-grow: 1; }
   .access-header { align-items: flex-start; flex-wrap: wrap; }
   .record-type-switch { width: 100%; justify-content: flex-end; }
   .record-type-hint { font-size: 11px; }
