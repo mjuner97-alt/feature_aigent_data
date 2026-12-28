@@ -5085,4 +5085,102 @@ class DirectSkillExecutorTest {
         assertTrue(committed.createdAt() >= s1CreatedAt);
         assertNull(executor.candidateExec("alice", "conv-1"), "提交即消费候选");
     }
+
+    // ==================== qform 钉住脚本轨 planForScripts (2026/12/28 方案B) ====================
+
+    private static final String QFORM_QUESTION = "杭州开发一部 2026年7月份版本 指标: 缺陷密度";
+
+    private void allowUsers(String userId, String... skillNames) {
+        when(indexRepo.findByName(Mockito.anyString())).thenReturn(Optional.empty());
+        when(usageResolver.findUsableRetrievalNames(userId)).thenReturn(Set.of(skillNames));
+    }
+
+    @Test
+    void planForScriptsAssemblesParamsViaNlPipelineInSubmitOrder() {
+        // 元数据序故意与提交序相反, 证明执行序 = 表单提交序 (路由钉), 非元数据/关键词序
+        when(metadataRepository.findActive()).thenReturn(List.of(
+                meta("density_skill", "script_a",
+                        "{\"dept\":\"deptName\",\"version\":\"versionPlan\"}", "缺陷密度"),
+                meta("detect_skill", "script_b",
+                        "{\"dept\":\"deptName\",\"version\":\"versionPlan\"}", "检出率")));
+        allowUsers("alice", "density_skill", "detect_skill");
+        when(dimensionStateManager.previewState(Mockito.eq(QFORM_QUESTION), Mockito.isNull())).thenReturn(
+                state(versionTime(List.of("2026年7月份版本")), List.of("杭州开发一部")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true},{\"name\":\"version\",\"required\":true}]"));
+        when(scriptRegistryMapper.selectByScriptId("script_b")).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true},{\"name\":\"version\",\"required\":true}]"));
+
+        List<DirectSkillExecutor.DirectExecutionPlan> plans =
+                newExecutor(true).planForScripts(QFORM_QUESTION, "alice",
+                        List.of("script_b", "script_a"), null, null);
+
+        assertEquals(2, plans.size());
+        // 提交序: script_b (detect_skill) 先于 script_a (density_skill)
+        assertEquals("detect_skill", plans.get(0).skillName());
+        assertEquals("script_b", plans.get(0).scriptId());
+        assertEquals("density_skill", plans.get(1).skillName());
+        assertEquals("script_a", plans.get(1).scriptId());
+        // 参数组装走 NL 同源管线 (buildParams), 非前端直拼: 维度状态值进入 params
+        // (单值按 shapeValue 保形为 String, 同 NL 轨口径)
+        assertEquals("杭州开发一部", plans.get(0).params().get("dept"));
+        assertEquals("2026年7月份版本", plans.get(0).params().get("version"));
+        assertEquals("杭州开发一部", plans.get(1).params().get("dept"));
+        // per-skill extraction.matchedSkill 各自替换, 共享公共段维度
+        assertEquals("detect_skill", plans.get(0).extraction().matchedSkill());
+        assertEquals("density_skill", plans.get(1).extraction().matchedSkill());
+    }
+
+    @Test
+    void planForScriptsSkipsUnknownScriptIdAndFallsBackEmpty() {
+        when(metadataRepository.findActive()).thenReturn(List.of(
+                meta("density_skill", "script_a",
+                        "{\"dept\":\"deptName\",\"version\":\"versionPlan\"}", "缺陷密度")));
+        allowUsers("alice", "density_skill");
+        when(dimensionStateManager.previewState(Mockito.eq(QFORM_QUESTION), Mockito.isNull())).thenReturn(
+                state(versionTime(List.of("2026年7月份版本")), List.of("杭州开发一部")));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true},{\"name\":\"version\",\"required\":true}]"));
+
+        DirectSkillExecutor executor = newExecutor(true);
+        // 部分 unknown: 合法项照常出 plan
+        List<DirectSkillExecutor.DirectExecutionPlan> partial =
+                executor.planForScripts(QFORM_QUESTION, "alice",
+                        List.of("script_ghost", "script_a"), null, null);
+        assertEquals(1, partial.size());
+        assertEquals("script_a", partial.get(0).scriptId());
+        // 全部 unknown: 空列表 → 调用方回退存量前端参数轨
+        List<DirectSkillExecutor.DirectExecutionPlan> allUnknown =
+                executor.planForScripts(QFORM_QUESTION, "alice",
+                        List.of("script_ghost"), null, null);
+        assertTrue(allUnknown.isEmpty());
+    }
+
+    @Test
+    void planForScriptsDisabledOrBlankReturnsEmpty() {
+        assertTrue(newExecutor(false).planForScripts(QFORM_QUESTION, "alice",
+                List.of("script_a"), null, null).isEmpty());
+        assertTrue(newExecutor(true).planForScripts("  ", "alice",
+                List.of("script_a"), null, null).isEmpty());
+        assertTrue(newExecutor(true).planForScripts(QFORM_QUESTION, "alice",
+                List.of(), null, null).isEmpty());
+        assertTrue(newExecutor(true).planForScripts(QFORM_QUESTION, "alice",
+                null, null, null).isEmpty());
+    }
+
+    @Test
+    void planForScriptsPermissionFailSkipsCandidate() {
+        when(metadataRepository.findActive()).thenReturn(List.of(
+                meta("density_skill", "script_a",
+                        "{\"dept\":\"deptName\",\"version\":\"versionPlan\"}", "缺陷密度")));
+        when(indexRepo.findByName(Mockito.anyString())).thenReturn(Optional.empty());
+        when(usageResolver.findUsableRetrievalNames("alice")).thenReturn(Set.of("other_skill"));
+        when(scriptRegistryMapper.selectByScriptId("script_a")).thenReturn(registryEntry(
+                "[{\"name\":\"dept\",\"required\":true}]"));
+
+        List<DirectSkillExecutor.DirectExecutionPlan> plans =
+                newExecutor(true).planForScripts(QFORM_QUESTION, "alice",
+                        List.of("script_a"), null, null);
+        assertTrue(plans.isEmpty(), "无权限候选跳过, 空列表 → 调用方回退存量轨");
+    }
 }

@@ -759,7 +759,7 @@ public class DirectSkillExecutor {
         String topName = selection.skillNames().get(0);
         if (multiExecEnabled) {
             List<DirectExecutionPlan> multi = planMulti(selection, active, question, userId,
-                    previousState, conversationId, topName);
+                    previousState, conversationId);
             if (multi != null) {
                 return new DirectPlanningOutcome(multi, selection, PlanOrigin.NEW_REQUEST);
             }
@@ -770,9 +770,6 @@ public class DirectSkillExecutor {
                 ? new DirectPlanningOutcome(List.of(), selection, PlanOrigin.NEW_REQUEST)
                 : new DirectPlanningOutcome(List.of(single), selection, PlanOrigin.NEW_REQUEST);
     }
-
-    /** planMulti 内部排序载体: plan + 该 skill 命中词最早提及位置 (§4.2)。 */
-    private record MultiPlan(DirectExecutionPlan plan, int mentionPos) {}
 
     /** PlanOrigin 显式标记 (Doc 2 IN-4/PO-1): 由 planAllOutcome 代码分支直接产生, 禁文本推断。 */
     public enum PlanOrigin {
@@ -845,8 +842,7 @@ public class DirectSkillExecutor {
     private List<DirectExecutionPlan> planMulti(SkillCandidateSelection selection,
                                                 List<SkillRoutingMetadata> active,
                                                 String question, String userId,
-                                                DimensionState previousState, String conversationId,
-                                                String topName) {
+                                                DimensionState previousState, String conversationId) {
         // G4 (拍板⑥): 排序进入 globalRank 位次决胜 (同深度并列且命中词配了 sort_order) → 整轮降级
         if (selection.priorityDecisive()) {
             log.info("DirectSkillExecutor: multi-exec gated by G4 (keyword priority decisive), keep top-1");
@@ -876,6 +872,77 @@ public class DirectSkillExecutor {
         if (hits.size() < 2) {
             return null;
         }
+        List<AssemblyHit> assembly = new ArrayList<>();
+        for (SkillCandidateSelection.LevelTrackHit hit : hits) {
+            assembly.add(new AssemblyHit(hit.skillName(), hit.matchedTerms(), hit.firstMentionPos()));
+        }
+        return assemblePlans(active, assembly, question, userId, previousState, conversationId,
+                selection.matchedKeywords());
+    }
+
+    /** per-skill 组装候选通用载体: planMulti (NL 提及序) 与 planForScripts (qform 提交序) 共用,
+     *  order 语义由调用方定义 (NL=最早提及位置 §4.2; qform=表单提交序下标)。 */
+    private record AssemblyHit(String skillName, List<String> matchedTerms, int order) {}
+
+    /** 组装轮排序载体: plan + 排序键 (NL 提及序 / qform 提交序)。 */
+    private record OrderedPlan(DirectExecutionPlan plan, int order) {}
+
+    /**
+     * qform 问数表单钉住脚本轨 (2026/12/28 方案B): 脚本选择由表单提交的 scriptId 列表钉死
+     * (路由钉, 表单拍板即选择), 参数组装走与自然语言完全同源的管线 —— 公共段提取 + per-skill
+     * buildParams + 粒度仲裁/分布下钻/下钻展开/S-9 注入, 消除表单轨 (前端 buildScriptParams
+     * 直拼) 与 NL 轨的参数两套真相源 (问数表单提交 vs 复制问法 natural language 入参不一致,
+     * dimension 粒度参数即实证)。不消费 pending (表单是显式新请求), 不参与 G1-G7 门控与
+     * domain/旁路让位判定 (选择阶段已被表单替换), 执行顺序 = 表单提交序。
+     * 钉住 scriptId 无对应 active skill / 无权限 / param_mapping 空 → 该候选跳过 (与
+     * planMulti per-skip 口径一致); 全部跳过 → 空列表, 调用方回退存量前端参数轨。
+     */
+    public List<DirectExecutionPlan> planForScripts(String question, String userId,
+                                                    List<String> pinnedScriptIds,
+                                                    DimensionState previousState, String conversationId) {
+        if (!enabled || question == null || question.isBlank()
+                || pinnedScriptIds == null || pinnedScriptIds.isEmpty()) {
+            return List.of();
+        }
+        List<SkillRoutingMetadata> active = metadataRepository.findActive();
+        if (active.isEmpty()) {
+            return List.of();
+        }
+        List<AssemblyHit> hits = new ArrayList<>();
+        for (String scriptId : pinnedScriptIds) {
+            SkillRoutingMetadata meta = active.stream()
+                    .filter(m -> scriptId.equals(m.scriptId()))
+                    .findFirst()
+                    .orElse(null);
+            if (meta == null) {
+                log.info("DirectSkillExecutor: planForScripts pinned scriptId={} 无对应 active skill, 跳过",
+                        scriptId);
+                continue;
+            }
+            hits.add(new AssemblyHit(meta.skillName(), List.of(), hits.size()));
+        }
+        if (hits.isEmpty()) {
+            return List.of();
+        }
+        List<DirectExecutionPlan> plans =
+                assemblePlans(active, hits, question, userId, previousState, conversationId, List.of());
+        // assemblePlans null = top-1 预检未过/零候选 (如权限跳光) → 归一空列表 (调用方回退存量轨)
+        return plans == null ? List.of() : plans;
+    }
+
+    /**
+     * 公共段提取 + per-skill 组装 (原 planMulti §4.3 主体, 方案B 提取共享):
+     * preview → extract → 台账真值校验 → 人员扫描 → 重锚抑制 → 歧义反问信号 →
+     * 反填/buildParams/快照继承/粒度仲裁/分布下钻/下钻展开/S-9 注入/缺参判定。
+     * 调用方负责前置门控与候选选择; 排序键 = AssemblyHit.order。
+     * matchedKeywords 仅进 extraction.metrics (展示/审计口径), qform 钉住轨传空 (无关键词命中语义)。
+     */
+    private List<DirectExecutionPlan> assemblePlans(List<SkillRoutingMetadata> active,
+                                                    List<AssemblyHit> hits,
+                                                    String question, String userId,
+                                                    DimensionState previousState, String conversationId,
+                                                    List<String> matchedKeywords) {
+        String topName = hits.get(0).skillName();
         // top-1 可执行性预检 (与 planSingle 同规): 任一不满足直接回退旧链路
         SkillRoutingMetadata top = active.stream()
                 .filter(m -> m.skillName().equals(topName))
@@ -896,7 +963,7 @@ public class DirectSkillExecutor {
 
         // ── 公共段 (一次, §4.3): preview → extract → 台账真值校验 → 人员扫描 → 重锚抑制 ──
         DimensionState preview = dimensionStateManager.previewState(question, previousState);
-        DimensionExtraction base = extract(preview, selection.matchedKeywords(), topName,
+        DimensionExtraction base = extract(preview, matchedKeywords, topName,
                 extractExtraDimensions(question));
         // 维度值台账真值校验方案 §4.5: B①/B③/互斥裁决最先做, 消解结果对全部候选一致生效 (§6)
         LedgerTruthScan truthScan = applyLedgerTruthScan(base, question);
@@ -953,11 +1020,11 @@ public class DirectSkillExecutor {
         }
 
         // ── per-skill 循环 (§4.3): 反填/buildParams/下钻/缺参判定全部按各 skill schema 门控 ──
-        List<MultiPlan> execs = new ArrayList<>();
-        List<MultiPlan> asks = new ArrayList<>();
+        List<OrderedPlan> execs = new ArrayList<>();
+        List<OrderedPlan> asks = new ArrayList<>();
         boolean pendingAssigned = false;
         LastDirectExec last = conversationId == null ? null : lastExec(userId, conversationId);
-        for (SkillCandidateSelection.LevelTrackHit hit : hits) {
+        for (AssemblyHit hit : hits) {
             String name = hit.skillName();
             SkillRoutingMetadata meta = active.stream()
                     .filter(m -> m.skillName().equals(name))
@@ -1028,9 +1095,9 @@ public class DirectSkillExecutor {
                 continue;
             }
             if (!missingDims.isEmpty()) {
-                asks.add(new MultiPlan(new DirectExecutionPlan(extraction, name, meta.scriptId(), params,
+                asks.add(new OrderedPlan(new DirectExecutionPlan(extraction, name, meta.scriptId(), params,
                         List.of(labelFor(missingDims.get(0))), null, displayTitleOf(meta)),
-                        hit.firstMentionPos()));
+                        hit.order()));
                 // pending 单槽: 挂提及序第一个缺参 skill, 补参轮按旧单 plan 语义执行 (拍板①)
                 if (!pendingAssigned) {
                     String key = sessionKey(userId, conversationId);
@@ -1044,20 +1111,21 @@ public class DirectSkillExecutor {
             }
             log.info("DirectSkillExecutor: multi-exec plan hit skill={} scriptId={} params={} matched={}",
                     name, meta.scriptId(), params, hit.matchedTerms());
-            execs.add(new MultiPlan(new DirectExecutionPlan(extraction, name, meta.scriptId(), params,
-                    List.of(), null, displayTitleOf(meta)), hit.firstMentionPos()));
+            execs.add(new OrderedPlan(new DirectExecutionPlan(extraction, name, meta.scriptId(), params,
+                    List.of(), null, displayTitleOf(meta)), hit.order()));
         }
         if (execs.isEmpty() && asks.isEmpty()) {
             return null; // 防御: top-1 已预检, 理论不可达; 回退旧单 plan 链路
         }
-        // §4.2 问题提及序 (保底注入 MAX_VALUE 排最后, 稳定排序保持比较器兜底序); ask 段统一在末尾 (§4.4)
-        execs.sort(java.util.Comparator.comparingInt(MultiPlan::mentionPos));
-        asks.sort(java.util.Comparator.comparingInt(MultiPlan::mentionPos));
+        // §4.2 问题提及序 (NL: 保底注入 MAX_VALUE 排最后, 稳定排序保持比较器兜底序);
+        // qform 提交序同机制, ask 段统一在末尾 (§4.4)
+        execs.sort(java.util.Comparator.comparingInt(OrderedPlan::order));
+        asks.sort(java.util.Comparator.comparingInt(OrderedPlan::order));
         List<DirectExecutionPlan> ordered = new ArrayList<>();
-        for (MultiPlan p : execs) {
+        for (OrderedPlan p : execs) {
             ordered.add(p.plan());
         }
-        for (MultiPlan p : asks) {
+        for (OrderedPlan p : asks) {
             ordered.add(p.plan());
         }
         // 拍板⑤: 快照记最后一个执行的 skill (plan 期记 skill/params, recordResult 回填 stdout)
