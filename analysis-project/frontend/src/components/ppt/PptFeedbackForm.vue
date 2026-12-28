@@ -25,7 +25,7 @@ const props = defineProps<{
   showDetailLinks?: boolean;
   requiresDraftToSave?: boolean;
 }>();
-const emit = defineEmits<{ draft: [FeedbackDraft]; save: [baseRevision: string] }>();
+const emit = defineEmits<{ draft: [FeedbackDraft]; save: [baseRevision: string, decision?: string] }>();
 const canEdit = computed(() => props.finding.editable && !props.readOnly);
 const fieldId = useId();
 const error = ref('');
@@ -37,6 +37,10 @@ const loadingFeedback = ref(true);
 const loadFailed = ref(false);
 const hadCurrent = ref(false);
 const baseRevision = ref('');
+const entries = ref<{ id: string; explanation: string; judgement: string }[]>([]);
+const entryId = ref<string>();
+const needsReview = ref(false);
+const decision = ref<string>();
 const editor = ref<HTMLElement>();
 const editorEmpty = ref(true);
 const reuseOpen = ref(false);
@@ -93,11 +97,18 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
   element?.replaceChildren();
   details.value = [];
   hadCurrent.value = false;
+  needsReview.value = false;
+  decision.value = undefined;
+  entries.value = [];
+  entryId.value = props.draft?.entryId;
   baseRevision.value = '';
   caret = undefined;
   activeCell.value = undefined;
   try {
     if (element && props.draft) {
+      // 切回未提交的草稿时恢复冲突判断控件，避免漏掉必选项。
+      needsReview.value = !!props.draft.needsReview;
+      decision.value = props.draft.decision;
       baseRevision.value = props.draft.baseRevision;
       hadCurrent.value = true;
       const ids = props.draft.files.map(registerImage);
@@ -110,6 +121,8 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
     baseRevision.value = history.baseRevision;
     details.value = toPptTitleDetails(history.detailLinks ?? []);
     hadCurrent.value = !!history.current;
+    entries.value = history.entries ?? [];
+    needsReview.value = !!history.needsReview;
     const note = history.current;
     if (!note) return;
     const feedback = unpackFeedback(note.explanation ?? '', name => feedbackAttachmentUrl(findingId, name, props.department));
@@ -119,6 +132,7 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
       return;
     }
     currentFeedback = feedback;
+    entryId.value = entries.value[0]?.id;
     element.replaceChildren(feedbackFragment(feedback, name => feedbackAttachmentUrl(findingId, name, props.department)));
     editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
   } catch {
@@ -241,6 +255,10 @@ async function usePreviousFeedback(options: PptFeedbackReuseOption[]) {
 async function startEditing() {
   const element = editor.value;
   if (!element || loadingFeedback.value) return;
+  const entry = entries.value.find(item => item.id === entryId.value);
+  // 浏览时显示完整汇总，编辑时只加载选中条目的图片。
+  if (entry) currentFeedback = unpackFeedback(entry.explanation,
+    name => feedbackAttachmentUrl(props.finding.id, name, props.department));
   if (currentFeedback) {
     const controller = new AbortController();
     editRequest = controller;
@@ -288,7 +306,7 @@ function capture() {
     ? encodeFeedback(snapshot.innerHTML) : '';
   error.value = new TextEncoder().encode(explanation).length > maxBytes
     ? '补充说明过长，请缩减到 16 KB 以内' : '';
-  emit('draft', { explanation, files, baseRevision: baseRevision.value });
+  emit('draft', { explanation, files, entryId: entryId.value, needsReview: needsReview.value, decision: decision.value, baseRevision: baseRevision.value });
 }
 
 /** 记录当前编辑器光标位置，供插入内容后恢复。 */
@@ -386,13 +404,20 @@ function insertTables(html: string) {
   capture();
 }
 
-/** 校验并插入截图文件，维护图片数量与临时预览。 */
+/** 允许 PNG、JPG 和 JPEG 文件进入服务端内容校验。 */
+function isScreenshot(file: File) {
+  // 部分 Windows 浏览器上传 JPG 时不提供标准 MIME，服务端仍验证文件头。
+  return /^image\/(?:png|jpe?g|pjpeg)$/i.test(file.type)
+    || ((!file.type || file.type === 'application/octet-stream') && /\.(png|jpe?g)$/i.test(file.name));
+}
+
+/** 校验并插入本条反馈的图片。 */
 function addFiles(incoming: File[]) {
   if (!incoming.length || !editor.value) return;
   const existing = new Set(Array.from(editor.value.querySelectorAll<HTMLImageElement>('img[data-feedback-image]'),
     image => image.dataset.feedbackImage));
-  if (incoming.some(file => !['image/png', 'image/jpeg'].includes(file.type))) {
-    error.value = '图片须为 PNG 或 JPEG。请将 Excel 或 PowerPoint 图表截图后粘贴。';
+  if (incoming.some(file => !isScreenshot(file))) {
+    error.value = '图片须为 PNG、JPG 或 JPEG。请将 Excel 或 PowerPoint 图表截图后粘贴。';
     return;
   }
   if (incoming.some(file => file.size === 0 || file.size > 2 * 1024 * 1024)) {
@@ -473,7 +498,7 @@ function paste(event: ClipboardEvent) {
     return;
   }
   const files = Array.from(data.files);
-  const supported = files.filter(file => ['image/png', 'image/jpeg'].includes(file.type));
+  const supported = files.filter(isScreenshot);
   if (supported.length || files.length) {
     addFiles(supported.length ? supported : files);
     return;
@@ -482,7 +507,7 @@ function paste(event: ClipboardEvent) {
   const clipboardMarkup = document.createElement('template');
   clipboardMarkup.innerHTML = html;
   const chartSource = clipboardMarkup.content.querySelector('img')?.getAttribute('src') ?? '';
-  const embedded = /^data:(image\/(?:png|jpeg));base64,([a-z0-9+/]+={0,2})$/i.exec(chartSource);
+  const embedded = /^data:(image\/(?:png|jpe?g));base64,([a-z0-9+/]+={0,2})$/i.exec(chartSource);
   if (embedded) {
     const [, type, payload] = embedded;
     if (payload.length > Math.ceil(2 * 1024 * 1024 / 3) * 4) {
@@ -537,7 +562,7 @@ function insertTable() {
         <div v-if="editing" class="tools">
           <label class="tool" :class="{ disabled: editorDisabled }">
             插入图片
-            <input type="file" accept="image/png,image/jpeg" multiple :disabled="editorDisabled" @change="chooseFiles" />
+            <input type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg,image/jpg" multiple :disabled="editorDisabled" @change="chooseFiles" />
           </label>
           <button class="tool" type="button" :disabled="editorDisabled" :aria-expanded="tablePicker" :aria-controls="`${fieldId}-table`" @click="tablePicker = !tablePicker">插入表格</button>
           <button class="tool" type="button" :disabled="editorDisabled || !activeCell" @mousedown.prevent @click="removeTablePart('row')">删除行</button>
@@ -559,7 +584,7 @@ function insertTable() {
           :data-placeholder="loadingFeedback ? '正在加载反馈…' : loadFailed ? undefined : '待补充说明'"
           @input="rememberCaret(); capture()" @click="selectImage" @keyup="rememberCaret" @mouseup="rememberCaret" @focusout="rememberCaret" @paste="paste" @drop.prevent />
       </div>
-      <p v-if="editing" :id="`${fieldId}-help`" class="help">将光标放入单元格后可删除所在行或列。支持粘贴 Excel 单元格和图表截图。图片限 PNG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
+      <p v-if="editing" :id="`${fieldId}-help`" class="help">清空当前条目并保存即可删除。将光标放入单元格后可删除所在行或列。支持粘贴 Excel 单元格和图表截图。图片限 PNG、JPG 或 JPEG，每张最多 2 MB，最多 3 张。</p>
       <p v-if="editing && activeImage" class="help">已选中图片。将光标放到目标位置，再点「移动图片到光标处」。</p>
     </template>
     <div v-else-if="!displayedFeedback?.html && !displayedFeedback?.files.length && !error" class="composer">
@@ -573,11 +598,23 @@ function insertTable() {
       <span v-if="draft" class="draft-status" role="status">尚未保存，点击「保存」后生效</span>
       <el-button v-if="editing" size="small" plain type="primary" :disabled="editorDisabled"
         @click="openReuse">复用历史反馈</el-button>
+      <label v-if="needsReview">来源判断不一致
+        <select v-model="decision" :disabled="saving">
+          <option :value="undefined" disabled>请选择本事项判断</option>
+          <option value="CONFIRMED">确认异常</option>
+          <option value="NON_ANOMALY">调整为非异常</option>
+        </select>
+      </label>
+      <select v-if="entries.length > 1" v-model="entryId" aria-label="选择要编辑的反馈" :disabled="editing || saving || loadingFeedback">
+        <option v-for="(entry, index) in entries" :key="entry.id" :value="entry.id">
+          第 {{ index + 1 }} 条{{ entry.judgement === 'NON_ANOMALY' ? '（非异常）' : '' }}
+        </option>
+      </select>
       <el-button v-if="!editing" size="small" :disabled="saving || loadingFeedback || loadFailed"
         @click="startEditing">编辑</el-button>
       <el-button type="primary" size="small"
-        :disabled="saving || loadingFeedback || loadFailed || !baseRevision || (requiresDraftToSave && !draft)"
-        @click="emit('save', baseRevision)">保存</el-button>
+        :disabled="saving || loadingFeedback || loadFailed || !baseRevision || (needsReview && !decision) || (requiresDraftToSave && !draft)"
+        @click="emit('save', baseRevision, decision)">保存</el-button>
     </div>
     <PptFeedbackReuseDialog v-if="reuseOpen" :finding-id="finding.id" :original-title="originalTitle" :has-content="reuseHasContent"
       :applying="reuseApplying" :apply-error="reuseError" @close="closeReuse" @use="usePreviousFeedback" />

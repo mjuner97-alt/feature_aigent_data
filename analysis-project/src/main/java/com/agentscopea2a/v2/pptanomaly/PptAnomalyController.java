@@ -204,7 +204,7 @@ public class PptAnomalyController {
         boolean sharedView = !admin && service.isSharedDepartmentFinding(findingId, department);
         var history = service.feedbackHistory(findingId, userId, admin || sharedView, handler, shared);
         return sharedView ? new PptAnomalyService.FeedbackHistory(
-                history.current(), null, history.detailLinks(), history.baseRevision()) : history;
+                history.current(), null, history.detailLinks(), history.baseRevision(), history.entries(), history.needsReview()) : history;
     }
 
     /** 根据当前事项、标题关键词及登录用户权限返回可选历史版本及默认稿反馈。 */

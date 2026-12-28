@@ -339,7 +339,7 @@ function feedbackSlotReadOnly(item: PptFinding, handler: string) {
 }
 
 /** 保存当前反馈位置的内容及其修订值。 */
-async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?: string) {
+async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?: string, decision?: string) {
   if (!item || saving.value || loading.value || readOnly.value) return;
   const editors = feedbackEditors(item.id).filter(editor => editor.key === editorKey);
   const editor = editors[0];
@@ -349,7 +349,7 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
     return draft ? [{ ...draft, handler, key, label }] : [];
   });
   if (changes.some(change => new TextEncoder().encode(change.explanation).length > 16 * 1024)) {
-    saveError.value = '请缩减补充说明，每位经办人最多 16 KB。';
+    saveError.value = '请缩减补充说明，每条反馈最多 16 KB。';
     return;
   }
   const unchangedSlot = baseRevision
@@ -362,7 +362,7 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
   const openedAt = loadId;
   try {
     const submissions = changes.length ? changes : unchangedSlot ? [unchangedSlot] : [];
-    const result = await saveFindingFeedback(item.id, submissions, false);
+    const result = await saveFindingFeedback(item.id, submissions.map(row => ({ ...row, decision })), false);
     if (openedAt !== loadId) return;
     for (const { key } of changes) drafts.value.delete(key);
     // 保存后刷新各栏的显示内容和编辑起点。
@@ -674,7 +674,7 @@ onMounted(async () => {
         <h2>{{ pageTitle }}</h2>
         <div v-if="directory?.archived && !error" class="archive-note">
           <strong><el-icon aria-hidden="true"><InfoFilled /></el-icon>材料已归档</strong>
-          <span>反馈完成后不再自动通知。<template v-if="canNotify">可点击「通知」手动发送。</template></span>
+          <span>系统已停止自动逾期催办和反馈完成通知。<template v-if="canNotify">可点击「通知」手动发送。</template></span>
         </div>
       </div>
       <div class="page-actions">
@@ -767,7 +767,7 @@ onMounted(async () => {
               :read-only="editor.historical || feedbackSlotReadOnly(item, editor.handler)"
               :requires-draft-to-save="editor.handler ? editor.handler !== directory?.viewerId : isFeedbackComplete(item)"
               :department="notificationDepartment" :shared="editor.shared"
-              @draft="setDraft(editor.key, $event)" @save="submitFeedback(item, editor.key, $event)" />
+              @draft="setDraft(editor.key, $event)" @save="(revision, decision) => submitFeedback(item, editor.key, revision, decision)" />
           </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">

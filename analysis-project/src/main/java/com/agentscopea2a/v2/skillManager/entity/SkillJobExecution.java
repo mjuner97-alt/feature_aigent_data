@@ -58,6 +58,8 @@ public class SkillJobExecution {
     private LocalDateTime createdAt;
     /** 执行中心关联字段（不参与执行记录写入）。 */
     private String jobName;
+    /** 原任务删除后仍展示执行记录，但不允许重新触发。 */
+    private Boolean jobDeleted;
     private String skillName;
     private String createdBy;
     private String latestNotificationStatus;

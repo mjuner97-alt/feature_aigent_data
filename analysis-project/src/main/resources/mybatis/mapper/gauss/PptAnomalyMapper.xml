@@ -212,9 +212,14 @@
     <sql id="reminderWindowMinute">
         (CASE WHEN w.daily THEN MOD(CAST(#{weekMinute} AS INTEGER),1440) ELSE #{weekMinute} END)
     </sql>
-    <!-- 扫描、锁内查询和发信前共用逾期总开关，避免生成附件期间关闭后仍发送。 -->
+    <!-- 催办和完成通知共用归档规则。超过期限即停发，避免每小时的归档扫描尚未更新标记时误发。 -->
+    <sql id="batchNotArchived">
+        b.archived=FALSE AND (b.auto_archive_at IS NULL OR b.auto_archive_at &gt;= #{now})
+    </sql>
+    <!-- 定时扫描、锁内查询和发信前均复查归档状态和催办配置。 -->
     <sql id="overdueReminderAllowedNow">
-        <include refid="notificationEnabled"/>
+        <include refid="batchNotArchived"/>
+        AND <include refid="notificationEnabled"/>
         AND COALESCE(c.reminder_enabled,d.enabled,TRUE)=TRUE
         AND <include refid="uploadedInCurrentWeek"/>
         AND (
@@ -588,8 +593,7 @@
         <!-- 与反馈事务共用版本锁，归档期间完成的反馈不进入待发队列。 -->
         FROM digital_qa_ppt_material_version v
         JOIN digital_qa_ppt_material_batch b ON b.id=v.batch_id
-        WHERE v.id=#{versionId} AND b.archived=FALSE
-          AND (b.auto_archive_at IS NULL OR b.auto_archive_at &gt;= #{now})
+        WHERE v.id=#{versionId} AND <include refid="batchNotArchived"/>
           AND NOT EXISTS (
             SELECT 1 FROM digital_qa_ppt_mail_record
             WHERE version_id=#{versionId} AND department=#{department} AND sent_by='SYSTEM_REPORT'
@@ -1176,7 +1180,9 @@
                <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department,
                CASE WHEN f.content_fingerprint LIKE 'manual:%' OR <include refid="manualFindingCreation"/>
                     THEN TRUE ELSE FALSE END AS manual,
-               f.status,f.assignment_revision AS revision,n.id AS feedback_id,n.handler_feedback,n.explanation
+               f.status,f.assignment_revision AS revision,n.id AS feedback_id,n.handler_feedback,n.explanation,
+               f.recognized_keywords AS keywords,f.anomaly_keyword AS keyword,f.content_fingerprint AS fingerprint,
+               n.judgement,n.user_id AS author,n.created_at AS feedback_time
         FROM digital_qa_ppt_slide s
         LEFT JOIN digital_qa_ppt_finding f ON f.slide_id=s.id AND f.version_id=s.version_id
             AND f.status NOT IN ('DELETED','NOT_MATCHED')
@@ -1189,7 +1195,7 @@
         ORDER BY s.version_id,s.page_no,f.id
     </select>
 
-    <!-- 自动事项按标题、部门、经办人仍有歧义或人工事项重名时，批量读取正文。 -->
+    <!-- 仅为旧关键词指纹核验或同名人工事项定位批量读取正文。 -->
     <select id="carryTexts" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryText">
         SELECT id AS slide_id,title,extracted_json AS texts FROM digital_qa_ppt_slide WHERE id IN
         <foreach collection="ids" item="slideId" open="(" separator="," close=")">#{slideId}</foreach>
@@ -1277,6 +1283,32 @@
         FROM digital_qa_ppt_finding f CROSS JOIN digital_qa_ppt_finding_feedback r
         WHERE f.id=#{id} AND r.id=#{source}
     </insert>
+
+    <!-- 同组只传输一次版式和说明，每个目标事项写入独立的反馈快照。 -->
+    <insert id="insertMergedFeedback">
+        INSERT INTO digital_qa_ppt_finding_feedback
+            (finding_id,judgement,adjusted_departments,explanation,user_id,created_at,assignment_revision,handler_feedback)
+        SELECT f.id,#{judgement},r.adjusted_departments,#{explanation},r.user_id,r.created_at,f.assignment_revision,#{layout}
+        FROM digital_qa_ppt_finding f
+        JOIN digital_qa_ppt_finding_feedback r ON r.id=#{source}
+        WHERE f.id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </insert>
+
+    <!-- 发布前目标经办人已入库，只标记所有来源都完成的账号。 -->
+    <update id="completeMergedHandlers">
+        UPDATE digital_qa_ppt_finding_handler SET feedback_completed_at=CURRENT_TIMESTAMP
+        WHERE feedback_completed_at IS NULL AND finding_id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        AND user_id IN
+        <foreach collection="users" item="user" open="(" separator="," close=")">#{user}</foreach>
+    </update>
+
+    <!-- 仅在全员已完成且来源判断一致时批量完成事项。 -->
+    <update id="completeMergedFindings">
+        UPDATE digital_qa_ppt_finding SET status=#{status} WHERE id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </update>
 
     <!-- 读取指定事项最新提交的一次反馈。 -->
     <select id="latestFeedback" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$FeedbackNote">

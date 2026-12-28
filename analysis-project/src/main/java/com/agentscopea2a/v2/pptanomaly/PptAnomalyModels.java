@@ -34,7 +34,12 @@ public final class PptAnomalyModels {
         }
     }
     /** 事项级提交包含全部修改栏位，截图按各栏位的数量依次分配。 */
-    public record FeedbackDraftRequest(String handler, String explanation, String baseRevision, int attachmentCount) {}
+    public record FeedbackDraftRequest(String handler, String explanation, String baseRevision, int attachmentCount, String entryId, String decision) {
+        /** 兼容无条目标识的单栏提交。 */
+        public FeedbackDraftRequest(String handler, String explanation, String baseRevision, int attachmentCount) {
+            this(handler, explanation, baseRevision, attachmentCount, null, null);
+        }
+    }
     public record SaveFindingFeedbackRequest(List<FeedbackDraftRequest> drafts, boolean complete) {}
     /** 材料明细链接及其标题、板块和页码定位信息。 */
     public record DetailLink(long id, String aliasName, String targetUrl, String pptTitle,

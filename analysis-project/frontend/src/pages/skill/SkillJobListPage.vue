@@ -26,6 +26,7 @@ import { isAdmin } from '../../utils/auth';
 import type { SkillJobSummary, SkillJobExecutionSummary } from '../../types/skillJob';
 import SkillJobExecutionDrawer from '../../components/SkillJobExecutionDrawer.vue';
 import SkillJobNotificationDrawer from '../../components/SkillJobNotificationDrawer.vue';
+import TaskDeleteDialog from '../../components/TaskDeleteDialog.vue';
 import SkillFlowList from '../../components/SkillFlowList.vue';
 import SkillFlowExecutionList from '../../components/SkillFlowExecutionList.vue';
 import SkillFlowBatchExecutionDrawer from '../../components/SkillFlowBatchExecutionDrawer.vue';
@@ -261,7 +262,7 @@ function executionCreatorLabel(exec: SkillJobExecutionSummary): string {
 
 function openNotifications(exec: SkillJobExecutionSummary) {
   notifyExecId.value = exec.id;
-  notifyCanResend.value = (exec.createdBy === me || isAdmin()) && exec.status === 'SUCCESS' && !!exec.mdFileExists;
+  notifyCanResend.value = !exec.jobDeleted && (exec.createdBy === me || isAdmin()) && exec.status === 'SUCCESS' && !!exec.mdFileExists;
   notifyOpen.value = true;
 }
 
@@ -378,14 +379,12 @@ function openExecutions(job: SkillJobSummary) {
   execOpen.value = true;
 }
 
-async function remove(id: number) {
-  if (!confirm('确认删除此任务？')) return;
-  try {
-    await deleteJob(id);
-    await load();
-  } catch (e) {
-    alert(e instanceof Error ? e.message : '删除失败');
-  }
+const deleteDialog = ref<InstanceType<typeof TaskDeleteDialog>>();
+
+/** 展示独立任务名称、关联 Skill 和创建人，便于区分同名任务。 */
+function remove(job: SkillJobSummary) {
+  const skill = job.skillId ? job.skillName || '#' + job.skillId : '未配置';
+  deleteDialog.value?.open({ id: job.id, name: job.name, detail: '关联 Skill ' + skill, owner: creatorLabel(job) });
 }
 
 async function trigger(id: number) {
@@ -619,7 +618,8 @@ function metricTitle(job: SkillJobSummary): string {
           <tbody>
             <tr v-for="exec in centerExecutions" :key="exec.id">
               <td
-                ><span class="col-name">{{ exec.jobName || `任务 #${exec.jobId}` }}</span></td
+                ><el-tag v-if="exec.jobDeleted" type="info" size="small">已删除</el-tag>
+                <span class="col-name">{{ exec.jobName || `任务 #${exec.jobId}` }}</span></td
               >
               <td class="col-owner execution-owner" :title="executionCreatorLabel(exec)">{{
                 executionCreatorLabel(exec)
@@ -640,7 +640,7 @@ function metricTitle(job: SkillJobSummary): string {
               <td class="col-actions">
                 <button v-if="exec.hasError" class="btn-action" @click="showExecutionError(exec)">错误详情</button>
                 <button
-                  v-if="exec.status === 'FAILED'"
+                  v-if="!exec.jobDeleted && exec.status === 'FAILED'"
                   class="btn-action trigger"
                   :disabled="(!isAdmin() && exec.createdBy !== me) || retryingExecutions.has(exec.id)"
                   :title="exec.createdBy === me ? '重新执行此任务' : '仅任务创建人可重试'"
@@ -658,7 +658,7 @@ function metricTitle(job: SkillJobSummary): string {
                     <el-icon><View /></el-icon><span>{{ viewing.has(exec.id) ? '打开中…' : '预览' }}</span>
                   </button>
                   <button
-                    v-if="exec.createdBy === me || isAdmin()"
+                    v-if="!exec.jobDeleted && (exec.createdBy === me || isAdmin())"
                     class="btn-action with-icon"
                     title="编辑 HTML"
                     @click="editCenterReport(exec)"
@@ -684,7 +684,7 @@ function metricTitle(job: SkillJobSummary): string {
                 <button
                   v-if="exec.createdBy === me || isAdmin()"
                   class="btn-action"
-                  title="查看通知记录并手动发送"
+                  :title="exec.jobDeleted ? '查看通知记录' : '查看通知记录并手动发送'"
                   @click="openNotifications(exec)"
                   >通知记录</button
                 >
@@ -770,7 +770,7 @@ function metricTitle(job: SkillJobSummary): string {
                   <button class="btn-action toggle" @click="toggleEnabled(job)">{{
                     job.enabled ? '禁用' : '启用'
                   }}</button>
-                  <button class="btn-action danger" @click="remove(job.id)">删除</button>
+                  <button class="btn-action danger" @click="remove(job)">删除</button>
                 </template>
                 <span v-else class="readonly-tag" title="仅创建人可修改/删除/触发">只读</span>
               </td>
@@ -789,6 +789,7 @@ function metricTitle(job: SkillJobSummary): string {
         />
       </div>
 
+      <TaskDeleteDialog ref="deleteDialog" kind="独立任务" :delete-task="deleteJob" @deleted="load()" />
       <SkillJobExecutionDrawer v-model:open="execOpen" :job-id="execJobId" can-download :can-edit="execCanDownload" />
     </template>
     <SkillJobNotificationDrawer

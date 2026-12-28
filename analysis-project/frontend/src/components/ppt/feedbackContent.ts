@@ -4,7 +4,7 @@ const prefix = 'ppt-feedback-html:v1\n';
 const imageSlot = 'data-feedback-image';
 const tags = new Set(['div', 'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li',
   'table', 'tbody', 'thead', 'tfoot', 'tr', 'td', 'th', 'img']);
-const imageSource = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i;
+const imageSource = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/i;
 
 /** 清理反馈富文本中的不支持标签，并解析允许的图片占位。 */
 export function cleanFeedbackHtml(html: string, allowImages = true, resolveImage?: (index: number) => string | null | undefined): string {
@@ -70,6 +70,9 @@ export function decodeFeedback(value: string, resolveImage?: (index: number) => 
 
 /** 尚未提交的反馈说明和本次新增截图文件。 */
 export interface FeedbackDraft {
+  entryId?: string;
+  needsReview?: boolean;
+  decision?: string;
   explanation: string;
   files: File[];
   baseRevision: string;

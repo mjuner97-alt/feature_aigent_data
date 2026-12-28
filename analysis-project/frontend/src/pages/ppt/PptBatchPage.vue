@@ -3,7 +3,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { InfoFilled, Plus, Search, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
+import { ArrowDown, InfoFilled, Plus, Search, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, setBatchArchived, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
@@ -124,6 +124,8 @@ type RecognitionMethod = 'default' | 'rules';
 type ReviewRow = {
   page: number;
   originalTitle: string;
+  reviewedTitle?: string;
+  initiallyExcluded: boolean;
   title: string;
   section: string;
   departmentRouted?: boolean;
@@ -588,7 +590,46 @@ async function saveRecognitionSettings() {
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
-const canConfirm = computed(() => reviewLoaded.value && pendingRows.value.every(row => pageStatus(row).optional));
+// 匹配预设只决定识别和分派，查重仍按用户核对的完整页标题。
+function pageTitle(row: ReviewRow) {
+  return row.titleCandidateIndex >= 0 ? row.reviewedTitle ?? row.originalTitle : row.title;
+}
+
+/** 修改实际页标题时保留已选预设及其分派配置。 */
+function editPageTitle(row: ReviewRow, value: string) {
+  if (row.titleCandidateIndex >= 0) row.reviewedTitle = value;
+  else changeReviewTitle(row, value);
+}
+
+const duplicateTitles = computed(() => {
+  const groups = new Map<string, number[]>();
+  for (const row of reviewRows.value) {
+    // 核对时手动跳过或切换成不扫描都不能解除标题冲突。
+    if (row.initiallyExcluded && (row.skip || reviewRecognitionMode(row) === 'NO_SCAN')) continue;
+    const title = pageTitle(row).trim().replace(/（/g, '(').replace(/）/g, ')');
+    if (!title) continue;
+    if (!groups.has(title)) groups.set(title, []);
+    groups.get(title)!.push(row.page);
+  }
+  return [...groups].filter(([, pages]) => pages.length > 1)
+    .map(([title, pages]) => ({ title, pages }));
+});
+const duplicatePages = computed(() => new Set(duplicateTitles.value.flatMap(group => group.pages)));
+const conflictsCollapsed = ref(false);
+watch(() => reviewLoaded.value && duplicateTitles.value.length > 0, active => {
+  if (active) conflictsCollapsed.value = false;
+});
+
+/** 先解除筛选，保证从冲突提示定位的页面在左侧目录可见。 */
+function locateDuplicate(page: number) {
+  reviewFilter.value = 'all';
+  reviewSearch.value = '';
+  selectedPage.value = page;
+}
+
+const emptyTitlePages = computed(() => new Set(reviewRows.value.filter(row =>
+  !row.initiallyExcluded && row.originalTitle.trim() && !pageTitle(row).trim()).map(row => row.page)));
+const canConfirm = computed(() => reviewLoaded.value && !emptyTitlePages.value.size && !duplicateTitles.value.length && pendingRows.value.every(row => pageStatus(row).optional));
 const reviewFilters = computed(() => {
   const skippedCount = reviewRows.value.filter(row => row.skip).length;
   return [
@@ -608,7 +649,7 @@ const visibleReviewRows = computed(() => {
       : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key
         || (reviewFilter.value === 'pending' && handlerPickerPage.value === row.page);
     return included && (!term || (pageNumber ? row.page === Number(pageNumber[1])
-      : row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
+      : pageTitle(row).toLowerCase().includes(term) || row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
         || row.originalTitle.toLowerCase().includes(term)));
   });
 });
@@ -851,6 +892,7 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
         recognitionMethod: useRules ? 'rules' : 'default',
         recognition,
+        initiallyExcluded: page.excluded || page.mode === 'NO_SCAN' || (page.skipped && page.title === '目录'),
         skip: page.excluded || page.mode === 'NO_SCAN' || (page.skipped && page.title === '目录'),
         titleMatch,
         titleCandidateIndex,
@@ -892,7 +934,7 @@ async function confirmReview() {
         ? null : ownerChoices.value.get(section) || null;
       // 页面归属随版本保存，只有具备全局维护权限时才维护默认联系人。
       const recognitionMode = row.skip && departmentAssignment ? 'NO_SCAN' : reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined);
-      return { page: row.page, title: row.title, recognitionMode,
+      return { page: row.page, title: row.title, pageTitle: pageTitle(row), recognitionMode,
         useDefaultRecognition: row.recognition && row.recognitionMethod === 'default' ? true : undefined,
         refreshRecognition: reviewTarget.value && row.refreshedRecognition?.has(row.title.trim()) ? true : undefined,
         section, owner, rememberOwner: canMaintainDefaults.value && !!owner, skip: row.skip, remember: false,
@@ -1093,11 +1135,11 @@ onMounted(async () => {
         <div class="archive-impact" :class="{ restoring: archiveBatch.archived }">
           <el-icon aria-hidden="true"><InfoFilled v-if="archiveBatch.archived" /><WarningFilled v-else /></el-icon>
           <div v-if="archiveBatch.archived">
-            <strong>恢复自动发送反馈完成通知</strong>
-            <p>后续反馈完成时，系统将按原配置发送通知，归档期间的通知不会补发。上传新稿后，系统才会重新计算 5 天的归档期限。</p>
+            <strong>恢复自动逾期催办和反馈完成通知</strong>
+            <p>仍未反馈的事项将按原配置恢复催办。归档期间已完成的反馈不会补发完成通知。上传新稿后，系统才会重新计算 5 天的归档期限。</p>
           </div>
           <div v-else>
-            <strong>停止自动发送反馈完成通知</strong>
+            <strong>停止自动逾期催办和反馈完成通知</strong>
             <p>归档后，所有版本仍可正常反馈和手动发送通知。手动归档后，即使上传新稿，也需手动取消归档才能恢复自动通知。</p>
           </div>
         </div>
@@ -1213,7 +1255,7 @@ onMounted(async () => {
         </el-form-item>
         <el-form-item v-if="notificationFields?.materialContact" label="材料联系人（选填）" :error="contactImageError">
           <div>
-            <input ref="contactImageInput" type="file" accept="image/png,image/jpeg" hidden :disabled="busy"
+            <input ref="contactImageInput" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg,image/jpg" hidden :disabled="busy"
               @change="selectContactImage" />
             <div class="file-picker-row">
               <button type="button" class="file-picker-button" aria-label="选择材料联系人图片"
@@ -1223,7 +1265,7 @@ onMounted(async () => {
                 {{ contactImage ? '移除' : '清除' }}
               </el-button>
             </div>
-            <div class="file-hint">支持 PNG、JPEG，最大 512 KB 和 400 万像素。</div>
+            <div class="file-hint">支持 PNG、JPG、JPEG，最大 512 KB 和 400 万像素。</div>
           </div>
         </el-form-item>
         <el-form-item label="PPT 文件">
@@ -1268,6 +1310,31 @@ onMounted(async () => {
           <p v-if="previewPdf">预览来源：{{ previewPdf.name }}</p>
         </div>
       </header>
+        <section v-if="reviewLoaded && duplicateTitles.length" class="title-conflicts" aria-label="重复标题">
+          <div class="conflict-summary">
+            <el-icon aria-hidden="true"><WarningFilled /></el-icon>
+            <div>
+              <strong role="status">发现 {{ duplicateTitles.length }} 组重复标题，涉及 {{ duplicatePages.size }} 页</strong>
+              <p>点击页码修改标题，确保每页标题唯一后再导入。</p>
+            </div>
+            <button type="button" aria-controls="ppt-conflict-list" :aria-expanded="!conflictsCollapsed"
+              @click="conflictsCollapsed = !conflictsCollapsed">
+              {{ conflictsCollapsed ? '展开' : '收起' }}<el-icon><ArrowDown /></el-icon>
+            </button>
+          </div>
+          <ul v-show="!conflictsCollapsed" id="ppt-conflict-list" class="conflict-list">
+            <li v-for="group in duplicateTitles" :key="group.title">
+              <span>{{ group.title }}</span>
+              <div>
+                <button v-for="page in group.pages" :key="page" type="button" :disabled="busy"
+                  :aria-current="selectedPage === page ? 'page' : undefined"
+                  :aria-label="'定位到第 ' + page + ' 页'" @click="locateDuplicate(page)">第 {{ page }} 页</button>
+              </div>
+            </li>
+          </ul>
+        </section>
+        <el-alert v-if="reviewLoaded && emptyTitlePages.size" type="error" :closable="false" class="review-error"
+          :title="'请填写第 ' + [...emptyTitlePages].join('、') + ' 页的标题'" />
         <el-alert v-if="reviewError" :title="reviewError" type="error" :closable="false" class="review-error" />
         <p v-if="!reviewLoaded && busy" role="status">正在解析页面标题…</p>
         <template v-if="reviewLoaded">
@@ -1293,9 +1360,10 @@ onMounted(async () => {
                 <li v-for="row in visibleReviewRows" :key="row.page">
                   <button type="button" class="review-page" :aria-current="row.page === selectedPage ? 'page' : undefined"
                     @click="selectedPage = row.page">
-                    <span class="review-page-number">P{{ row.page }}</span>
+                    <span class="review-page-number" :class="{ 'page-conflict': duplicatePages.has(row.page) }"
+                      :title="duplicatePages.has(row.page) ? '标题重复' : undefined">P{{ row.page }}</span>
                     <span class="review-page-text">
-                      <strong :title="row.originalTitle">{{ row.originalTitle.trim() || '无标题' }}</strong>
+                      <strong :title="pageTitle(row)">{{ pageTitle(row).trim() || '无标题' }}</strong>
                       <small :title="row.section">{{ row.section || '—' }}</small>
                     </span>
                     <span class="review-status" :data-status="pageStatus(row).key">{{ pageStatus(row).label }}</span>
@@ -1336,15 +1404,18 @@ onMounted(async () => {
                       @update:model-value="(index: number) => selectTitleCandidate(selectedReviewRow!, index)">
                       <el-option v-for="(candidate, index) in selectedReviewRow.titleMatch.candidates" :key="candidate.title"
                         :label="[candidate.section, candidate.title].filter(Boolean).join(' · ')" :value="index" />
-                      <el-option label="保留原始标题，手动配置" :value="-1" />
+                      <el-option label="使用原始标题并手动配置" :value="-1" />
                     </el-select>
                     <p class="review-field-hint review-original-title">原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</p>
                   </div>
-                  <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
+                  <label class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
-                    <el-input id="ppt-review-title" :model-value="selectedReviewRow.title" maxlength="512" placeholder="无标题，可留空"
-                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)"
-                      @blur="refreshEditedTitle(selectedReviewRow)" />
+                    <el-input id="ppt-review-title" :model-value="pageTitle(selectedReviewRow)" maxlength="512"
+                      :placeholder="selectedReviewRow.originalTitle.trim() ? '请输入页面标题' : '无标题，可留空'"
+                      :disabled="busy" @update:model-value="editPageTitle(selectedReviewRow, $event)"
+                      @blur="selectedReviewRow.titleCandidateIndex < 0 && refreshEditedTitle(selectedReviewRow)" />
+                    <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">标题重复，请修改，可在末尾添加（1）、（2）等序号。</span>
+                    <span v-else-if="emptyTitlePages.has(selectedReviewRow.page)" class="title-warning">请填写页面标题。</span>
                   </label>
                   <div class="review-field">
                     <div class="review-field-heading">
@@ -1451,7 +1522,8 @@ onMounted(async () => {
                 </div>
               </div>
               <footer class="review-detail-footer">
-                <el-checkbox :model-value="selectedReviewRow.skip" :disabled="busy"
+                <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">请先修改重复标题</span>
+                <el-checkbox v-else :model-value="selectedReviewRow.skip" :disabled="busy"
                   @update:model-value="setReviewSkip(selectedReviewRow, $event === true)">跳过本页</el-checkbox>
                 <div class="review-navigation">
                   <el-button size="small" :disabled="!previousReviewRow"
@@ -1581,6 +1653,35 @@ onMounted(async () => {
 .import-steps { margin-block: 12px; }
 #ppt-review-heading:focus { outline: none; }
 .review-error { margin-bottom: 12px; }
+.title-warning { color: #a5420b; font-size: 13px; line-height: 1.5; }
+.title-conflicts {
+  margin-bottom: 12px; border: 1px solid #f2cd93; border-radius: 12px; background: #fffbf2;
+  color: #783b0d; font-size: 13px; line-height: 1.5;
+}
+.conflict-summary { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+.conflict-summary > .el-icon { flex: none; color: #cb6908; font-size: 20px; }
+.conflict-summary strong { font-size: 14px; }
+.conflict-summary p { margin: 2px 0 0; color: #82542b; }
+.title-conflicts button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 4px 9px;
+  color: #884205; background: transparent; border: 1px solid transparent; border-radius: 6px;
+  cursor: pointer; font: inherit; white-space: nowrap;
+}
+.conflict-summary button { margin-left: auto; }
+.conflict-summary button[aria-expanded="true"] .el-icon { transform: rotate(180deg); }
+.conflict-list {
+  max-height: min(17vh, 154px); overflow: auto; list-style: none; margin: 0 14px; padding: 0;
+  border-top: 1px solid #f4dfbc; overscroll-behavior: contain;
+}
+.conflict-list li { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; padding: 7px 0; }
+.conflict-list li + li { border-top: 1px dashed #f4dfbc; }
+.conflict-list li > span { overflow-wrap: anywhere; font-weight: 600; }
+.conflict-list li > div { display: flex; gap: 6px; flex-wrap: wrap; }
+.conflict-list button { border-color: #eec58a; background: white; font-variant-numeric: tabular-nums; }
+.title-conflicts button:hover { background: #ffedcb; }
+.conflict-list button[aria-current="page"] { background: #9a4b09; border-color: #9a4b09; color: white; }
+.title-conflicts button:focus-visible { outline: 2px solid #2855c4; outline-offset: -1px; }
+.review-page .page-conflict { background: #ffedcb; color: #8b4305; padding: 3px 0; text-align: center; border-radius: 5px; }
 .review-toolbar, .review-detail-header, .review-detail-footer {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
 }

@@ -129,10 +129,7 @@ public class ReportOutlineComposer {
                 exactTitle != null
                     ? exactTitle
                     : outline.title().trim() + " (" + TITLE_DATE.format(java.time.LocalDate.now(clock)) + ")";
-            report.add(ReportPart.heading(
-                "<h1 class=\"report-outline-title\" data-report-outline-heading=\"true\">"
-                    + escapeHtml(datedTitle) + "</h1>"
-            ));
+            report.add(ReportPart.title(datedTitle));
         }
         Numbering numbering = outline.numbering() == null ? new Numbering(null, null, null) : outline.numbering();
         composeItems(outline.items(), numbering, new ArrayList<>(), byNodeKey, report, 1, partial);

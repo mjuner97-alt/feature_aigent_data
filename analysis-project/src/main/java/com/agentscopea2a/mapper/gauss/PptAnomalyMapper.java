@@ -825,7 +825,9 @@ public interface PptAnomalyMapper {
     /** 跨版本匹配快照。没有识别事项的页面也参与人工事项定位。 */
     record CarryRow(long versionId, long slideId, int pageNo, String titleKey, Long findingId,
                     String department, boolean manual, String status,
-                    Integer revision, Long feedbackId, String handlerFeedback, String explanation) {}
+                    Integer revision, Long feedbackId, String handlerFeedback, String explanation,
+                    String keywords, String keyword, String fingerprint, String judgement,
+                    String author, java.time.LocalDateTime feedbackTime) {}
     /**
      * 读取发布时已锁定的两版页面和事项，包含未反馈的候选以防误判唯一性。
      * @param id 待发布版本 ID
@@ -861,6 +863,24 @@ public interface PptAnomalyMapper {
     void saveHandlerOverride(@Param("id") long findingId, @Param("state") String state);
     /** 复制来源反馈，按传入布局保存旧栏位和新增栏位。 */
     int carryFeedback(@Param("id") long findingId, @Param("source") long feedbackId, @Param("layout") String layout);
+    /**
+     * 为同组同顺序的目标批量复制合并快照，保留首条来源的行级提交信息。
+     * @param ids 已验证的目标事项
+     * @param source 来源反馈行
+     * @param judgement 汇总判断
+     * @param explanation 含截图索引的完整说明
+     * @param layout 有序条目及来源修订
+     * @return 写入的目标数
+     */
+    int insertMergedFeedback(@Param("ids") List<Long> ids, @Param("source") long source,
+            @Param("judgement") String judgement, @Param("explanation") String explanation, @Param("layout") String layout);
+
+    /** 将 users 中的经办人标为已完成，ids 为同组目标事项，返回更新的分派行数。 */
+    int completeMergedHandlers(@Param("ids") List<Long> ids, @Param("users") Set<String> users);
+
+    /** 按共同判断设置已全员完成的事项状态，ids 为目标事项，status 为最终状态，返回更新数。 */
+    int completeMergedFindings(@Param("ids") List<Long> ids, @Param("status") String status);
+
     /** 统计指定类别及筛选条件下的配置数量。 */
     List<Entry> scopedConfigs(@Param("kind") String kind, @Param("typeId") long typeId);
     /** 在材料类型作用域内新增配置项。 */

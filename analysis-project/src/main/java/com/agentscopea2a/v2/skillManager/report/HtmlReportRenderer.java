@@ -461,6 +461,37 @@ public class HtmlReportRenderer {
                         ? "calc(var(--report-toc-width) + var(--report-toc-gap))" : "0px")
                 .replace("@@PADDING@@", includeToc || layout == Layout.LONG_TASK_NODE
                         ? "0px" : "var(--report-frame-padding)");
+        if (layout == Layout.LONG_TASK_SUMMARY) {
+            // 左右预留等宽空间，右侧文案不会把主标题挤偏。窄屏按正文实际宽度换行。
+            return css + """
+                    #report { container-type: inline-size; }
+                    #report .report-title-row {
+                        display: grid;
+                        grid-template-columns: 10em minmax(0, 1fr) 10em;
+                        align-items: center;
+                        margin: 16px 0 24px;
+                    }
+                    #report .report-title-row .report-outline-title {
+                        grid-column: 2;
+                        margin: 0;
+                        padding: 0;
+                        overflow-wrap: anywhere;
+                    }
+                    #report .report-title-row .report-metric-info {
+                        grid-column: 3;
+                        justify-self: end;
+                        color: #c00000;
+                        margin-right: 12px;
+                        text-decoration: none;
+                    }
+                    #report .report-title-row .report-metric-info:hover { text-decoration: underline; }
+                    @container (max-width: 48em) {
+                        #report .report-title-row { grid-template-columns: 1fr; gap: 6px; }
+                        #report .report-title-row .report-outline-title,
+                        #report .report-title-row .report-metric-info { grid-column: 1; }
+                    }
+                    """;
+        }
         if (layout == Layout.LONG_TASK_NODE) {
             // 节点已有的 #report 和 .report 归节点自己的样式，渲染器使用独立的正文标记。
             return css.replace("#report ", "#report-node-content ")
@@ -900,14 +931,23 @@ public class HtmlReportRenderer {
         try {
             StringBuilder body = new StringBuilder();
             List<ChartBlock> charts = new ArrayList<>();
-            for (ReportPart part : parts) {
+            String safeTitle = escapeHtml(title == null || title.isBlank() ? "长任务报告" : title);
+            // 大纲首项已包含业务日期；旧任务没有大纲标题时复用报告名称。
+            boolean hasTitle = !parts.isEmpty() && parts.get(0).title();
+            body.append("<header class=\"report-title-row\">")
+                    .append("<h1 class=\"report-outline-title\" data-report-outline-heading=\"true\">")
+                    .append(hasTitle ? escapeHtml(parts.get(0).content()) : safeTitle)
+                    .append("</h1>")
+                    .append("<a class=\"report-metric-info\" href=\"http://dcp-web.icbc/weboffice/l/srtyn6xOxXGp4\" ")
+                    .append("target=\"_blank\" rel=\"noopener noreferrer\">指标规则及联系人</a></header>");
+            for (ReportPart part : parts.subList(hasTitle ? 1 : 0, parts.size())) {
                 if (part.node()) {
                     appendFramePart(LongTaskReportRenderer.normalizeCompleteHtml(part.content()), body, Layout.LONG_TASK_NODE);
                 } else {
                     appendMarkdownPart(part.content(), body, charts);
                 }
             }
-            return assembleHtml(escapeHtml(title == null ? "长任务报告" : title), body.toString(), charts,
+            return assembleHtml(safeTitle, body.toString(), charts,
                     "", Layout.LONG_TASK_SUMMARY, false);
         } finally {
             fullscreenDisabled.set(previous);

@@ -407,7 +407,7 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   else if (handler !== undefined) query.set('handler', handler);
   const queryString = query.toString();
   const suffix = queryString ? `?${queryString}` : '';
-  return parse<{ current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
+  return parse<{ needsReview?: boolean; entries?: { id: string; explanation: string; judgement: string }[]; current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
     await fetch(`${base}/findings/${findingId}/feedback-history${suffix}`, { headers: headers(), signal }),
   );
 }
@@ -870,6 +870,7 @@ export interface PptImportTitleMatch {
 }
 /** 提交给后端的页面板块和联系人分派结果。 */
 export interface PptImportAssignment {
+  pageTitle?: string;
   page: number;
   section: string;
   owner: string | null;
@@ -1035,13 +1036,13 @@ export async function completePptFeedback(id: number, baseRevision: string) {
 
 /** 按事项提交已编辑的分栏，截图以各栏的顺序附在同一请求中。 */
 export async function saveFindingFeedback(id: number, drafts: {
-  handler: string; explanation: string | null; baseRevision: string; files: File[];
+  handler: string; explanation: string | null; baseRevision: string; entryId?: string; decision?: string; files: File[];
 }[], complete: boolean) {
   const url = `${base}/findings/${id}/feedback-save`;
   const submission = JSON.stringify({
     complete,
-    drafts: drafts.map(({ handler, explanation, baseRevision, files }) => ({
-      handler, explanation, baseRevision, attachmentCount: files.length,
+    drafts: drafts.map(({ handler, explanation, baseRevision, entryId, decision, files }) => ({
+      handler, explanation, baseRevision, entryId, decision, attachmentCount: files.length,
     })),
   });
   if (drafts.every(draft => draft.files.length === 0)) {
