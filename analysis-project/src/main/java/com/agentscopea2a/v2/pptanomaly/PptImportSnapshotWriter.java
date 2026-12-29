@@ -32,7 +32,7 @@ final class PptImportSnapshotWriter {
              Map<String, List<String>> sectionContacts, PptDepartmentRouting routing,
              Map<String, Map<String, List<String>>> versionBoardHandlers) {
         var slides = persistence.analysisSlides(versionId);
-        validateTitles(slides);
+        validateTitles(slides, chapterSectionMode);
         var findings = recognize(slides, confirmedHandlers, keywordHandlers,
                 ignoredPagesByDepartment, chapterSectionMode, sectionContacts, routing, versionBoardHandlers);
         persistence.deleteFindings(versionId);
@@ -42,17 +42,18 @@ final class PptImportSnapshotWriter {
         return sequence;
     }
 
-    /** 在应用跳过设置前检查所有原本参与核对的页面，防止重复标题通过改变扫描范围绕过校验。 */
+    /** 按本次核对结果排除跳过页，恢复参与识别的页面重新检查标题。 */
     static void validateReviewTitles(List<PptAnomalyMapper.PageAssignment> pages,
-                                     List<PptAnomalyService.ImportAssignment> assignments) {
+                                     List<PptAnomalyService.ImportAssignment> assignments, boolean chapterMode) {
         var submitted = new LinkedHashMap<Integer, PptAnomalyService.ImportAssignment>();
         for (var assignment : assignments) if (assignment != null) submitted.put(assignment.page(), assignment);
-        var titles = new LinkedHashMap<String, List<Integer>>();
+        var titles = new LinkedHashMap<ReviewTitle, List<Integer>>();
         for (var page : pages) {
             var assignment = submitted.get(page.page());
+            if (assignment == null ? page.skipped() : assignment.skip()) continue;
             boolean excluded = page.excluded() || "NO_SCAN".equals(page.mode())
                     || (page.skipped() && "目录".equals(page.title()));
-            if (excluded && (assignment == null || assignment.skip() || "NO_SCAN".equals(assignment.recognitionMode()))) continue;
+            if (excluded && (assignment == null || "NO_SCAN".equals(assignment.recognitionMode()))) continue;
             String title = page.title();
             if (assignment != null && assignment.recognitionMode() != null) {
                 title = assignment.pageTitle() == null ? assignment.title() : assignment.pageTitle();
@@ -60,15 +61,16 @@ final class PptImportSnapshotWriter {
             if (!excluded && !titleKey(page.title()).isEmpty() && titleKey(title).isEmpty()) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写第 " + page.page() + " 页的标题");
             }
-            addTitle(titles, title, page.page());
+            String section = assignment == null ? page.section() : assignment.section();
+            addTitle(titles, chapterMode ? section : null, title, page.page());
         }
         rejectDuplicates(titles);
     }
 
     /** 复核最终保存的页面，避免重新解析后产生新的重复标题。 */
-    static void validateTitles(List<PptAnomalyMapper.AnalysisSlide> slides) {
-        var pages = new LinkedHashMap<String, List<Integer>>();
-        for (var slide : slides) addTitle(pages, slide.title(), slide.pageNo());
+    static void validateTitles(List<PptAnomalyMapper.AnalysisSlide> slides, boolean chapterMode) {
+        var pages = new LinkedHashMap<ReviewTitle, List<Integer>>();
+        for (var slide : slides) addTitle(pages, chapterMode ? slide.section() : null, slide.title(), slide.pageNo());
         rejectDuplicates(pages);
     }
 
@@ -77,14 +79,17 @@ final class PptImportSnapshotWriter {
                 .replaceAll("^[\\s\\p{Z}\\uFEFF]+|[\\s\\p{Z}\\uFEFF]+$", "");
     }
 
-    private static void addTitle(Map<String, List<Integer>> pages, String title, int page) {
+    /** 章节模式使用核对后的板块区分同名页面，其余模式共享空板块。 */
+    private record ReviewTitle(String section, String title) {}
+
+    private static void addTitle(Map<ReviewTitle, List<Integer>> pages, String section, String title, int page) {
         String key = titleKey(title);
-        if (!key.isEmpty()) pages.computeIfAbsent(key, ignored -> new java.util.ArrayList<>()).add(page);
+        if (!key.isEmpty()) pages.computeIfAbsent(new ReviewTitle(section == null ? "" : section.strip(), key), ignored -> new java.util.ArrayList<>()).add(page);
     }
 
-    private static void rejectDuplicates(Map<String, List<Integer>> pages) {
+    private static void rejectDuplicates(Map<ReviewTitle, List<Integer>> pages) {
         var conflicts = pages.entrySet().stream().filter(e -> e.getValue().size() > 1)
-                .map(e -> "“" + e.getKey() + "”页码 " + e.getValue()).toList();
+                .map(e -> (e.getKey().section().isEmpty() ? "" : e.getKey().section() + " · ") + "“" + e.getKey().title() + "”页码 " + e.getValue()).toList();
         if (!conflicts.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                 "页面标题重复，请修改标题后再导入：" + String.join("；", conflicts));
     }

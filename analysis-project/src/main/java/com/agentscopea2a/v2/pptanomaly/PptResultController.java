@@ -41,13 +41,13 @@ public class PptResultController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         PptAnomalyController.requireProductDepartment(userId, people);
         var report = results.generate(batchId, versionId);
-        return wordResponse(report, writer, userId, "全部部门", results.wordDetails(report, null));
+        return wordResponse(report, writer, userId, "全部部门");
     }
 
     /** 构建带统一文件名和禁止缓存标头的 Word 下载响应。 */
     static ResponseEntity<byte[]> wordResponse(PptResultService.Report result, PptResultWordWriter writer, String userId,
-                                               String department, java.util.Map<Integer, java.util.List<PptDetailService.View>> details) {
-        byte[] bytes = writer.write(result, userId, true, details);
+                                               String department) {
+        byte[] bytes = writer.write(result, userId);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()

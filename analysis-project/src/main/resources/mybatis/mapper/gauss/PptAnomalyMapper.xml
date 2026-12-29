@@ -1028,10 +1028,16 @@
         SELECT status,detail_file_name AS name,detail_file_path AS path,COALESCE(detail_revision,0) AS revision
         FROM digital_qa_ppt_material_version WHERE id=#{id}
     </select>
-    <!-- 只在展示或导入覆盖时按版本主键读取正文。 -->
+    <!-- 展示、编辑或导入覆盖时按版本主键读取正文。 -->
     <select id="detailContent" resultType="string">
         SELECT detail_content FROM digital_qa_ppt_material_version WHERE id=#{id}
     </select>
+    <!-- 按版本主键和修订号更新在线明细，保留原表下载信息。 -->
+    <update id="updateDetailContent">
+        UPDATE digital_qa_ppt_material_version
+        SET detail_content=#{content}, detail_revision=detail_revision+1
+        WHERE id=#{id} AND status='ANALYZED' AND detail_revision=#{revision}
+    </update>
     <!-- 批次删除前收集所有版本的明细原件路径。 -->
     <select id="detailPaths" resultType="string">
         SELECT detail_file_path FROM digital_qa_ppt_material_version
@@ -1204,6 +1210,13 @@
         <if test="source != null">AND p.id=#{source}</if>
         ORDER BY s.page_no, p.id
     </select>
+    <!-- 两版同属一个批次，材料模式只按当前版本查询一次。非章节材料保留原有跨板块匹配。 -->
+    <sql id="carryChapterScope">
+        CASE WHEN (SELECT section_mode FROM digital_qa_ppt_keyword_config
+                   WHERE id=<include refid="versionTypeId"><property name="version" value="#{id}"/></include>)='CHAPTER'
+             THEN COALESCE(trim(s.assigned_section), '') ELSE '' END
+    </sql>
+
     <!-- 一次读取两版的匹配字段，不对同名事项做多对多关联，未命中页面用于定位手动新增事项。 -->
     <select id="carryRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
         SELECT s.version_id,s.id AS slide_id,s.page_no,
@@ -1214,7 +1227,8 @@
                     THEN TRUE ELSE FALSE END AS manual,
                f.status,f.assignment_revision AS revision,n.id AS feedback_id,n.handler_feedback,n.explanation,
                f.recognized_keywords AS keywords,f.anomaly_keyword AS keyword,f.content_fingerprint AS fingerprint,
-               n.judgement,n.user_id AS author,n.created_at AS feedback_time
+               n.judgement,n.user_id AS author,n.created_at AS feedback_time,
+               <include refid="carryChapterScope"/> AS chapter_scope
         FROM digital_qa_ppt_slide s
         LEFT JOIN digital_qa_ppt_finding f ON f.slide_id=s.id AND f.version_id=s.version_id
             AND f.status NOT IN ('DELETED','NOT_MATCHED')
@@ -1241,13 +1255,16 @@
         WHERE id=#{id}
     </update>
 
-    <!-- 发布时已锁定两版。按标题和部门双向消歧。 -->
+    <!-- 发布时已锁定两版。按章节范围、标题和部门双向消歧。 -->
     <sql id="inheritFindingPairs">
         WITH inherit_findings AS (
             SELECT f.id, f.version_id, f.status, f.assignment_revision,
+                   <include refid="carryChapterScope"/> AS chapter_scope,
                    <include refid="feedbackTitleKey"><property name="title" value="f.title"/></include> AS title_key,
                    <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
             FROM digital_qa_ppt_finding f
+            <!-- 使用页面核对板块，事项自身的部门路由可能改变其板块名。 -->
+            JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
             WHERE f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id IN (#{id},#{previous})
         ), inherit_candidates AS (
             SELECT f.id AS finding_id, p.id AS prior_id,
@@ -1255,7 +1272,7 @@
                    COUNT(*) OVER (PARTITION BY p.id) AS destination_count
             FROM inherit_findings f
             JOIN inherit_findings p ON p.version_id=#{previous} AND p.title_key=f.title_key
-                AND p.department_key=f.department_key
+                AND p.department_key=f.department_key AND p.chapter_scope=f.chapter_scope
             WHERE f.version_id=#{id} AND length(f.title_key) &gt; 0
         )
     </sql>

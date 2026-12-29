@@ -19,7 +19,10 @@ final class PptFeedbackMatcher {
     /** 人工事项没有自动关键词，先定位页面，再按部门检查是否已有新命中。 */
     record Match(CarryRow source, CarryRow target, boolean createManual) {}
     /** 自动事项只比较业务归属，关键词与人员顺序不影响结果。 */
-    private record Key(String title, String department, Set<String> handlers, Set<String> keywords) {}
+    private record Key(String chapter, String title, String department, Set<String> handlers, Set<String> keywords) {}
+
+    /** 人工事项按章节和完整标题定位，跨稿增删页不会影响匹配。 */
+    private record PageKey(String chapter, String title) {}
 
     /** 同一组来源只需合并一次，再复制到各目标。 */
     record Group(List<CarryRow> sources, List<CarryRow> targets) {}
@@ -49,7 +52,7 @@ final class PptFeedbackMatcher {
             Set<String> words = row.keywords() != null ? Set.copyOf(decode.apply(row.keywords()))
                     : row.keyword() == null || row.keyword().isBlank() ? Set.of() : Set.of(row.keyword());
             if (words.isEmpty()) continue;
-            var key = new Key(title, row.department(), Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())), words);
+            var key = new Key(row.chapterScope(), title, row.department(), Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())), words);
             var group = groups.computeIfAbsent(key, k -> new Group(new ArrayList<>(), new ArrayList<>()));
             (source ? group.sources() : group.targets()).add(row);
         }
@@ -64,7 +67,8 @@ final class PptFeedbackMatcher {
             if (text == null) continue;
             for (var entry : groups.entrySet()) {
                 var key = entry.getKey();
-                if (!entry.getValue().targets().isEmpty() && key.title().equals(groupTitle(row.titleKey()))
+                if (!entry.getValue().targets().isEmpty() && java.util.Objects.equals(key.chapter(), row.chapterScope())
+                        && key.title().equals(groupTitle(row.titleKey()))
                         && key.department().equals(row.department())
                         && key.handlers().equals(Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())))
                         && writer.matchesLegacyKeywords(text.title(), text.texts(), key.keywords(), row.fingerprint())) {
@@ -82,15 +86,16 @@ final class PptFeedbackMatcher {
                              Function<String, List<String>> decode) {
         var pages = rows.stream().collect(Collectors.groupingBy(CarryRow::slideId, LinkedHashMap::new, Collectors.toList()));
         var manualTitles = rows.stream().filter(r -> r.versionId() == previous && r.manual())
-                .map(CarryRow::titleKey).collect(Collectors.toSet());
-        var groups = new LinkedHashMap<String, List<CarryRow>>();
+                .map(row -> new PageKey(row.chapterScope(), row.titleKey())).collect(Collectors.toSet());
+        var groups = new LinkedHashMap<PageKey, List<CarryRow>>();
         for (var page : pages.values()) {
             var first = page.get(0);
             String title = first.titleKey();
             if (title == null || title.isBlank()) continue;
             // 同页可能有多个部门，人工事项按页消歧时每页只能计一次。
-            if (manualTitles.contains(title)) {
-                groups.computeIfAbsent(title, k -> new ArrayList<>()).add(first);
+            var key = new PageKey(first.chapterScope(), title);
+            if (manualTitles.contains(key)) {
+                groups.computeIfAbsent(key, k -> new ArrayList<>()).add(first);
             }
         }
         var matches = new ArrayList<Match>();

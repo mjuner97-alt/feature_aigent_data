@@ -47,8 +47,32 @@ class PptDetailService {
     /** 导入统计、问题样本和本次整版替换的影响。 */
     record Result(int sheets, List<String> skippedSheets, int total, int matched, int unmatched, List<Issue> issues,
                   Map<String, Integer> removed, String confirmation, boolean saved, String message) {}
-    /** 已通过事项及部门双重过滤的只读说明。 */
+    /** 已通过事项及部门双重过滤的说明。 */
     record View(String department, List<String> lines) {}
+
+    /** 用页面、部门和组内序号定位原行，原文用于检测打开编辑框后的并发修改。 */
+    record Edit(int page, String department, int index, String original, String text) {}
+
+    /** 仅更新仍关联有效事项的正文，保留 Excel 行号、原件和上传信息。 */
+    String edit(long id, Edit edit) throws IOException {
+        if (edit.text() == null || edit.text().isBlank() || edit.text().length() > 10000)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "明细不能为空且不能超过 10000 字");
+        var file = db.detailFile(id);
+        if (file == null || !"ANALYZED".equals(file.status())) throw conflict();
+        var groups = read(json, db.detailContent(id));
+        var group = groups.stream().filter(g -> g.page() == edit.page() && g.department().equals(edit.department()))
+                .findFirst().orElseThrow(PptDetailService::conflict);
+        if (edit.index() < 0 || edit.index() >= group.lines().size()) throw conflict();
+        var line = group.lines().get(edit.index());
+        if (!line.text().equals(edit.original()) || db.detailTargets(id).stream().noneMatch(t ->
+                t.page() == group.page() && group.title().equals(PptImportSnapshotWriter.titleKey(t.title()))
+                        && materials.readList(t.departments()).contains(group.department()))) throw conflict();
+        String text = edit.text().strip();
+        group.lines().set(edit.index(), new Line(line.row(), text));
+        // 与整版 Excel 替换共用修订号，避免读改写覆盖同时保存的其他行。
+        if (db.updateDetailContent(id, file.revision(), json.writeValueAsString(groups)) != 1) throw conflict();
+        return text;
+    }
 
     Original download(long id, String user) throws IOException {
         materials.requireVersionManager(id, user);
@@ -88,7 +112,7 @@ class PptDetailService {
         if (parsed.sheets() == parsed.skippedSheets().size()) {
             message = "未找到与当前材料类型配置部门匹配的有效工作表，未保存。请检查工作表名称和内容";
         } else if (parsed.matched() == 0 && (parsed.total() > 0 || revision == 0)) {
-            message = parsed.total() == 0 ? "无有效明细，未保存" : "全部未匹配，未保存，请检查版本、工作表和标题";
+            message = parsed.total() == 0 ? "无有效明细，未保存" : "全部未匹配，未保存，请检查版本、工作表及页码或标题";
         } else {
             if (revision > 0) {
                 // 按正文出现次数抵扣，重复行减少也应计入移除条数。

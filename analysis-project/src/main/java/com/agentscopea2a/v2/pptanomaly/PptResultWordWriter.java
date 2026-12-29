@@ -8,7 +8,6 @@ import org.jsoup.nodes.Element;
 import org.jsoup.nodes.Node;
 import org.jsoup.nodes.TextNode;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STMerge;
-import org.openxmlformats.schemas.wordprocessingml.x2006.main.STTabJc;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -50,12 +49,6 @@ public class PptResultWordWriter {
 
     /** 原件缺失时使用已保存的页标题和反馈内容生成邮件汇总。 */
     byte[] write(PptResultService.Report report, String userId, boolean includeOriginalPages) {
-        return write(report, userId, includeOriginalPages, Map.of());
-    }
-
-    /** 手动导出显式传入授权明细，邮件沿用空映射。 */
-    byte[] write(PptResultService.Report report, String userId, boolean includeOriginalPages,
-                 Map<Integer, List<PptDetailService.View>> details) {
         try (var document = new XWPFDocument(); var output = new ByteArrayOutputStream()) {
             document.createStyles();
             var section = document.getDocument().getBody().addNewSectPr();
@@ -89,7 +82,6 @@ public class PptResultWordWriter {
                         picture(document.createParagraph(), input.readAllBytes(), "P" + page.pageNo(), 470);
                     }
                 }
-                writeDetails(document, details.getOrDefault(page.pageNo(), List.of()));
                 if (!page.items().isEmpty()) {
                     heading(document, "补充说明：", 12).getRuns().get(0).setColor(FEEDBACK_BLUE);
                 }
@@ -108,39 +100,6 @@ public class PptResultWordWriter {
             return output.toByteArray();
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "生成 Word 失败，请检查原始 PPT 和反馈图片后重试", e);
-        }
-    }
-
-    /** 按授权分组的原始顺序连续输出明细，省略部门名，保留重复行和单元格内换行。 */
-    private void writeDetails(XWPFDocument document, List<PptDetailService.View> groups) {
-        int count = groups.stream().mapToInt(group -> group.lines().size()).sum();
-        if (count == 0) return;
-        var title = heading(document, "明细", 12);
-        // 使用段距代替空段落，避免分页时标题和首条明细分离。
-        title.setSpacingBefore(320);
-        title.getRuns().get(0).setColor("1E4782");
-        int indent = 240 + 140 * Integer.toString(count).length();
-        int index = 0;
-        for (var group : groups) {
-            for (String line : group.lines()) {
-                index++;
-                var paragraph = document.createParagraph();
-                paragraph.setSpacingBetween(1.35);
-                paragraph.setSpacingAfter(index == count ? 240 : 80);
-                if (count > 1) {
-                    // 制表位和悬挂缩进共用正文起点，使手动换行和自动折行都避开序号。
-                    paragraph.setIndentationLeft(indent);
-                    paragraph.setIndentationHanging(indent);
-                    var tab = paragraph.getCTP().getPPr().addNewTabs().addNewTab();
-                    tab.setVal(STTabJc.LEFT);
-                    tab.setPos(BigInteger.valueOf(indent));
-                    var number = text(paragraph, index + ".");
-                    number.setBold(true);
-                    number.setColor("2856B8");
-                    number.addTab();
-                }
-                text(paragraph, line).setColor("263954");
-            }
         }
     }
 

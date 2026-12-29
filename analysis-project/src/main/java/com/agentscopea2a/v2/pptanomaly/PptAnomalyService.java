@@ -2314,7 +2314,7 @@ public class PptAnomalyService {
         if (!chapterMode && !noBoardMode) persistence.snapshotSections(versionId);
         var pending = new java.util.LinkedHashMap<Integer, PptAnomalyMapper.PageAssignment>();
         var pages = persistence.pageAssignments(versionId);
-        if (configuredImport) PptImportSnapshotWriter.validateReviewTitles(pages, assignments);
+        if (configuredImport) PptImportSnapshotWriter.validateReviewTitles(pages, assignments, chapterMode);
         if (configuredImport && pages.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PPT 没有页面");
         }

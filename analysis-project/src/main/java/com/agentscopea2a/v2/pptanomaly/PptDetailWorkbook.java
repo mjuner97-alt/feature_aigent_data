@@ -11,9 +11,14 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** 将工作簿中的说明关联到当前版本已分派的页面，不创建或修改事项。 */
 final class PptDetailWorkbook {
+    // 只取括号前的原始页码，避免将章节编号或“6-8”这样的页码范围误当成单页。
+    private static final Pattern PAGE_NUMBER = Pattern.compile(
+            "[Pp]?\\h*([0-9]+)(?:\\h*(?:（[^（）()]*）|\\([^（）()]*\\)))?");
+
     /** 当前有效事项的匹配字段。 */
     record Target(int page, String title, List<String> departments) {}
     /** 同页同部门的展示键。 */
@@ -28,6 +33,8 @@ final class PptDetailWorkbook {
     record Parsed(int sheets, List<String> skippedSheets, int total, int matched, List<Issue> issues, Collection<Group> groups) {}
 
     private final Map<String, Map<Integer, Set<String>>> pages = new HashMap<>();
+    // 按原始页码直接定位有效事项，跳过页不重新编号。
+    private final Map<Integer, Set<String>> pageTitles = new HashMap<>();
     private final List<String> configured;
     private final Map<Key, Group> groups = new LinkedHashMap<>();
     private final List<Issue> issues = new ArrayList<>();
@@ -40,7 +47,9 @@ final class PptDetailWorkbook {
         // 只取公式缓存值，避免触发计算和外部引用。
         formatter.setUseCachedValuesForFormulaCells(true);
         for (var target : targets) {
-            pages.computeIfAbsent(PptImportSnapshotWriter.titleKey(target.title()), k -> new HashMap<>())
+            String title = PptImportSnapshotWriter.titleKey(target.title());
+            pageTitles.computeIfAbsent(target.page(), k -> new LinkedHashSet<>()).add(title);
+            pages.computeIfAbsent(title, k -> new HashMap<>())
                     .computeIfAbsent(target.page(), k -> new HashSet<>()).addAll(target.departments());
         }
     }
@@ -110,16 +119,21 @@ final class PptDetailWorkbook {
     /** 返回是否找到有效模板。允许表头前有说明行，合并标题仅在实际合并范围内生效。 */
     private boolean readSheet(Sheet sheet, String department) {
         String name = sheet.getSheetName();
-        int title = -1, note = -1;
+        int title = -1, page = -1, note = -1;
         boolean nonempty = false;
-        var merges = new TreeMap<Integer, Integer>();
+        var titles = new TreeMap<Integer, Integer>();
+        var numbers = new TreeMap<Integer, Integer>();
         for (Row row : sheet) {
             if (++rows > 20000 || (cells += row.getPhysicalNumberOfCells()) > 400000)
                 throw invalid("工作簿超过 2 万行或 40 万个单元格");
-            if (title < 0) {
+            if (note < 0) {
                 for (Cell cell : row) {
                     String label = value(cell);
                     nonempty |= !label.isEmpty();
+                    if ("页码".equals(label) || "PPT页码".equalsIgnoreCase(label.replace(" ", ""))) {
+                        if (page >= 0) throw invalid(name + " 重复表头：页码");
+                        page = cell.getColumnIndex();
+                    }
                     if ("标题".equals(label)) {
                         if (title >= 0) throw invalid(name + " 重复表头：标题");
                         title = cell.getColumnIndex();
@@ -129,48 +143,75 @@ final class PptDetailWorkbook {
                         note = cell.getColumnIndex();
                     }
                 }
-                if (title < 0 && note < 0) continue;
-                if (title < 0 || note < 0) throw invalid(name + " 缺少表头：" + (title < 0 ? "标题" : "补充说明"));
+                if (title < 0 && page < 0 && note < 0) continue;
+                if (note < 0 || (title < 0 && page < 0))
+                    throw invalid(name + " 缺少表头：" + (note < 0 ? "补充说明" : "页码或标题"));
                 for (var region : sheet.getMergedRegions()) {
-                    if (region.getFirstColumn() == title && region.getFirstRow() > row.getRowNum())
-                        merges.put(region.getFirstRow(), region.getLastRow());
+                    if (region.getFirstRow() <= row.getRowNum()) continue;
+                    if (region.getFirstColumn() == title) titles.put(region.getFirstRow(), region.getLastRow());
+                    if (region.getFirstColumn() == page) numbers.put(region.getFirstRow(), region.getLastRow());
                 }
                 continue;
             }
             String text = value(row.getCell(note));
             if (text.isEmpty()) continue;
             int index = row.getRowNum();
-            var range = merges.floorEntry(index);
-            Row source = range != null && range.getValue() >= index ? sheet.getRow(range.getKey()) : row;
-            String raw = source == null ? "" : value(source.getCell(title));
-            if (text.length() > 10000 || raw.length() > 1024 || (chars += text.length() + raw.length()) > 2000000)
-                throw invalid(name + " 第 " + (index + 1) + " 行超限（说明 1 万字、标题 1024 字、总计 200 万字）");
-            match(name, department, index + 1, raw, text);
+            String raw = mergedValue(row, title, titles);
+            String number = mergedValue(row, page, numbers);
+            if (text.length() > 10000 || raw.length() > 1024 || number.length() > 1024
+                    || (chars += text.length() + raw.length() + number.length()) > 2000000)
+                throw invalid(name + " 第 " + (index + 1) + " 行超限（说明 1 万字、页码和标题各 1024 字、总计 200 万字）");
+            match(name, department, index + 1, number, raw, text);
         }
-        if (nonempty && title < 0) throw invalid(name + " 缺少表头：标题、补充说明");
-        return title >= 0;
+        if (nonempty && note < 0) throw invalid(name + " 缺少表头：页码或标题、补充说明");
+        return note >= 0;
     }
 
-    /** 先核对标题唯一性，再限定部门，避免历史重名页面误挂。 */
-    private void match(String sheet, String department, int row, String title, String text) {
+    /** 分别读取页码和标题的合并区域，普通空白行不沿用上行的定位信息。 */
+    private String mergedValue(Row row, int column, TreeMap<Integer, Integer> ranges) {
+        if (column < 0) return "";
+        var range = ranges.floorEntry(row.getRowNum());
+        Row source = range != null && range.getValue() >= row.getRowNum()
+                ? row.getSheet().getRow(range.getKey()) : row;
+        return source == null ? "" : value(source.getCell(column));
+    }
+
+    /** 显式页码无效时禁止回退到同名页，未填页码的旧表仍须标题唯一。 */
+    private void match(String sheet, String department, int row, String number, String title, String text) {
         total++;
         String key = PptImportSnapshotWriter.titleKey(title);
-        var candidates = pages.get(key);
-        String reason;
-        if (key.isEmpty()) reason = "标题缺失";
-        else if (candidates == null) reason = "标题不存在";
-        else if (candidates.size() > 1) reason = "标题歧义";
-        else {
-            var page = candidates.entrySet().iterator().next();
-            if (page.getValue().contains(department)) {
-                matched++;
-                groups.computeIfAbsent(new Key(page.getKey(), department),
-                        k -> new Group(k.page(), key, department, new ArrayList<>())).lines().add(new Line(row, text));
-                return;
+        String reason = null;
+        int page = 0;
+        if (!number.isEmpty()) {
+            try {
+                var match = PAGE_NUMBER.matcher(number);
+                if (match.matches()) page = Integer.parseInt(match.group(1));
+            } catch (NumberFormatException ignored) {
+                // 非数字和溢出均按行报告，不影响其他有效说明。
             }
-            reason = "该部门未分配此页";
+            var titles = pageTitles.get(page);
+            if (page <= 0) reason = "页码应为正整数";
+            else if (titles == null) reason = "该页无有效事项";
+            else if (!key.isEmpty() && !titles.contains(key)) reason = "页码与标题不一致";
+            else if (titles.size() > 1) reason = "该页有多个事项标题，请核对";
+            else key = titles.iterator().next();
+        } else {
+            var candidates = pages.get(key);
+            if (key.isEmpty()) reason = "请填写页码或标题";
+            else if (candidates == null) reason = "标题不存在";
+            else if (candidates.size() > 1) reason = "标题重复，请填写页码";
+            else page = candidates.keySet().iterator().next();
         }
-        if (issues.size() < 200) issues.add(new Issue(sheet, row, title, reason));
+        if (reason == null && !pages.get(key).get(page).contains(department)) reason = "该部门未分配此页";
+        if (reason == null) {
+            matched++;
+            String resolvedTitle = key;
+            groups.computeIfAbsent(new Key(page, department),
+                    k -> new Group(k.page(), resolvedTitle, department, new ArrayList<>())).lines().add(new Line(row, text));
+        } else if (issues.size() < 200) {
+            String location = number.isEmpty() ? title : number + (title.isEmpty() ? "" : " / " + title);
+            issues.add(new Issue(sheet, row, location, reason));
+        }
     }
 
     private String value(Cell cell) {

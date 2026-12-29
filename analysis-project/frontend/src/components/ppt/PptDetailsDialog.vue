@@ -1,12 +1,14 @@
 <script setup lang="ts">
 /** 单次操作绑定一个已保存版本，允许独立重试、预检覆盖和查看逐行问题。 */
-import { onMounted, ref } from 'vue';
+import { ref } from 'vue';
+import { ElMessage } from 'element-plus';
 import { importPptDetails, PptApiError } from '../../api/pptAnomaly';
 import type { PptVersion } from '../../types/pptAnomaly';
 
 const props = defineProps<{ version: PptVersion; batch: string; file?: File }>();
 const emit = defineEmits<{ close: []; refresh: [batchId: number] }>();
 const selected = ref(props.file);
+const visible = ref(!props.file);
 const result = ref<Awaited<ReturnType<typeof importPptDetails>>>();
 const busy = ref(false);
 const stale = ref(false);
@@ -52,12 +54,26 @@ async function submit() {
     busy.value = false;
   }
 }
-onMounted(() => { if (props.file) void submit(); });
+
+/** 在材料提交遮罩下导入随附文件，完成后仅在需要核对或重试时打开窗口。 */
+async function importAttachedFile() {
+  if (!props.file || visible.value || busy.value) return;
+  await submit();
+  const report = result.value;
+  // 已保存的文件也可能有跳过的工作表，保留这些结果供用户核对。
+  if (report?.saved && !report.unmatched && !report.skippedSheets.length && !report.issues.length) {
+    ElMessage.success(`材料上传成功，已导入 ${report.matched} 行明细`);
+    emit('close');
+    return;
+  }
+  visible.value = true;
+}
+defineExpose({ importAttachedFile });
 </script>
 
 <template>
-  <el-dialog :model-value="true" append-to-body align-center width="min(680px, 95vw)"
-    :title="version.detailRevision ? '替换明细 Excel' : '上传明细 Excel'" :show-close="!busy"
+  <el-dialog :model-value="visible" append-to-body align-center width="min(680px, 95vw)"
+    :title="result?.saved ? '明细导入结果' : version.detailRevision ? '替换明细 Excel' : '上传明细 Excel'" :show-close="!busy"
     :close-on-click-modal="false" :close-on-press-escape="!busy" @close="emit('close')">
     <div class="details-import">
       <strong>{{ batch }} · V{{ version.versionNo }} · {{ version.fileName }}（版本 ID {{ version.id }}）</strong>
@@ -67,7 +83,8 @@ onMounted(() => { if (props.file) void submit(); });
         <el-alert type="warning" :closable="false" title="本次将替换该版本全部部门的明细，新文件未包含的部门和标题将不再显示明细。" />
       </template>
       <template v-if="!result?.saved && !stale">
-        <span>工作表名须包含当前材料类型配置的完整部门名，例如“杭州开发一部1228”。每张表只写一个部门，需有「标题」「补充说明」两列。Excel 最大 10 MB。</span>
+        <span>工作表名须包含当前材料类型配置的完整部门名，例如“杭州开发一部1228”。每张表只写一个部门，填写「页码」「补充说明」。同页多行按顺序合并展示。Excel 最大 10 MB。</span>
+        <span>请按当前版本的 PPT 原始页码填写（从 1 开始，含跳过页）。调整页面后请更新页码并重新上传。未填页码时仅匹配唯一标题。</span>
         <input type="file" accept=".xlsx,.xls" aria-label="选择明细 Excel" :disabled="busy" @change="choose" />
       </template>
       <span v-if="selected">新文件　{{ selected.name }}</span>
@@ -90,8 +107,8 @@ onMounted(() => { if (props.file) void submit(); });
           <el-table :data="result.issues.slice((page - 1) * 10, page * 10)" max-height="260" size="small">
             <el-table-column prop="sheet" label="工作表" />
             <el-table-column prop="row" label="行号" width="65" />
-            <el-table-column prop="title" label="标题" show-overflow-tooltip />
-            <el-table-column prop="reason" label="原因" width="145" />
+            <el-table-column prop="title" label="页码 / 标题" show-overflow-tooltip />
+            <el-table-column prop="reason" label="原因" width="190" />
           </el-table>
           <el-pagination v-model:current-page="page" hide-on-single-page layout="prev, pager, next" :total="result.issues.length" :page-size="10" />
         </template>

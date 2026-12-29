@@ -6,7 +6,7 @@ import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { Clock, InfoFilled, Message } from '@element-plus/icons-vue';
-import { deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
+import { editPptDetail, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
   searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFindingFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
@@ -295,7 +295,7 @@ const visibleDetails = computed(() => {
       const key = item.pageNo + '/' + group.department;
       if (seen.has(key)) return [];
       seen.add(key);
-      return group.lines;
+      return group.lines.map((text, index) => ({ text, index, department: group.department, page: item.pageNo }));
     }),
   ]));
 });
@@ -664,7 +664,37 @@ function openNotificationHistory() {
     ...(linkedDepartment.value ? { department: linkedDepartment.value } : {}),
   } } });
 }
-// 其他标签页导入后只更新只读内容，避免覆盖正在填写的反馈草稿。
+const detailEdit = ref<{ page: number; department: string; index: number; original: string; text: string }>();
+const detailSaving = ref(false);
+watch(versionId, () => { detailEdit.value = undefined; });
+
+/** 保存后同步同页其他事项共享的明细，不重载正在编辑的反馈表单。 */
+async function saveDetail() {
+  const edit = detailEdit.value;
+  const current = directory.value;
+  const version = versionId.value;
+  if (!edit || !current?.canEditDetails || readOnly.value || detailSaving.value) return;
+  detailSaving.value = true;
+  try {
+    const saved = await editPptDetail(version, edit);
+    detailChannel?.postMessage(version);
+    if (version !== versionId.value) return;
+    ++detailRequest;
+    for (const item of departmentFindings.value) {
+      if (item.pageNo !== edit.page) continue;
+      const group = directory.value?.details[item.id]?.find(g => g.department === edit.department);
+      if (group?.lines[edit.index] === edit.original) group.lines[edit.index] = saved.text;
+    }
+    detailEdit.value = undefined;
+    ElMessage.success('明细已保存');
+  } catch (cause) {
+    ElMessage.error(cause instanceof PptApiError ? cause.message : '明细保存失败，请稍后重试');
+  } finally {
+    detailSaving.value = false;
+  }
+}
+
+// 其他标签页导入或编辑后只更新明细，避免覆盖正在填写的反馈草稿。
 const detailChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ppt-details') : undefined;
 let detailRequest = 0;
 detailChannel?.addEventListener('message', async event => {
@@ -673,7 +703,10 @@ detailChannel?.addEventListener('message', async event => {
   const request = ++detailRequest;
   try {
     const result = await feedbackDirectory(versionId.value, recordOwner.value, linkedDepartment.value, false);
-    if (request === detailRequest && current === directory.value) current.details = result.details;
+    if (request === detailRequest && current === directory.value) {
+      current.details = result.details;
+      current.canEditDetails = result.canEditDetails;
+    }
   } catch {
     ElMessage.warning('明细刷新失败，请稍后重新打开详情。');
   }
@@ -776,11 +809,13 @@ onMounted(async () => {
               :request-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo, notificationDepartment) : undefined" />
           </div>
           <section v-if="visibleDetails[item.id]?.length" class="slide-details">
-            <h4>明细</h4>
+            <h4>明细 <small>仅供分析时查看，不随 Word 导出</small></h4>
             <ol>
               <li v-for="(line, index) in visibleDetails[item.id]" :key="index">
                 <span v-if="visibleDetails[item.id].length > 1" class="detail-number" aria-hidden="true">{{ index + 1 }}</span>
-                <p>{{ line }}</p>
+                <p>{{ line.text }}</p>
+                <el-button v-if="directory?.canEditDetails && !readOnly" link type="primary"
+                  @click="detailEdit = { ...line, original: line.text }">编辑</el-button>
               </li>
             </ol>
           </section>
@@ -832,6 +867,20 @@ onMounted(async () => {
       :title-handler-material-type="directory?.titleHandlerMaterialType"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
       @close="assignmentDialog = undefined" @saved="assignmentSaved" @reload="refreshAssignment" />
+    <el-dialog :model-value="!!detailEdit" title="编辑明细" width="min(560px, 94vw)" append-to-body
+      :close-on-click-modal="false" :show-close="!detailSaving" :close-on-press-escape="!detailSaving"
+      @close="detailEdit = undefined">
+      <template v-if="detailEdit">
+        <p>第 {{ detailEdit.page }} 页 · {{ detailEdit.department }}　保存后仅更新页面明细，Excel 原件保持不变。</p>
+        <el-input v-model="detailEdit.text" aria-label="明细内容" type="textarea" :rows="6"
+          :disabled="detailSaving" maxlength="10000" show-word-limit />
+      </template>
+      <template #footer>
+        <el-button :disabled="detailSaving" @click="detailEdit = undefined">取消</el-button>
+        <el-button type="primary" :loading="detailSaving" :disabled="!detailEdit?.text.trim() || readOnly || !directory?.canEditDetails"
+          @click="saveDetail">保存</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="notifyDepartmentOpen" title="选择通知部门" width="min(420px, 94vw)" append-to-body
       :show-close="!notifyLoading" :close-on-click-modal="false" :close-on-press-escape="!notifyLoading">
       <el-select v-model="notifyDepartment" filterable placeholder="请选择部门" aria-label="通知部门"
@@ -997,6 +1046,8 @@ onMounted(async () => {
   color: #263954;
 }
 .slide-details h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 15px; line-height: 22px; }
+.slide-details h4 small { color: var(--el-text-color-secondary); font-size: 13px; font-weight: normal; }
+.slide-details li p { flex: 1; min-width: 0; }
 .slide-details h4::before { content: ''; width: 3px; height: 14px; border-radius: 2px; background: #2856cb; }
 .slide-details ol { margin: 0; padding: 0; list-style: none; }
 .slide-details li { display: flex; align-items: flex-start; gap: 10px; }

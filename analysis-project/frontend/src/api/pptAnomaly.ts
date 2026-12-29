@@ -340,6 +340,15 @@ export async function versionFindings(versionId: number, recordOwner?: string) {
   const query = recordOwner ? `?${new URLSearchParams({ recordOwner })}` : '';
   return parse<PptFinding[]>(await fetch(`${base}/versions/${versionId}/findings${query}`, { headers: headers() }));
 }
+/** 按版本、页码、部门与组内位置保存一条明细，返回实际保存的正文，原文变更时返回冲突。 */
+export async function editPptDetail(versionId: number, line: {
+  page: number; department: string; index: number; original: string; text: string;
+}) {
+  return parse<{ text: string }>(await fetch(`${base}/versions/${versionId}/details/line`, {
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(line),
+  }));
+}
+
 /** 读取本人事项、部门事项和联系人组成的反馈目录。 */
 export async function feedbackDirectory(versionId: number, recordOwner?: string, department?: string, includeOriginalTitles = true) {
   const query = new URLSearchParams();
@@ -348,6 +357,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
   if (!includeOriginalTitles) query.set('includeOriginalTitles', 'false');
   return parse<{
     fileName: string; materialMailLabel: string; archived: boolean; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
+    canEditDetails: boolean;
     details: Partial<Record<number, { department: string; lines: string[] }[]>>;
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;

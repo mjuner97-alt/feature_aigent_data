@@ -23,6 +23,8 @@ public interface PptAnomalyMapper {
     DetailFile detailFile(@Param("id") long id);
     /** 按版本 ID 读取一次明细 JSON，未导入时返回 null。 */
     String detailContent(@Param("id") long id);
+    /** 按版本 ID 和预期修订号保存编辑后的明细 JSON，返回更新行数，零表示状态或修订号已变化。 */
+    int updateDetailContent(@Param("id") long id, @Param("revision") long revision, @Param("content") String content);
     /** 按批次 ID 返回删除提交后需清理的明细相对路径。 */
     List<String> detailPaths(@Param("batch") long batch);
     /** 更新指定版本的原名、相对路径、正文和操作人，预期修订号或状态不符时返回零。 */
@@ -840,12 +842,12 @@ public interface PptAnomalyMapper {
     Long previous(@Param("id") long id);
     /** 读取当前版本之前最近一次已完成识别的版本。 */
     Long previousAnalyzed(@Param("id") long id);
-    /** 跨版本匹配快照。没有识别事项的页面也参与人工事项定位。 */
+    /** 跨版本匹配快照。章节材料按核对板块隔离，同名页不跨章节继承。无事项页也参与人工事项定位。 */
     record CarryRow(long versionId, long slideId, int pageNo, String titleKey, Long findingId,
                     String department, boolean manual, String status,
                     Integer revision, Long feedbackId, String handlerFeedback, String explanation,
                     String keywords, String keyword, String fingerprint, String judgement,
-                    String author, java.time.LocalDateTime feedbackTime) {}
+                    String author, java.time.LocalDateTime feedbackTime, String chapterScope) {}
     /**
      * 读取发布时已锁定的两版页面和事项，包含未反馈的候选以防误判唯一性。
      * @param id 待发布版本 ID

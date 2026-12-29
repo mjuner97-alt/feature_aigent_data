@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 例会材料管理页，提供批次、上传确认、全局默认配置维护和原件下载。 */
 
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ArrowDown, Document, Download, InfoFilled, Plus, Refresh, Search, Switch, Upload, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
@@ -51,6 +51,7 @@ const query = ref('');
 const dialog = ref(false);
 const detailInput = ref<HTMLInputElement>();
 const detailFile = ref<File>();
+const detailsDialog = ref<InstanceType<typeof PptDetailsDialog>>();
 const detailTarget = ref<{ version: PptVersion; batch: string; file?: File }>();
 
 
@@ -618,17 +619,19 @@ function editPageTitle(row: ReviewRow, value: string) {
 }
 
 const duplicateTitles = computed(() => {
-  const groups = new Map<string, number[]>();
+  const groups = new Map<string, { title: string; pages: number[] }>();
   for (const row of reviewRows.value) {
-    // 核对时手动跳过或切换成不扫描都不能解除标题冲突。
-    if (row.initiallyExcluded && (row.skip || reviewRecognitionMode(row) === 'NO_SCAN')) continue;
+    if (row.skip || (row.initiallyExcluded && reviewRecognitionMode(row) === 'NO_SCAN')) continue;
     const title = pageTitle(row).trim().replace(/（/g, '(').replace(/）/g, ')');
     if (!title) continue;
-    if (!groups.has(title)) groups.set(title, []);
-    groups.get(title)!.push(row.page);
+    // 章节模式按核对后的板块查重，避免修改归属后仍使用原章节。
+    const section = chapterMode.value ? row.section.trim() : '';
+    const key = JSON.stringify([section, title]);
+    const group = groups.get(key) ?? { title: section ? section + ' · ' + title : title, pages: [] as number[] };
+    group.pages.push(row.page);
+    groups.set(key, group);
   }
-  return [...groups].filter(([, pages]) => pages.length > 1)
-    .map(([title, pages]) => ({ title, pages }));
+  return [...groups.values()].filter(group => group.pages.length > 1);
 });
 const duplicatePages = computed(() => new Set(duplicateTitles.value.flatMap(group => group.pages)));
 const conflictsCollapsed = ref(false);
@@ -978,7 +981,14 @@ async function confirmReview() {
     }
     query.value = '';
     dialog.value = false;
-    await refresh();
+    // 沿用材料提交遮罩，列表刷新与明细导入并行，避免出现第二次选文件的弹窗。
+    if (detailTarget.value?.file) {
+      recognitionMask.setText('材料已保存，正在导入明细…');
+      await nextTick();
+      await Promise.all([refresh(), detailsDialog.value?.importAttachedFile()]);
+    } else {
+      await refresh();
+    }
   } catch (cause) {
     if (cause instanceof TypeError || cause instanceof SyntaxError) {
       dialog.value = false;
@@ -1234,7 +1244,7 @@ onMounted(async () => {
     </el-drawer>
     <PptReRecognitionDialog v-if="reRecognition" :key="reRecognition.versionId" v-bind="reRecognition"
       @applied="refresh" @close="reRecognition = undefined" />
-    <PptDetailsDialog v-if="detailTarget" :key="detailTarget.version.id" v-bind="detailTarget" @close="detailTarget = undefined"
+    <PptDetailsDialog v-if="detailTarget" ref="detailsDialog" :key="detailTarget.version.id" v-bind="detailTarget" @close="detailTarget = undefined"
       @refresh="loadHistory" />
     <PptPreviewPdfDialog v-if="pdfVersion" :key="pdfVersion.id" :version="pdfVersion" @close="pdfVersion = undefined" />
     <PptVersionAssignmentsDialog v-if="assignmentVersion" :key="assignmentVersion.id"
@@ -1333,7 +1343,8 @@ onMounted(async () => {
               <span class="file-picker-name">{{ detailFile?.name || '未选择文件' }}</span>
               <el-button v-if="detailFile" link type="danger" :disabled="busy" @click="detailFile = undefined">移除</el-button>
             </div>
-            <div class="file-hint">支持 .xlsx、.xls，最大 10 MB。工作表以部门命名，包含「标题」「补充说明」两列。</div>
+            <div class="file-hint">支持 .xlsx、.xls，最大 10 MB。工作表以部门命名，填写「页码」「补充说明」。按 PPT 原始页码填写（从 1 开始，含跳过页），同页多行按顺序合并展示。旧表可用唯一标题匹配。</div>
+            <div v-if="mode === 'existing'" class="file-hint">新版本不继承旧明细。增删或调整 PPT 页面后，请更新 Excel 页码并重新上传。</div>
           </div>
         </el-form-item>
         <el-form-item label="预览 PDF（可选）">
@@ -1368,7 +1379,7 @@ onMounted(async () => {
             <el-icon aria-hidden="true"><WarningFilled /></el-icon>
             <div>
               <strong role="status">发现 {{ duplicateTitles.length }} 组重复标题，涉及 {{ duplicatePages.size }} 页</strong>
-              <p>点击页码修改标题，确保每页标题唯一后再导入。</p>
+              <p>{{ chapterMode ? '同一章节内标题不能重复。' : '' }}点击页码修改标题，或跳过无需导入的页面。</p>
             </div>
             <button type="button" aria-controls="ppt-conflict-list" :aria-expanded="!conflictsCollapsed"
               @click="conflictsCollapsed = !conflictsCollapsed">
@@ -1376,7 +1387,7 @@ onMounted(async () => {
             </button>
           </div>
           <ul v-show="!conflictsCollapsed" id="ppt-conflict-list" class="conflict-list">
-            <li v-for="group in duplicateTitles" :key="group.title">
+            <li v-for="group in duplicateTitles" :key="group.pages[0]">
               <span>{{ group.title }}</span>
               <div>
                 <button v-for="page in group.pages" :key="page" type="button" :disabled="busy"
@@ -1575,8 +1586,8 @@ onMounted(async () => {
                 </div>
               </div>
               <footer class="review-detail-footer">
-                <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">请先修改重复标题</span>
-                <el-checkbox v-else :model-value="selectedReviewRow.skip" :disabled="busy"
+                <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">标题重复，请修改或跳过本页</span>
+                <el-checkbox :model-value="selectedReviewRow.skip" :disabled="busy"
                   @update:model-value="setReviewSkip(selectedReviewRow, $event === true)">跳过本页</el-checkbox>
                 <div class="review-navigation">
                   <el-button size="small" :disabled="!previousReviewRow"

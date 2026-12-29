@@ -163,18 +163,6 @@ public class PptResultService {
         return result;
     }
 
-    /** 仅手动导出调用，按报告内的有效事项合并同页部门。 */
-    Map<Integer, List<PptDetailService.View>> wordDetails(Report report, Set<String> allowed) {
-        var index = PptDetailService.index(mapper, persistence.detailContent(report.versionId()));
-        var result = new HashMap<Integer, List<PptDetailService.View>>();
-        for (var page : report.pages()) {
-            var departments = page.items().stream().flatMap(item -> item.departments().stream()).toList();
-            var groups = PptDetailService.visible(index, page.pageNo(), page.title(), departments, allowed);
-            if (!groups.isEmpty()) result.put(page.pageNo(), groups);
-        }
-        return result;
-    }
-
     /** 保留原反馈顺序，仅为当前经办人的空栏补上个人反馈状态。 */
     private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
                                            Map<String, Handler> people, boolean currentHandlersOnly,
