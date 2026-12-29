@@ -1414,9 +1414,6 @@ public class PptAnomalyService {
 
     /** 先恢复有效的人工分派，再以新稿最终名单校验反馈，避免用旧稿名单覆盖新命中。 */
     void inheritPreviousVersion(long versionId, long previous) {
-        handlerInheritance.carry(versionId, previous);
-        // 名单按原有分派规则确定，排序独立继承，避免覆盖新稿新增或移除的人员。
-        persistence.carryHandlerOrder(versionId, previous);
         var rows = persistence.carryRows(versionId, previous);
         if (rows.isEmpty()) return;
         var handlers = new HashMap<Long, List<String>>();
@@ -1428,8 +1425,10 @@ public class PptAnomalyService {
         var matches = PptFeedbackMatcher.manual(persistence, previous, rows, this::readList);
         var occupied = matches.stream().filter(match -> !match.createManual()).map(match -> match.target().findingId())
                 .collect(java.util.stream.Collectors.toSet());
-        var groups = PptFeedbackMatcher.automatic(persistence, previous, rows, handlers, this::readList,
-                occupied, new PptImportSnapshotWriter(persistence, mapper));
+        var candidates = PptFeedbackMatcher.candidates(persistence, previous, rows, this::readList,
+                occupied, new PptImportSnapshotWriter(persistence, mapper), null);
+        handlerInheritance.carry(versionId, previous, candidates, handlers);
+        var groups = PptFeedbackMatcher.forHandlers(candidates, handlers);
         // 整项待反馈时，仍需继承已提交的个人完成标记，包括只点保存但未填写正文的经办人。
         var pending = rows.stream().filter(row -> row.versionId() == previous)
                 .filter(row -> "PENDING_FEEDBACK".equals(row.status()))
@@ -1467,11 +1466,14 @@ public class PptAnomalyService {
         Long previous = persistence.previousAnalyzed(versionId);
         if (previous == null || !"ANALYZED".equals(persistence.lockVersion(previous))) return;
         var rows = persistence.refillRows(versionId, previous, id, department);
-        var target = rows.stream().filter(row -> row.versionId() == versionId).findFirst().orElse(null);
+        // 其他页只提供分页标记，目标必须按事项 ID 定位，不能取新稿首行。
+        var target = rows.stream().filter(row -> row.versionId() == versionId && Objects.equals(row.findingId(), id))
+                .findFirst().orElse(null);
         if (target == null || target.manual() || !department.equals(target.department())) return;
-        var ids = rows.stream().filter(row -> row.versionId() == previous && !row.manual()
-                && Objects.equals(row.chapterScope(), target.chapterScope())
-                && PptFeedbackMatcher.groupTitle(row.titleKey()).equals(PptFeedbackMatcher.groupTitle(target.titleKey())))
+        // 先用与发布相同的标题及分页规则筛选，再批量读取匹配来源的经办人。
+        var candidates = PptFeedbackMatcher.candidates(persistence, previous, rows, this::readList,
+                Set.of(), new PptImportSnapshotWriter(persistence, mapper), id);
+        var ids = candidates.stream().flatMap(group -> group.sources().stream())
                 .map(PptAnomalyMapper.CarryRow::findingId).collect(java.util.stream.Collectors.toSet());
         if (ids.isEmpty()) return;
         var handlers = new HashMap<Long, List<String>>();
@@ -1479,9 +1481,7 @@ public class PptAnomalyService {
             handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
         }
         handlers.put(id, selected);
-        var candidates = rows.stream().filter(row -> handlers.containsKey(row.findingId())).toList();
-        var groups = PptFeedbackMatcher.automatic(persistence, previous, candidates, handlers, this::readList,
-                Set.of(), new PptImportSnapshotWriter(persistence, mapper), id);
+        var groups = PptFeedbackMatcher.forHandlers(candidates, handlers);
         if (groups.isEmpty()) return;
         ids.add(id);
         var completed = completedFeedbackHandlers(ids);

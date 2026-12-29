@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** 按组继承自动反馈，人工事项单独定位页面。 */
@@ -27,23 +28,22 @@ final class PptFeedbackMatcher {
     /** 同一组来源只需合并一次，再复制到各目标。 */
     record Group(List<CarryRow> sources, List<CarryRow> targets) {}
 
-    /** 仅去掉末尾分页，保留四位年份和业务括号。 */
+    // 只认末尾 1～999，保留年份、前导零、连字符和业务括号。
+    private static final Pattern PAGE_SUFFIX = Pattern.compile("\\([1-9][0-9]{0,2}\\)$");
+
+    /** 统一中英文括号，先去除首尾空白，再提取分页基础标题。 */
     static String groupTitle(String title) {
-        return title == null ? "" : title.replace('（', '(').replace('）', ')')
-                .replaceFirst("\\([1-9][0-9]{0,2}\\)$", "").stripTrailing();
+        return PAGE_SUFFIX.matcher(PptImportSnapshotWriter.titleKey(title)).replaceFirst("").stripTrailing();
     }
 
-    /** 新版按结构化词集合建组，旧版只有展示值且含顿号时才核验旧页。 */
-    static List<Group> automatic(PptAnomalyMapper db, long previous, List<CarryRow> rows,
-            Map<Long, List<String>> handlers, Function<String, List<String>> decode,
-            Set<Long> occupied, PptImportSnapshotWriter writer) {
-        return automatic(db, previous, rows, handlers, decode, occupied, writer, null);
-    }
-
-    /** 调整同部门经办人时只放宽指定目标的空白校验，已有内容由合并逻辑保护。 */
-    static List<Group> automatic(PptAnomalyMapper db, long previous, List<CarryRow> rows,
-            Map<Long, List<String>> handlers, Function<String, List<String>> decode,
-            Set<Long> occupied, PptImportSnapshotWriter writer, Long refillId) {
+    /** 先判断两稿是否涉及分页，再按章节、基础标题和责任部门确定同一批名单和反馈来源。 */
+    static List<Group> candidates(PptAnomalyMapper db, long previous, List<CarryRow> rows,
+            Function<String, List<String>> decode, Set<Long> occupied, PptImportSnapshotWriter writer, Long refillId) {
+        var paged = new LinkedHashSet<PageKey>();
+        for (var row : rows) {
+            String title = PptImportSnapshotWriter.titleKey(row.titleKey());
+            if (PAGE_SUFFIX.matcher(title).find()) paged.add(new PageKey(row.chapterScope(), groupTitle(title)));
+        }
         var groups = new LinkedHashMap<Key, Group>();
         var legacy = new ArrayList<CarryRow>();
         for (var row : rows) {
@@ -51,14 +51,17 @@ final class PptFeedbackMatcher {
             String title = groupTitle(row.titleKey());
             if (title.isBlank()) continue;
             boolean source = row.versionId() == previous;
-            if (!source && (occupied.contains(row.findingId()) || (!untouched(row) && !row.findingId().equals(refillId)))) continue;
-            if (row.keywords() == null && source && row.keyword() != null && row.keyword().contains("、")) {
+            if (!source && (occupied.contains(row.findingId())
+                    || (refillId == null ? !untouched(row) : !row.findingId().equals(refillId)))) continue;
+            // 单页变多页、多页变单页时，无后缀的一边同样需要按关键词归组。
+            boolean needsKeywords = paged.contains(new PageKey(row.chapterScope(), title));
+            if (needsKeywords && row.keywords() == null && source && row.keyword() != null && row.keyword().contains("、")) {
                 legacy.add(row);
                 continue;
             }
-            Set<String> words = row.keywords() != null ? Set.copyOf(decode.apply(row.keywords()))
+            Set<String> words = !needsKeywords ? Set.of() : row.keywords() != null ? Set.copyOf(decode.apply(row.keywords()))
                     : row.keyword() == null || row.keyword().isBlank() ? Set.of() : Set.of(row.keyword());
-            if (words.isEmpty()) continue;
+            if (needsKeywords && words.isEmpty()) continue;
             var key = new Key(row.chapterScope(), title, row.department(), words);
             var group = groups.computeIfAbsent(key, k -> new Group(new ArrayList<>(), new ArrayList<>()));
             (source ? group.sources() : group.targets()).add(row);
@@ -77,21 +80,28 @@ final class PptFeedbackMatcher {
                 if (!entry.getValue().targets().isEmpty() && java.util.Objects.equals(key.chapter(), row.chapterScope())
                         && key.title().equals(groupTitle(row.titleKey()))
                         && key.department().equals(row.department())
-                        && !java.util.Collections.disjoint(
-                                Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())),
-                                entry.getValue().targets().stream()
-                                        .flatMap(target -> handlers.getOrDefault(target.findingId(), List.of()).stream())
-                                        .collect(Collectors.toSet()))
                         && writer.matchesLegacyKeywords(text.title(), text.texts(), key.keywords(), row.fingerprint())) {
                     entry.getValue().sources().add(row);
                     break;
                 }
             }
         }
-        var result = new ArrayList<Group>();
-        for (var group : groups.values()) {
+        var matches = new ArrayList<Group>();
+        for (var entry : groups.entrySet()) {
+            var group = entry.getValue();
             if (group.sources().isEmpty() || group.targets().isEmpty()) continue;
+            // 历史数据可能存在同章同部门完全同名的独立页，缺少分页标记时不擅自合并。
+            if (entry.getKey().keywords().isEmpty() && (group.sources().size() > 1 || group.targets().size() > 1)) continue;
             group.sources().sort(java.util.Comparator.comparingInt(CarryRow::pageNo));
+            matches.add(group);
+        }
+        return matches;
+    }
+
+    /** 名单恢复后再按账号交集筛选来源，不能提前丢掉仅有手调经办人的上一稿。 */
+    static List<Group> forHandlers(List<Group> matches, Map<Long, List<String>> handlers) {
+        var result = new ArrayList<Group>();
+        for (var group : matches) {
             // 不同目标的交集可能不同，按目标名单分别合并，避免把其他经办人的反馈复制到本页。
             var targets = group.targets().stream().collect(Collectors.groupingBy(
                     row -> Set.copyOf(handlers.getOrDefault(row.findingId(), List.of()))));

@@ -1232,6 +1232,11 @@
         FROM digital_qa_ppt_slide s
         LEFT JOIN digital_qa_ppt_finding f ON f.slide_id=s.id AND f.version_id=s.version_id
             AND f.status NOT IN ('DELETED','NOT_MATCHED')
+        <!-- 调整名单时其他页面仅需标题判断有无分页，关联条件限制反馈正文读取量。 -->
+        <if test="_parameter.containsKey('targetId')">
+            AND ((s.version_id=#{id} AND f.id=#{targetId}) OR (s.version_id=#{previous} AND
+                <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>=#{department}))
+        </if>
         <!-- 只继承当前归属的最后一次反馈，新稿已有反馈的事项不得覆盖。 -->
         LEFT JOIN digital_qa_ppt_finding_feedback n ON n.id=(
             SELECT MAX(r.id) FROM digital_qa_ppt_finding_feedback r
@@ -1242,16 +1247,14 @@
     <!-- 一次读取两版的匹配字段，不对同名事项做多对多关联，未命中页面用于定位手动新增事项。 -->
     <select id="carryRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
         <include refid="carryRowFields"/>
-        WHERE s.version_id IN (#{previous},#{id})
+        WHERE s.version_id IN (#{previous},#{id}) AND NOT s.assignment_skipped
         ORDER BY s.version_id,s.page_no,f.id
     </select>
 
     <!-- 只读取本次调整的事项及上一稿同部门候选，避免加载两稿全部反馈。 -->
     <select id="refillRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
         <include refid="carryRowFields"/>
-        WHERE (s.version_id=#{id} AND f.id=#{targetId})
-           OR (s.version_id=#{previous} AND
-               <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>=#{department})
+        WHERE s.version_id IN (#{previous},#{id}) AND NOT s.assignment_skipped
         ORDER BY s.version_id,s.page_no,f.id
     </select>
 
@@ -1269,28 +1272,6 @@
         WHERE id=#{id}
     </update>
 
-    <!-- 发布时已锁定两版。按章节范围、标题和部门双向消歧。 -->
-    <sql id="inheritFindingPairs">
-        WITH inherit_findings AS (
-            SELECT f.id, f.version_id, f.status, f.assignment_revision,
-                   <include refid="carryChapterScope"/> AS chapter_scope,
-                   <include refid="feedbackTitleKey"><property name="title" value="f.title"/></include> AS title_key,
-                   <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include> AS department_key
-            FROM digital_qa_ppt_finding f
-            <!-- 使用页面核对板块，事项自身的部门路由可能改变其板块名。 -->
-            JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
-            WHERE f.status NOT IN ('DELETED','NOT_MATCHED') AND f.version_id IN (#{id},#{previous})
-        ), inherit_candidates AS (
-            SELECT f.id AS finding_id, p.id AS prior_id,
-                   COUNT(*) OVER (PARTITION BY f.id) AS candidate_count,
-                   COUNT(*) OVER (PARTITION BY p.id) AS destination_count
-            FROM inherit_findings f
-            JOIN inherit_findings p ON p.version_id=#{previous} AND p.title_key=f.title_key
-                AND p.department_key=f.department_key AND p.chapter_scope=f.chapter_scope
-            WHERE f.version_id=#{id} AND length(f.title_key) &gt; 0
-        )
-    </sql>
-
     <!-- 旧版本没有分派快照时，从同部门调整记录的第一笔和最后一笔恢复。 -->
     <sql id="legacySameDepartmentChange">
         c.finding_id=p.id AND c.assignment_revision=p.assignment_revision
@@ -1299,10 +1280,7 @@
 
     <!-- 读取可供新版继承的旧版经办人和分派来源。 -->
     <select id="handlerCarrySources" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$HandlerCarrySource">
-        <include refid="inheritFindingPairs"/>
-        SELECT f.id AS finding_id,p.id AS source_finding_id,
-               f.recognized_keywords AS keywords,
-               p.anomaly_keyword AS source_keyword,p.recognized_keywords AS source_keywords,p.handler_override,
+        SELECT p.id AS source_finding_id,p.handler_override,
                CASE WHEN p.handler_override IS NULL AND p.recognition_revision=0 THEN (
                    SELECT c.previous_handlers FROM digital_qa_ppt_assignment_change c
                    WHERE <include refid="legacySameDepartmentChange"/> ORDER BY c.id LIMIT 1
@@ -1310,19 +1288,13 @@
                CASE WHEN p.handler_override IS NULL AND p.recognition_revision=0 THEN (
                    SELECT c.handlers FROM digital_qa_ppt_assignment_change c
                    WHERE <include refid="legacySameDepartmentChange"/> ORDER BY c.id DESC LIMIT 1
-               ) END AS legacy_selected,
-               p.content_fingerprint AS source_fingerprint,s.title AS source_slide_title,
-               s.extracted_json AS source_slide_text
-        FROM inherit_candidates pair
-        JOIN digital_qa_ppt_finding f ON f.id=pair.finding_id
-        JOIN digital_qa_ppt_finding p ON p.id=pair.prior_id
-        <!-- 只有旧版关键词展示值存在分隔歧义时，才读取原来的命中材料用于核对指纹。 -->
-        LEFT JOIN digital_qa_ppt_slide s ON s.id=p.slide_id
-            AND p.recognized_keywords IS NULL AND position('、' IN p.anomaly_keyword) &gt; 0
-        WHERE pair.candidate_count=1 AND pair.destination_count=1
-          AND f.status IN ('PENDING_FEEDBACK','UNASSIGNED') AND f.assignment_revision=0
-          AND length(trim(f.anomaly_keyword)) &gt; 0
-          AND length(trim(p.anomaly_keyword)) &gt; 0
+               ) END AS legacy_selected
+        FROM digital_qa_ppt_finding p
+        WHERE p.version_id=#{previous} AND p.status NOT IN ('DELETED','NOT_MATCHED')
+          <!-- 只有旧记录缺少手调快照时才需要回查同部门的历史分派。 -->
+          AND (p.handler_override IS NOT NULL OR (p.recognition_revision=0 AND EXISTS (
+              SELECT 1 FROM digital_qa_ppt_assignment_change c WHERE <include refid="legacySameDepartmentChange"/>
+          )))
     </select>
 
     <!-- 首次写入分派快照时，兼容曾在同一责任部门多次手调的历史事项。 -->
@@ -1540,13 +1512,17 @@
 
     <!-- 新稿分派完成后仅复制双方都有的账号序号，不因排序恢复已移除人员。 -->
     <update id="carryHandlerOrder">
-        <include refid="inheritFindingPairs"/>
+        <!-- 使用业务层同一批匹配结果，避免仅凭标题把不同关键词分页的排序串到一起。 -->
+        WITH inherit_candidates(finding_id,prior_id) AS (
+            VALUES <foreach collection="pairs" item="pair" separator=",">
+                (CAST(#{pair.findingId} AS BIGINT),CAST(#{pair.priorId} AS BIGINT))
+            </foreach>
+        )
         UPDATE digital_qa_ppt_finding_handler dest SET sort_order=src.sort_order
         FROM inherit_candidates pair
         JOIN digital_qa_ppt_finding_handler src ON src.finding_id=pair.prior_id
         JOIN digital_qa_ppt_finding target ON target.id=pair.finding_id
-        WHERE pair.candidate_count=1 AND pair.destination_count=1
-          AND target.assignment_revision=0 AND target.status='PENDING_FEEDBACK'
+        WHERE target.assignment_revision=0 AND target.status='PENDING_FEEDBACK'
           AND dest.finding_id=pair.finding_id AND dest.user_id=src.user_id
           AND src.sort_order IS NOT NULL AND dest.sort_order IS NULL
     </update>

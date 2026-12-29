@@ -414,21 +414,35 @@ type CurrentSlot = Omit<Awaited<ReturnType<typeof feedbackHistory>>, 'previous'>
   handler: string; shared: boolean;
 };
 
+// 前后端分批发布时，短暂记住缺失的路由，避免每次翻页都等待失败请求。
+let retrySlotsAfter = 0;
+
 // 同一张卡片的并发读取共享请求，刷新目录后新事项对象不会复用旧结果。
 const slotRequests = new WeakMap<object, {
-  department?: string; controller: AbortController; readers: number; result: Promise<CurrentSlot[]>;
+  department?: string; controller: AbortController; readers: number; result: Promise<CurrentSlot[] | null>;
 }>();
 
 /** 按当前卡片和共享部门读取一个经办栏，最后一位读者离开时取消请求。 */
 export async function currentFeedbackSlot(finding: { id: number }, signal: AbortSignal,
   handler: string, shared = false, department?: string) {
+  signal.throwIfAborted();
+  const loadSingle = () => feedbackHistory(finding.id, signal, handler, shared, department);
+  if (Date.now() < retrySlotsAfter) return loadSingle();
   let request = slotRequests.get(finding);
   if (!request || request.department !== department) {
     const controller = new AbortController();
     const suffix = department ? '?' + new URLSearchParams({ department }) : '';
     const result = fetch(`${base}/findings/${finding.id}/feedback-slots${suffix}`, {
       headers: headers(), signal: controller.signal,
-    }).then(response => parse<CurrentSlot[]>(response));
+    }).then(response => parse<CurrentSlot[]>(response)).catch((error: unknown) => {
+      // Spring 的缺失路由可能被统一异常处理包装为 500，不能把事项不存在或鉴权失败误判为旧版。
+      if (error instanceof PptApiError && (error.status === 404 || error.status === 500)
+          && /^No static resource .*\/findings\/\d+\/feedback-slots\.?$/i.test(error.message)) {
+        retrySlotsAfter = Date.now() + 60_000;
+        return null;
+      }
+      throw error;
+    });
     request = { department, controller, readers: 0, result };
     slotRequests.set(finding, request);
   }
@@ -442,6 +456,9 @@ export async function currentFeedbackSlot(finding: { id: number }, signal: Abort
   signal.addEventListener('abort', release, { once: true });
   try {
     const slots = await current.result;
+    signal.throwIfAborted();
+    // 旧接口按人读取，沿用各栏自己的取消信号、部门权限和保存修订号。
+    if (slots === null) return loadSingle();
     const slot = slots.find(item => item.handler === handler && item.shared === shared);
     if (!slot) throw new Error('经办人已调整，请刷新页面');
     return slot;

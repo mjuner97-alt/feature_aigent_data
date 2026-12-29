@@ -594,13 +594,11 @@ public interface PptAnomalyMapper {
      */
     int saveHandlerOrder(@Param("id") long id, @Param("handlers") List<String> handlers);
 
-    /**
-     * 为两稿间唯一匹配的事项批量继承仍在岗的经办人顺序。
-     * @param id 新稿版本主键
-     * @param previous 上一稿版本主键
-     * @return 继承序号的关联数
-     */
-    int carryHandlerOrder(@Param("id") long id, @Param("previous") long previous);
+    /** 已通过跨稿标题及分页校验的经办人排序来源。 */
+    record HandlerOrderPair(long findingId, long priorId) {}
+
+    /** 按非空的目标与来源事项列表 pairs 批量继承共用账号顺序，返回更新的关联数。 */
+    int carryHandlerOrder(@Param("pairs") List<HandlerOrderPair> pairs);
 
     /** 清除旧版单人负责人记录，并将补齐经办人的事项转为待反馈。 */
     int prepareFindingHandlerChange(@Param("id") long id);
@@ -855,7 +853,7 @@ public interface PptAnomalyMapper {
      * @return 两版匹配快照，未命中事项的页面保留空事项 ID
      */
     List<CarryRow> carryRows(@Param("id") long id, @Param("previous") long previous);
-    /** 调整经办人时，返回版本 id 中的 targetId 事项和上一稿 previous 同 department 的候选。 */
+    /** 调整经办人时，返回版本 id 中的 targetId 事项和上一稿 previous 同 department 的候选，其他页仅带标题用于分页判断。 */
     List<CarryRow> refillRows(@Param("id") long id, @Param("previous") long previous,
                               @Param("targetId") long targetId, @Param("department") String department);
     /** 仅供重名页面消歧的原始识别文本。 */
@@ -870,14 +868,11 @@ public interface PptAnomalyMapper {
     void keepCarriedManualFinding(@Param("id") long findingId, @Param("status") String status);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
-    /** 新旧版本可唯一对应的事项及历史手动分派依据。 */
-    record HandlerCarrySource(long findingId, long sourceFindingId, String keywords,
-                              String sourceKeyword, String sourceKeywords, String handlerOverride,
-                              String legacyAutomatic, String legacySelected, String sourceFingerprint,
-                              String sourceSlideTitle, String sourceSlideText) {}
+    /** 上一稿手动分派的快照及旧数据的调整依据。 */
+    record HandlerCarrySource(long sourceFindingId, String handlerOverride, String legacyAutomatic, String legacySelected) {}
 
-    /** 读取可供新版继承的旧版经办人和分派来源。 */
-    List<HandlerCarrySource> handlerCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+    /** 根据上一稿版本 previous 批量读取有效事项的人工分派依据，返回按来源事项标识的记录。 */
+    List<HandlerCarrySource> handlerCarrySources(@Param("previous") long previous);
 
     /** 首次写入分派快照时，兼容曾在同一责任部门多次手调的历史事项。 */
     String legacyAutomaticHandlers(@Param("id") long findingId);
