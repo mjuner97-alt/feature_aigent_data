@@ -855,6 +855,9 @@ public interface PptAnomalyMapper {
      * @return 两版匹配快照，未命中事项的页面保留空事项 ID
      */
     List<CarryRow> carryRows(@Param("id") long id, @Param("previous") long previous);
+    /** 调整经办人时，返回版本 id 中的 targetId 事项和上一稿 previous 同 department 的候选。 */
+    List<CarryRow> refillRows(@Param("id") long id, @Param("previous") long previous,
+                              @Param("targetId") long targetId, @Param("department") String department);
     /** 仅供重名页面消歧的原始识别文本。 */
     record CarryText(long slideId, String title, String texts) {}
     /**

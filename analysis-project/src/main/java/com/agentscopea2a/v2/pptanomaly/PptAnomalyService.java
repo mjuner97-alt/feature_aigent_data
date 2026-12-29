@@ -1149,7 +1149,7 @@ public class PptAnomalyService {
             revision = 0;
         } else {
             id = existing.id();
-            if (!transferred && saveOrderOnly(id, previousHandlers, selected)) return false;
+            if (!transferred && saveOrderOnly(versionId, existing, target, previousHandlers, selected)) return false;
             if (!transferred) rememberCompletedAssignment(id, existing.status(), previousHandlers);
             if (!transferred) preserveFeedbackLayout(id, previousHandlers, selected);
             revision = existing.revision() + (transferred ? 1 : 0);
@@ -1201,7 +1201,7 @@ public class PptAnomalyService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "事项归属或经办人已变化，请重新打开后调整");
         }
         var selected = requireHandlers(handlers);
-        if (saveOrderOnly(findingId, previousHandlers, selected)) return false;
+        if (saveOrderOnly(versionId, finding, department, previousHandlers, selected)) return false;
         if (selected.stream().anyMatch(id -> !previousHandlers.contains(id) && ledgerPerson(id) == null)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请选择人员台账中的经办人");
         }
@@ -1254,9 +1254,17 @@ public class PptAnomalyService {
         return people;
     }
 
-    /** 人员集合不变时只保存排序，跳过分派变更、完成状态重算和通知入队。 */
-    private boolean saveOrderOnly(long id, List<String> previous, List<String> selected) {
-        if (previous.equals(selected)) return true;
+    /** 名单未变时允许待反馈事项重试旧稿漏继承，不产生调人记录或通知；纯排序只更新顺序。 */
+    private boolean saveOrderOnly(long versionId, PptAnomalyMapper.FindingAssignment finding, String department,
+                                  List<String> previous, List<String> selected) {
+        long id = finding.id();
+        if (previous.equals(selected)) {
+            if (finding.revision() == 0 && "PENDING_FEEDBACK".equals(finding.status()) && !selected.isEmpty()) {
+                refillPreviousFeedback(versionId, id, department, selected);
+                refreshFeedbackCompletion(id, versionId, department, selected);
+            }
+            return true;
+        }
         if (!Set.copyOf(previous).equals(Set.copyOf(selected))) return false;
         preserveFeedbackLayout(id, previous, selected);
         persistence.saveHandlerOrder(id, selected);
@@ -1278,6 +1286,10 @@ public class PptAnomalyService {
                                    List<String> previousHandlers, List<String> selected, String editor) {
         if (!selected.isEmpty()) persistence.saveHandlerOrder(id, selected);
         if (Objects.equals(previousDepartment, department)) {
+            // 转部门和纯排序不回填，避免引入其他责任范围的反馈。
+            if (revision == 0 && !previousHandlers.containsAll(selected)) {
+                refillPreviousFeedback(versionId, id, department, selected);
+            }
             refreshFeedbackCompletion(id, versionId, department, selected);
         }
         String previous = write(previousHandlers);
@@ -1423,7 +1435,7 @@ public class PptAnomalyService {
                 .filter(row -> "PENDING_FEEDBACK".equals(row.status()))
                 .map(PptAnomalyMapper.CarryRow::findingId).collect(java.util.stream.Collectors.toSet());
         var completed = completedFeedbackHandlers(pending);
-        for (var group : groups) mergeAutomatic(group, handlers, completed);
+        for (var group : groups) mergeAutomatic(group, handlers, completed, null);
         for (var match : matches) {
             var source = match.source();
             var selected = handlers.getOrDefault(source.findingId(), List.of());
@@ -1450,16 +1462,56 @@ public class PptAnomalyService {
         }
     }
 
-    /** 先按全部来源计算完成交集，再按来源修订去重，防止空白待办被已填写页面掩盖。 */
+    /** 在现有分派事务内补齐上一稿可匹配的空栏，同时兼容旧规则漏掉的原经办人。 */
+    private void refillPreviousFeedback(long versionId, long id, String department, List<String> selected) {
+        Long previous = persistence.previousAnalyzed(versionId);
+        if (previous == null || !"ANALYZED".equals(persistence.lockVersion(previous))) return;
+        var rows = persistence.refillRows(versionId, previous, id, department);
+        var target = rows.stream().filter(row -> row.versionId() == versionId).findFirst().orElse(null);
+        if (target == null || target.manual() || !department.equals(target.department())) return;
+        var ids = rows.stream().filter(row -> row.versionId() == previous && !row.manual()
+                && Objects.equals(row.chapterScope(), target.chapterScope())
+                && PptFeedbackMatcher.groupTitle(row.titleKey()).equals(PptFeedbackMatcher.groupTitle(target.titleKey())))
+                .map(PptAnomalyMapper.CarryRow::findingId).collect(java.util.stream.Collectors.toSet());
+        if (ids.isEmpty()) return;
+        var handlers = new HashMap<Long, List<String>>();
+        for (var row : persistence.visibleFindingHandlers(previous, ids)) {
+            handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
+        }
+        handlers.put(id, selected);
+        var candidates = rows.stream().filter(row -> handlers.containsKey(row.findingId())).toList();
+        var groups = PptFeedbackMatcher.automatic(persistence, previous, candidates, handlers, this::readList,
+                Set.of(), new PptImportSnapshotWriter(persistence, mapper), id);
+        if (groups.isEmpty()) return;
+        ids.add(id);
+        var completed = completedFeedbackHandlers(ids);
+        for (var group : groups) mergeAutomatic(group, handlers, completed, target);
+    }
+
+    /** 每位经办人只检查其参与的来源页，分派调整时保留本稿已填和已确认留空的栏位。 */
     private void mergeAutomatic(PptFeedbackMatcher.Group group, Map<Long, List<String>> handlers,
-                                Map<Long, List<String>> completed) {
+                                Map<Long, List<String>> completed, PptAnomalyMapper.CarryRow refill) {
         var selected = handlers.getOrDefault(group.targets().get(0).findingId(), List.of());
-        var done = new LinkedHashSet<>(selected);
+        var merged = refill == null ? new PptFeedbackLayout.Slots()
+                : feedbackLayout.slots(refill.handlerFeedback(), refill.explanation(), selected);
+        var eligible = new LinkedHashSet<>(selected);
+        if (refill != null) {
+            eligible.removeAll(completed.getOrDefault(refill.findingId(), List.of()));
+            eligible.removeIf(account -> !merged.getOrDefault(account, "").isEmpty() || merged.items.containsKey(account));
+        }
+        var done = new LinkedHashSet<String>();
+        var pending = new HashSet<String>();
         var judgements = new LinkedHashSet<String>();
         var columns = new LinkedHashMap<String, Map<String, PptFeedbackLayout.Item>>();
         for (var source : group.sources()) {
-            if (!PptFeedbackMailTable.isAnalyzed(source.status())) {
-                done.retainAll(completed.getOrDefault(source.findingId(), List.of()));
+            var assigned = handlers.getOrDefault(source.findingId(), List.of());
+            boolean sameTeam = refill == null && Set.copyOf(assigned).equals(eligible);
+            if (java.util.Collections.disjoint(assigned, eligible)) continue;
+            for (String account : assigned) {
+                if (!eligible.contains(account)) continue;
+                if (PptFeedbackMailTable.isAnalyzed(source.status())
+                        || completed.getOrDefault(source.findingId(), List.of()).contains(account)) done.add(account);
+                else pending.add(account);
             }
             String judgement = source.judgement();
             if (judgement == null && PptFeedbackMailTable.isAnalyzed(source.status())) {
@@ -1472,6 +1524,9 @@ public class PptAnomalyService {
             for (var slot : slots.entrySet()) {
                 if (slot.getValue() == null || slot.getValue().isEmpty()) continue;
                 String account = slot.getKey();
+                // 历史共享说明无法区分作者，仅在首次发布且名单一致时保留原来的展示方式。
+                if (!(eligible.contains(account) && assigned.contains(account))
+                        && !sameTeam) continue;
                 var items = slots.items.get(account);
                 if (items == null) {
                     // 旧分栏首次转为条目，以反馈行和原账号区分独立填写的相同内容。
@@ -1483,12 +1538,24 @@ public class PptAnomalyService {
                 for (var item : items) unique.putIfAbsent(item.revision(), item);
             }
         }
+        done.removeAll(pending);
+        if (refill != null && refill.judgement() != null) judgements.add(refill.judgement());
         // 判断冲突时保留原说明，重新由经办人确认，不能自动消除个人待办。
         if (judgements.size() > 1 || judgements.contains("REVIEW")) done.clear();
         String judgement = judgements.size() > 1 ? "REVIEW" : judgements.stream().findFirst().orElse("CONFIRMED");
-        var merged = new PptFeedbackLayout.Slots();
         columns.forEach((key, items) -> merged.replaceItems(key, List.copyOf(items.values()), this::combineExplanations));
         var first = group.sources().stream().filter(r -> r.feedbackId() != null).findFirst().orElse(null);
+        if (refill != null) {
+            // 新快照保留本稿作者和已填内容，整项状态交由调整流程统一重算。
+            var ids = List.of(refill.findingId());
+            if (!columns.isEmpty() || (!done.isEmpty() && refill.feedbackId() == null && first != null)) {
+                var ordered = feedbackLayout.reorder(merged, selected);
+                persistence.insertMergedFeedback(ids, refill.feedbackId() == null ? first.feedbackId() : refill.feedbackId(),
+                        judgement, combinedFeedback(ordered), feedbackLayout.encode(ordered));
+            }
+            if (!done.isEmpty()) persistence.completeMergedHandlers(ids, done);
+            return;
+        }
         // 相同分组的目标经办人顺序可能不同，每种版式只生成一次。
         var byOrder = group.targets().stream().collect(java.util.stream.Collectors.groupingBy(
                 row -> handlers.getOrDefault(row.findingId(), List.of())));
@@ -1722,6 +1789,45 @@ public class PptAnomalyService {
         return feedbackHistory(findingId, userId, admin, true, shared ? PptFeedbackLayout.SHARED : handler);
     }
 
+    /** 当前稿单个反馈栏的正文与并发校验信息，共享说明使用独立标识。 */
+    public record CurrentSlot(String handler, boolean shared, PptAnomalyMapper.FeedbackNote current,
+                              String baseRevision, List<FeedbackEntry> entries, boolean needsReview) {}
+
+    /**
+     * 一次加载可见事项的全部补充说明，不读取上一稿、明细链接，也不申请写锁。
+     * @param findingId 当前事项编号
+     * @param userId 登录账号
+     * @param privileged 已通过管理或共享部门校验
+     * @return 当前及历史分栏，按版式排序；无权限或事项不存在时返回 404
+     */
+    @Transactional(value = GaussConfig.TX_NAME, readOnly = true)
+    public List<CurrentSlot> currentSlots(long findingId, String userId, boolean privileged) {
+        var owner = persistence.findingOwner(findingId);
+        if (owner == null || (!privileged && !canReadFeedback(findingId, owner.userId(), userId))) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
+        }
+        var state = persistence.feedbackState(findingId);
+        if (state == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
+        var handlers = feedbackHandlerIds(findingId);
+        var slots = feedbackSlots(state, handlers);
+        var result = new ArrayList<CurrentSlot>();
+        slots.forEach((account, value) -> {
+            boolean empty = value == null || value.isEmpty();
+            if (empty && !handlers.contains(account)) return;
+            boolean shared = PptFeedbackLayout.SHARED.equals(account);
+            var note = empty ? null : new PptAnomalyMapper.FeedbackNote(state.judgement(), value, state.userId());
+            result.add(new CurrentSlot(shared ? "" : account, shared, note, slotRevision(state, account, value),
+                    feedbackEntries(slots, account), "REVIEW".equals(state.judgement())));
+        });
+        return result;
+    }
+
+    /** 首屏和冲突核对共用相同条目修订，不暴露历史来源信息。 */
+    private List<FeedbackEntry> feedbackEntries(PptFeedbackLayout.Slots slots, String handler) {
+        return slots.items.getOrDefault(handler, List.of()).stream()
+                .map(item -> new FeedbackEntry(item.revision(), item.explanation(), item.judgement())).toList();
+    }
+
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
     private FeedbackHistory feedbackHistory(long findingId, String userId, boolean admin, boolean includeLinks, String handler) {
         var owner = persistence.owner(findingId);
@@ -1748,8 +1854,7 @@ public class PptAnomalyService {
             String value = slots.get(handler);
             current = value == null || value.isEmpty() ? null
                     : new PptAnomalyMapper.FeedbackNote(state.judgement(), value, state.userId());
-            entries = slots.items.getOrDefault(handler, List.of()).stream()
-                    .map(item -> new FeedbackEntry(item.revision(), item.explanation(), item.judgement())).toList();
+            entries = feedbackEntries(slots, handler);
             revision = slotRevision(state, handler, value);
             canReadPrevious = canReadPrevious && handler.equals(handlers.get(0)) && state.id() == null;
         }
@@ -2959,7 +3064,7 @@ public class PptAnomalyService {
 
     /** 依据事项经办关系及部门可见范围判断反馈读取权限。 */
     private boolean canReadFeedback(long findingId, String owner, String userId) {
-        if (isFeedbackManager(userId) || isCurrentHandler(findingId, userId)) return true;
+        if (isCurrentHandler(findingId, userId) || isFeedbackManager(userId)) return true;
         List<String> departments = readList(persistence.findingDepartments(findingId));
         return departments.isEmpty() ? canView(owner, userId)
                 : inDepartment(departments, userId) || inAssignedDepartment(findingId, departments, userId);

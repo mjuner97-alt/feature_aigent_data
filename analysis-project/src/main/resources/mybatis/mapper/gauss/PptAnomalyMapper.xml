@@ -1217,8 +1217,8 @@
              THEN COALESCE(trim(s.assigned_section), '') ELSE '' END
     </sql>
 
-    <!-- 一次读取两版的匹配字段，不对同名事项做多对多关联，未命中页面用于定位手动新增事项。 -->
-    <select id="carryRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
+    <!-- 发布和调人共用归属及最新反馈口径。 -->
+    <sql id="carryRowFields">
         SELECT s.version_id,s.id AS slide_id,s.page_no,
                <include refid="feedbackTitleKey"><property name="title" value="s.title"/></include> AS title_key,
                f.id AS finding_id,
@@ -1237,7 +1237,21 @@
             SELECT MAX(r.id) FROM digital_qa_ppt_finding_feedback r
             WHERE r.finding_id=f.id AND (s.version_id=#{id} OR r.assignment_revision=f.assignment_revision)
         )
+    </sql>
+
+    <!-- 一次读取两版的匹配字段，不对同名事项做多对多关联，未命中页面用于定位手动新增事项。 -->
+    <select id="carryRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
+        <include refid="carryRowFields"/>
         WHERE s.version_id IN (#{previous},#{id})
+        ORDER BY s.version_id,s.page_no,f.id
+    </select>
+
+    <!-- 只读取本次调整的事项及上一稿同部门候选，避免加载两稿全部反馈。 -->
+    <select id="refillRows" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$CarryRow">
+        <include refid="carryRowFields"/>
+        WHERE (s.version_id=#{id} AND f.id=#{targetId})
+           OR (s.version_id=#{previous} AND
+               <include refid="feedbackDepartmentKey"><property name="finding" value="f"/></include>=#{department})
         ORDER BY s.version_id,s.page_no,f.id
     </select>
 

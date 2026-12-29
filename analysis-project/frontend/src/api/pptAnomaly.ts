@@ -410,6 +410,47 @@ export interface FeedbackEdit {
   before: FeedbackNote | null;
   after: FeedbackNote;
 }
+type CurrentSlot = Omit<Awaited<ReturnType<typeof feedbackHistory>>, 'previous'> & {
+  handler: string; shared: boolean;
+};
+
+// 同一张卡片的并发读取共享请求，刷新目录后新事项对象不会复用旧结果。
+const slotRequests = new WeakMap<object, {
+  department?: string; controller: AbortController; readers: number; result: Promise<CurrentSlot[]>;
+}>();
+
+/** 按当前卡片和共享部门读取一个经办栏，最后一位读者离开时取消请求。 */
+export async function currentFeedbackSlot(finding: { id: number }, signal: AbortSignal,
+  handler: string, shared = false, department?: string) {
+  let request = slotRequests.get(finding);
+  if (!request || request.department !== department) {
+    const controller = new AbortController();
+    const suffix = department ? '?' + new URLSearchParams({ department }) : '';
+    const result = fetch(`${base}/findings/${finding.id}/feedback-slots${suffix}`, {
+      headers: headers(), signal: controller.signal,
+    }).then(response => parse<CurrentSlot[]>(response));
+    request = { department, controller, readers: 0, result };
+    slotRequests.set(finding, request);
+  }
+  const current = request;
+  current.readers++;
+  const release = () => {
+    if (--current.readers > 0) return;
+    if (slotRequests.get(finding) === current) slotRequests.delete(finding);
+    current.controller.abort();
+  };
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    const slots = await current.result;
+    const slot = slots.find(item => item.handler === handler && item.shared === shared);
+    if (!slot) throw new Error('经办人已调整，请刷新页面');
+    return slot;
+  } finally {
+    signal.removeEventListener('abort', release);
+    if (!signal.aborted) release();
+  }
+}
+
 /** 读取事项反馈和标题明细；可按经办人取单栏，也可单独读取旧共享说明。 */
 export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string, shared = false, department?: string) {
   const query = new URLSearchParams();

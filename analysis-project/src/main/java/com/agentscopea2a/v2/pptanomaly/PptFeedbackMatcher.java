@@ -19,7 +19,7 @@ final class PptFeedbackMatcher {
     /** 人工事项没有自动关键词，先定位页面，再按部门检查是否已有新命中。 */
     record Match(CarryRow source, CarryRow target, boolean createManual) {}
     /** 自动事项只比较业务归属，关键词与人员顺序不影响结果。 */
-    private record Key(String chapter, String title, String department, Set<String> handlers, Set<String> keywords) {}
+    private record Key(String chapter, String title, String department, Set<String> keywords) {}
 
     /** 人工事项按章节和完整标题定位，跨稿增删页不会影响匹配。 */
     private record PageKey(String chapter, String title) {}
@@ -37,6 +37,13 @@ final class PptFeedbackMatcher {
     static List<Group> automatic(PptAnomalyMapper db, long previous, List<CarryRow> rows,
             Map<Long, List<String>> handlers, Function<String, List<String>> decode,
             Set<Long> occupied, PptImportSnapshotWriter writer) {
+        return automatic(db, previous, rows, handlers, decode, occupied, writer, null);
+    }
+
+    /** 调整同部门经办人时只放宽指定目标的空白校验，已有内容由合并逻辑保护。 */
+    static List<Group> automatic(PptAnomalyMapper db, long previous, List<CarryRow> rows,
+            Map<Long, List<String>> handlers, Function<String, List<String>> decode,
+            Set<Long> occupied, PptImportSnapshotWriter writer, Long refillId) {
         var groups = new LinkedHashMap<Key, Group>();
         var legacy = new ArrayList<CarryRow>();
         for (var row : rows) {
@@ -44,7 +51,7 @@ final class PptFeedbackMatcher {
             String title = groupTitle(row.titleKey());
             if (title.isBlank()) continue;
             boolean source = row.versionId() == previous;
-            if (!source && (!untouched(row) || occupied.contains(row.findingId()))) continue;
+            if (!source && (occupied.contains(row.findingId()) || (!untouched(row) && !row.findingId().equals(refillId)))) continue;
             if (row.keywords() == null && source && row.keyword() != null && row.keyword().contains("、")) {
                 legacy.add(row);
                 continue;
@@ -52,7 +59,7 @@ final class PptFeedbackMatcher {
             Set<String> words = row.keywords() != null ? Set.copyOf(decode.apply(row.keywords()))
                     : row.keyword() == null || row.keyword().isBlank() ? Set.of() : Set.of(row.keyword());
             if (words.isEmpty()) continue;
-            var key = new Key(row.chapterScope(), title, row.department(), Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())), words);
+            var key = new Key(row.chapterScope(), title, row.department(), words);
             var group = groups.computeIfAbsent(key, k -> new Group(new ArrayList<>(), new ArrayList<>()));
             (source ? group.sources() : group.targets()).add(row);
         }
@@ -70,15 +77,31 @@ final class PptFeedbackMatcher {
                 if (!entry.getValue().targets().isEmpty() && java.util.Objects.equals(key.chapter(), row.chapterScope())
                         && key.title().equals(groupTitle(row.titleKey()))
                         && key.department().equals(row.department())
-                        && key.handlers().equals(Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())))
+                        && !java.util.Collections.disjoint(
+                                Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())),
+                                entry.getValue().targets().stream()
+                                        .flatMap(target -> handlers.getOrDefault(target.findingId(), List.of()).stream())
+                                        .collect(Collectors.toSet()))
                         && writer.matchesLegacyKeywords(text.title(), text.texts(), key.keywords(), row.fingerprint())) {
                     entry.getValue().sources().add(row);
                     break;
                 }
             }
         }
-        return groups.values().stream().filter(g -> !g.sources().isEmpty() && !g.targets().isEmpty())
-                .peek(g -> g.sources().sort(java.util.Comparator.comparingInt(CarryRow::pageNo))).toList();
+        var result = new ArrayList<Group>();
+        for (var group : groups.values()) {
+            if (group.sources().isEmpty() || group.targets().isEmpty()) continue;
+            group.sources().sort(java.util.Comparator.comparingInt(CarryRow::pageNo));
+            // 不同目标的交集可能不同，按目标名单分别合并，避免把其他经办人的反馈复制到本页。
+            var targets = group.targets().stream().collect(Collectors.groupingBy(
+                    row -> Set.copyOf(handlers.getOrDefault(row.findingId(), List.of()))));
+            targets.forEach((selected, pages) -> {
+                var sources = group.sources().stream().filter(row -> !java.util.Collections.disjoint(
+                        selected, handlers.getOrDefault(row.findingId(), List.of()))).toList();
+                if (!sources.isEmpty()) result.add(new Group(sources, pages));
+            });
+        }
+        return result;
     }
 
     /** 对比全部候选（含未反馈项），避免仅有一条已反馈时误认为页面唯一。 */

@@ -200,6 +200,22 @@ public class PptAnomalyController {
         return service.sectionWork(versionId);
     }
 
+    /**
+     * 按事项批量返回当前补充说明，避免每位经办人重复鉴权和查询。
+     * @param findingId 事项编号
+     * @param department 共享通知指定的责任部门，可空
+     * @param userId 当前会话账号
+     * @return 有权查看的反馈栏，未登录或越权时拒绝访问
+     */
+    @GetMapping("/findings/{findingId}/feedback-slots")
+    public List<PptAnomalyService.CurrentSlot> currentSlots(@PathVariable long findingId,
+            @RequestParam(required = false) String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.currentSlots(findingId, userId,
+                canViewAllFeedback(userId) || service.isSharedDepartmentFinding(findingId, department));
+    }
+
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
     @GetMapping("/findings/{findingId}/feedback-history")
     public PptAnomalyService.FeedbackHistory feedbackHistory(@PathVariable long findingId,

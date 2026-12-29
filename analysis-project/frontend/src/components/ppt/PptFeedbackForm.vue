@@ -5,7 +5,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import type { PptFinding } from '../../types/pptAnomaly';
 import {
-  feedbackHistory, feedbackAttachmentUrl, feedbackReuseAttachmentUrl, toPptTitleDetails,
+  currentFeedbackSlot, feedbackHistory, feedbackAttachmentUrl, feedbackReuseAttachmentUrl, toPptTitleDetails,
   type PptFeedbackReuseOption, type PptTitleDetail,
 } from '../../api/pptAnomaly';
 import { cleanFeedbackHtml, decodeFeedback, encodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
@@ -116,7 +116,9 @@ watch([editor, () => props.finding.id], async ([element, findingId], _, onCleanu
       editorEmpty.value = !element.textContent?.trim() && !element.querySelector('img, table');
       return;
     }
-    const history = await feedbackHistory(findingId, controller.signal, props.handler, props.shared, props.department);
+    const history = props.showDetailLinks
+      ? await feedbackHistory(findingId, controller.signal, props.handler, props.shared, props.department)
+      : await currentFeedbackSlot(props.finding, controller.signal, props.handler, props.shared, props.department);
     if (controller.signal.aborted) return;
     baseRevision.value = history.baseRevision;
     details.value = toPptTitleDetails(history.detailLinks ?? []);

@@ -430,8 +430,9 @@ function findingAdded(department: string) {
 
 /** 重新加载事项分派和经办信息。 */
 function refreshAssignment() {
+  const id = assignmentDialog.value?.finding.id;
   assignmentDialog.value = undefined;
-  void reload();
+  void reload(id === undefined ? undefined : new Set([id]));
 }
 
 /** 将分派编辑结果同步到当前视图。 */
@@ -608,6 +609,12 @@ async function reload(refreshIds?: ReadonlySet<number>) {
         scope.value = 'all';
       }
       directory.value = result;
+      // 加人也可能补回原经办人的空栏，目录返回后再刷新目标事项，保留其他事项和本地草稿。
+      refreshIds?.forEach(findingId => {
+        for (const { key } of feedbackEditors(findingId, true)) {
+          savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
+        }
+      });
       // 原始标题需要读取 PPT，目录先展示，标题随后补齐。
       if (!result.originalTitles || !Object.keys(result.originalTitles).length) {
         void feedbackOriginalTitles(targetVersion, notificationDepartment.value).then(titles => {
