@@ -363,6 +363,12 @@ onMounted(async () => {
         </el-form-item>
         <el-table :data="scriptDrafts" border size="small">
           <el-table-column prop="scriptId" label="脚本" width="165" />
+          <!-- 展示名 (2026/12/28): 弹窗指标名称/摘要气泡用, 默认取脚本名可手动改 -->
+          <el-table-column label="展示名" width="180">
+            <template #default="{ row }">
+              <el-input v-model="row.label" size="small" placeholder="弹窗显示的指标名" />
+            </template>
+          </el-table-column>
           <el-table-column v-for="slot in QFORM_SLOT_KEYS" :key="slot" :label="QFORM_SLOT_LABELS[slot as QFormSlotKey]" min-width="140">
             <template #default="{ row }">
               <div v-if="slot === 'timeValue'" style="line-height: 1.6">

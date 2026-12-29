@@ -131,6 +131,11 @@ public class ChatStreamServiceImpl implements ChatStreamService {
     /** qform 问数模块配置服务 (2026/12/21 问数方案 §7.2: chat scripts 数组直执行); optional 注入。 */
     private volatile com.agentscopea2a.v2.qform.QFormModuleConfigService qFormModuleConfigService;
 
+    /** qform 管线参数组装开关 (2026/12/28 方案B): ON 时 scripts 数组仅作路由钉, 参数走 NL 同源
+     *  管线 (planForScripts); OFF = 存量前端参数轨 (normalizeScriptParams)。默认 false 灰度。 */
+    @org.springframework.beans.factory.annotation.Value("${qform.pipeline-params.enabled:false}")
+    private boolean qformPipelineParamsEnabled;
+
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setQFormModuleConfigService(
             com.agentscopea2a.v2.qform.QFormModuleConfigService qFormModuleConfigService) {
@@ -568,26 +573,50 @@ public class ChatStreamServiceImpl implements ChatStreamService {
         }
 
         if (qformExec) {
-            // qform 问数直执行（2026/12/21 问数方案 §7.2，拍板⑤）：scripts 数组逐脚本
-            // normalizeScriptParams（挂启用问数模块校验 + 白名单重过滤）→ runDirectExecutionMulti
-            // 复用多 skill 直接执行显示与逐文档围栏。
+            // qform 问数直执行（2026/12/21 问数方案 §7.2，拍板⑤）。
+            // 2026/12/28 方案B：scripts 数组降级为「路由钉」——执行哪几个脚本/顺序仍由表单
+            // 拍板，参数组装改走 NL 同源管线（planForScripts），与 V2ChatStreamServiceImpl 同款；
+            // 管线判定为空/异常时回退存量前端参数轨（normalizeScriptParams 白名单重过滤）。
             try {
                 if (qFormModuleConfigService == null) {
                     throw new IllegalStateException("qform 功能未装配");
                 }
-                java.util.List<DirectSkillExecutor.DirectExecutionPlan> qformPlans = new java.util.ArrayList<>();
-                for (ChatRequest.ScriptExecPayload payload : req.getScripts()) {
-                    var norm = qFormModuleConfigService.normalizeScriptParams(
-                            payload.getScriptId(), payload.getParams());
-                    qformPlans.add(new DirectSkillExecutor.DirectExecutionPlan(
-                            DirectSkillExecutor.DimensionExtraction.empty(),
-                            norm.label(), norm.scriptId(), norm.params()));
+                java.util.List<DirectSkillExecutor.DirectExecutionPlan> qformPlans = null;
+                boolean pipelineMode = false;
+                if (directSkillExecutor != null && qformPipelineParamsEnabled) {
+                    DimensionState previousState = ctx.get("dimensionState", DimensionState.class);
+                    try {
+                        qformPlans = directSkillExecutor.planForScripts(text, userId,
+                                req.getScripts().stream()
+                                        .map(ChatRequest.ScriptExecPayload::getScriptId).toList(),
+                                previousState, conversationId);
+                        pipelineMode = qformPlans != null && !qformPlans.isEmpty();
+                    } catch (Exception pe) {
+                        log.warn("qform pipeline-params planning failed, fallback to legacy params: "
+                                + "sessionId={}: {}", conversationId, pe.getMessage());
+                        qformPlans = null;
+                    }
                 }
-                log.info("qform direct-exec via chat (/ai/chat): sessionId={} scripts={}",
-                        conversationId,
+                if (!pipelineMode) {
+                    // 存量轨：前端 buildParams + normalizeScriptParams（挂启用问数模块校验 + 白名单重过滤）
+                    qformPlans = new java.util.ArrayList<>();
+                    for (ChatRequest.ScriptExecPayload payload : req.getScripts()) {
+                        var norm = qFormModuleConfigService.normalizeScriptParams(
+                                payload.getScriptId(), payload.getParams());
+                        qformPlans.add(new DirectSkillExecutor.DirectExecutionPlan(
+                                DirectSkillExecutor.DimensionExtraction.empty(),
+                                norm.label(), norm.scriptId(), norm.params()));
+                    }
+                } else {
+                    // 与 NL 短路轨同口径：正式写维度状态（继承/别名/clarifiedPeer 回填）
+                    dimensionStateManager.processQuestionInContext(ctx, text);
+                }
+                log.info("qform direct-exec via chat (/ai/chat): sessionId={} mode={} scripts={}",
+                        conversationId, pipelineMode ? "pipeline" : "legacy-params",
                         qformPlans.stream().map(DirectSkillExecutor.DirectExecutionPlan::scriptId).toList());
+                final java.util.List<DirectSkillExecutor.DirectExecutionPlan> finalPlans = qformPlans;
                 reactor.core.publisher.Mono.fromRunnable(
-                                () -> runDirectExecutionMulti(streamCtx, strategy, qformPlans, cleanup))
+                                () -> runDirectExecutionMulti(streamCtx, strategy, finalPlans, cleanup))
                         .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                         .subscribe();
             } catch (Exception e) {
