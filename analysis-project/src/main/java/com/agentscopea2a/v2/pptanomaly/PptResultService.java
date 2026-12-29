@@ -150,6 +150,31 @@ public class PptResultService {
                 List.copyOf(pages), currentHandlersOnly, version.versionName());
     }
 
+    /** 对目录已授权事项按 ID 返回明细，避免在多个反馈列表中重复传输。 */
+    Map<Long, List<PptDetailService.View>> directoryDetails(long id, List<PptAnomalyModels.Finding> findings,
+                                                           Set<String> allowed) {
+        if (findings.isEmpty()) return Map.of();
+        var index = PptDetailService.index(mapper, persistence.detailContent(id));
+        var result = new HashMap<Long, List<PptDetailService.View>>();
+        for (var item : findings) {
+            var groups = PptDetailService.visible(index, item.pageNo(), item.title(), item.departments(), allowed);
+            if (!groups.isEmpty()) result.put(item.id(), groups);
+        }
+        return result;
+    }
+
+    /** 仅手动导出调用，按报告内的有效事项合并同页部门。 */
+    Map<Integer, List<PptDetailService.View>> wordDetails(Report report, Set<String> allowed) {
+        var index = PptDetailService.index(mapper, persistence.detailContent(report.versionId()));
+        var result = new HashMap<Integer, List<PptDetailService.View>>();
+        for (var page : report.pages()) {
+            var departments = page.items().stream().flatMap(item -> item.departments().stream()).toList();
+            var groups = PptDetailService.visible(index, page.pageNo(), page.title(), departments, allowed);
+            if (!groups.isEmpty()) result.put(page.pageNo(), groups);
+        }
+        return result;
+    }
+
     /** 保留原反馈顺序，仅为当前经办人的空栏补上个人反馈状态。 */
     private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
                                            Map<String, Handler> people, boolean currentHandlersOnly,

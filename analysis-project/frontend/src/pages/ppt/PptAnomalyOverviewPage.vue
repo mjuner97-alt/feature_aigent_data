@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 例会反馈详情页，根据本人经办关系选择默认目录并维护反馈草稿。 */
 
-import { computed, h, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
@@ -284,6 +284,20 @@ watch([versionId, recordOwner, scope, resolvedFindingId], () => {
 const displayedFindings = computed(() => {
   const items = scope.value === 'all' ? findings.value : selected.value ? [selected.value] : [];
   return items.map(item => readOnly.value && item.editable ? { ...item, editable: false } : item);
+});
+// 仅去重当前可见卡片间重复的部门，切换到单事项时仍能看到该事项的全部授权明细。
+const visibleDetails = computed(() => {
+  const seen = new Set<string>();
+  const groups = directory.value?.details;
+  return Object.fromEntries(displayedFindings.value.map(item => [item.id,
+    // 隐去部门后按原顺序连续编号，保留 Excel 中重复的说明行。
+    (groups?.[item.id] ?? []).flatMap(group => {
+      const key = item.pageNo + '/' + group.department;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return group.lines;
+    }),
+  ]));
 });
 /** 草稿和冲突按事项及经办人分栏保存。 */
 function setDraft(key: string, draft: FeedbackDraft) {
@@ -650,6 +664,21 @@ function openNotificationHistory() {
     ...(linkedDepartment.value ? { department: linkedDepartment.value } : {}),
   } } });
 }
+// 其他标签页导入后只更新只读内容，避免覆盖正在填写的反馈草稿。
+const detailChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ppt-details') : undefined;
+let detailRequest = 0;
+detailChannel?.addEventListener('message', async event => {
+  const current = directory.value;
+  if (!current || event.data !== versionId.value) return;
+  const request = ++detailRequest;
+  try {
+    const result = await feedbackDirectory(versionId.value, recordOwner.value, linkedDepartment.value, false);
+    if (request === detailRequest && current === directory.value) current.details = result.details;
+  } catch {
+    ElMessage.warning('明细刷新失败，请稍后重新打开详情。');
+  }
+});
+onBeforeUnmount(() => detailChannel?.close());
 onMounted(async () => {
   void pptAnomalyPermissions().then(permissions => {
     canManage.value = permissions.canManageMaterials;
@@ -746,6 +775,15 @@ onMounted(async () => {
             <PptSlideViewer :page-no="item.pageNo"
               :request-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo, notificationDepartment) : undefined" />
           </div>
+          <section v-if="visibleDetails[item.id]?.length" class="slide-details">
+            <h4>明细</h4>
+            <ol>
+              <li v-for="(line, index) in visibleDetails[item.id]" :key="index">
+                <span v-if="visibleDetails[item.id].length > 1" class="detail-number" aria-hidden="true">{{ index + 1 }}</span>
+                <p>{{ line }}</p>
+              </li>
+            </ol>
+          </section>
           <section v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
             :class="{ 'is-unassigned': !handlersFor(item.id).length }"
             :aria-labelledby="`feedback-title-${item.id}`">
@@ -951,6 +989,31 @@ onMounted(async () => {
 .content { min-width: 0; flex: 1; overflow: auto; padding: clamp(12px, 1.8vw, 22px); }
 .feedback-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .feedback-column + .feedback-column { margin-top: 24px; padding-top: 20px; border-top: 1px solid #dfe6f0; }
+.slide-details {
+  padding: 12px clamp(12px, 1.5vw, 18px);
+  border: 1px solid #dce6f6;
+  border-radius: 8px;
+  background: #f7faff;
+  color: #263954;
+}
+.slide-details h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 15px; line-height: 22px; }
+.slide-details h4::before { content: ''; width: 3px; height: 14px; border-radius: 2px; background: #2856cb; }
+.slide-details ol { margin: 0; padding: 0; list-style: none; }
+.slide-details li { display: flex; align-items: flex-start; gap: 10px; }
+.slide-details li + li { margin-top: 6px; }
+.detail-number {
+  flex: none;
+  min-width: 20px;
+  box-sizing: border-box;
+  margin-top: 2px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: #e3edff;
+  color: #244fb9;
+  text-align: center;
+  font: 600 12px/20px system-ui, sans-serif;
+}
+.slide-details p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 24px; }
 .feedback-editors {
   display: grid;
   /* 共用姓名列，使多行输入框对齐，同时按实际文字宽度收紧。 */

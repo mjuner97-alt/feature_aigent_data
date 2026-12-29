@@ -239,6 +239,15 @@ public class PptAnomalyService {
         persistence.deleteBatchSlides(batchId);
         persistence.deleteBatchMailRecords(batchId);
         persistence.deleteBatchDetailLinks(batchId);
+        var detailPaths = persistence.detailPaths(batchId);
+        if (!detailPaths.isEmpty()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                /** 仅在批次删除提交后移除原表，回滚时保留文件。 */
+                @Override public void afterCommit() {
+                    detailPaths.forEach(path -> PptDetailService.remove(storageDir, path));
+                }
+            });
+        }
         persistence.deleteBatchVersions(batchId);
         persistence.deleteBatch(batchId);
     }
@@ -310,7 +319,7 @@ public class PptAnomalyService {
             // 每次成功上传独立计时，重新识别和编辑反馈均不延长期限。
             persistence.scheduleBatchArchive(batchId, uploadedAt.plusHours(120));
             long versionId = ((Number) row.get("id")).longValue();
-            return new Version(versionId, batchId, versionNo, resolvedName, fileName, "UPLOADED", uploadedAt, userId);
+            return new Version(versionId, batchId, versionNo, resolvedName, fileName, "UPLOADED", uploadedAt, userId, null, 0);
         } catch (IOException e) {
             throw new IllegalStateException("保存 PPT 失败", e);
         }
@@ -4044,6 +4053,9 @@ public class PptAnomalyService {
         }
     }
 
+    // 页眉说明可能跨行，前缀只匹配可选的中英文左括号，不要求首行出现右括号。
+    private static final java.util.regex.Pattern HEADER_NOTE_PREFIX = java.util.regex.Pattern.compile(
+            "(?i)[（(]?[\\s\\p{Zs}]*(?:AI[\\s\\p{Zs}]*生成|终稿[\\s\\p{Zs}]*(?:提交[\\s\\p{Zs}]*)?时间)");
     private static final java.util.regex.Pattern NUMBERED_HEADING = java.util.regex.Pattern.compile(
             "^[0-9]+(?:[\\p{javaWhitespace}\\p{Zs}]*[-－–—.．][\\p{javaWhitespace}\\p{Zs}]*[0-9]+)+[\\p{javaWhitespace}\\p{Zs}]*[^\\d\\s].*$");
     private static final java.util.regex.Pattern DOTTED_CHAPTER_NUMBER = java.util.regex.Pattern.compile(
@@ -4118,6 +4130,8 @@ public class PptAnomalyService {
                 String text = textShape.getText().replaceFirst("^[\\p{javaWhitespace}\\p{Zs}\\ufeff]+", "");
                 String[] lines = text.split("\\R", 2);
                 String firstLine = lines[0].strip();
+                // 在确定最靠上的标题行之前排除页眉说明，避免它遮住下方的章节标题。
+                if (HEADER_NOTE_PREFIX.matcher(firstLine).lookingAt()) continue;
                 // 同一标题框可能先写编号再换行写标题，合并两行以保留编号后的文字。
                 if (lines.length > 1 && DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches()) {
                     String nextLine = lines[1].stripLeading().split("\\R", 2)[0].strip();
@@ -4264,8 +4278,12 @@ public class PptAnomalyService {
 
     /** 将对象序列化为 JSON，序列化失败时抛出业务运行异常。 */
     private String write(Object value) { try { return mapper.writeValueAsString(value); } catch (Exception e) { throw new IllegalStateException(e); } }
+    Path materialStorage() {
+        return storageDir;
+    }
+
     /** 目录和权限判断需要非空列表，历史 JSON 中的 null 不能作为部门或人员参与匹配。 */
-    private List<String> readList(String value) {
+    List<String> readList(String value) {
         if (value == null || value.isBlank()) return List.of();
         try {
             List<String> values = mapper.readValue(value, new TypeReference<>() {});

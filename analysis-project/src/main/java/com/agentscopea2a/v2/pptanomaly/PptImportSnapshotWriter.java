@@ -72,7 +72,7 @@ final class PptImportSnapshotWriter {
         rejectDuplicates(pages);
     }
 
-    private static String titleKey(String title) {
+    static String titleKey(String title) {
         return title == null ? "" : title.replace('（', '(').replace('）', ')')
                 .replaceAll("^[\\s\\p{Z}\\uFEFF]+|[\\s\\p{Z}\\uFEFF]+$", "");
     }

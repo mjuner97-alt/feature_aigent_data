@@ -12,6 +12,24 @@ import org.apache.ibatis.annotations.Param;
 
 /** 例会材料持久化接口，对应 PptAnomalyMapper.xml 中的配置、批次、识别、分派、反馈和通知 SQL。 */
 public interface PptAnomalyMapper {
+    /** 过滤后用于 Excel 匹配的页面和分派部门。 */
+    record DetailTarget(int page, String title, String departments) {}
+    /** 按版本 ID 返回有效事项的匹配字段，按事项 ID 稳定排序。 */
+    List<DetailTarget> detailTargets(@Param("id") long id);
+
+    /** 仅供管理操作使用的原件引用及并发控制信息。 */
+    record DetailFile(String status, String name, String path, long revision) {}
+    /** 按版本 ID 获取当前明细摘要，不存在返回 null。 */
+    DetailFile detailFile(@Param("id") long id);
+    /** 按版本 ID 读取一次明细 JSON，未导入时返回 null。 */
+    String detailContent(@Param("id") long id);
+    /** 按批次 ID 返回删除提交后需清理的明细相对路径。 */
+    List<String> detailPaths(@Param("batch") long batch);
+    /** 更新指定版本的原名、相对路径、正文和操作人，预期修订号或状态不符时返回零。 */
+    int replaceDetails(@Param("id") long id, @Param("revision") long revision, @Param("name") String name,
+                       @Param("path") String path, @Param("content") String content, @Param("user") String user);
+
+
     /** 判断同一批次是否没有更晚的已识别版本，调用方另行校验当前版本状态。 */
     boolean isLatestAnalyzedVersion(@Param("id") long versionId);
 

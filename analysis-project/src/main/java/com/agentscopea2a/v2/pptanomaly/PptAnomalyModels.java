@@ -16,7 +16,7 @@ public final class PptAnomalyModels {
                                String uploadedBy, boolean archived) {}
     /** 同一批次下的一次独立上传版本。 */
     public record Version(long id, long batchId, int versionNo, String versionName, String fileName,
-                          String status, LocalDateTime uploadedAt, String uploadedBy) {}
+                          String status, LocalDateTime uploadedAt, String uploadedBy, String detailFileName, long detailRevision) {}
     /** 反馈事项及当前用户是否可编辑的展示数据。 */
     public record Finding(long id, int sequenceNo, int pageNo, String title, String chapter,
                           String sourceText, String anomalyKeyword, List<String> departments,

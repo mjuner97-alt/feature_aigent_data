@@ -3,7 +3,7 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { ArrowDown, InfoFilled, Plus, Search, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
+import { ArrowDown, Document, Download, InfoFilled, Plus, Refresh, Search, Switch, Upload, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, setBatchArchived, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
@@ -18,6 +18,8 @@ import PptPreviewPdfDialog from '../../components/ppt/PptPreviewPdfDialog.vue';
 import PptReRecognitionDialog from '../../components/ppt/PptReRecognitionDialog.vue';
 import PptRecognitionSettings from '../../components/ppt/PptRecognitionSettings.vue';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
+import PptDetailsDialog from '../../components/ppt/PptDetailsDialog.vue';
+import { downloadPptDetails } from '../../api/pptAnomaly';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 import { getLoggedInUser } from '../../utils/auth';
 
@@ -47,10 +49,24 @@ const batchActionPending = computed(() => deletingBatchId.value !== undefined ||
 const error = ref('');
 const query = ref('');
 const dialog = ref(false);
+const detailInput = ref<HTMLInputElement>();
+const detailFile = ref<File>();
+const detailTarget = ref<{ version: PptVersion; batch: string; file?: File }>();
+
+
+/** 历史版本原表只通过受权限保护的下载接口取得。 */
+async function downloadDetails(version: PptVersion) {
+  try {
+    await downloadPptDetails(version);
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '下载明细失败');
+  }
+}
 const uploadError = ref('');
 const mode = ref<'new' | 'existing'>('new');
 const fixedBatch = ref(false);
 const batchId = ref<number>();
+watch([mode, batchId, dialog], () => { detailFile.value = undefined; });
 const batchName = ref('');
 const materialTypes = ref<PptMaterialTypeOption[]>([]);
 const materialType = ref('');
@@ -946,22 +962,31 @@ async function confirmReview() {
     } else if (selectedFile && (mode.value === 'new' || selectedBatchId !== undefined)) {
       const batch = mode.value === 'new' ? { batchName: batchName.value.trim() } : { batchId: selectedBatchId! };
       // 已有批次由服务端读取其材料类型，避免上传表单覆盖批次配置。
-      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
+      const saved = await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
         mode.value === 'new' ? materialType.value : undefined, {
         cloudDocFeedback: notificationFields.value?.feedbackAddress && cloudDocFeedback.value,
         newsUrl: notificationFields.value?.newsAddress ? newsUrl.value.trim() : undefined,
         detailUrl: notificationFields.value?.detailAddress ? detailUrl.value.trim() : undefined,
         contactImage: notificationFields.value?.materialContact ? contactImage.value : undefined,
       });
+      // PPT 已独立提交，后续失败只重试此版本的 Excel。
+      if (detailFile.value) {
+        detailTarget.value = { version: saved, batch: mode.value === 'new' ? batchName.value : selectedBatch.value?.name || '', file: detailFile.value };
+      }
     } else {
       return;
     }
     query.value = '';
-    await refresh();
     dialog.value = false;
+    await refresh();
   } catch (cause) {
-    reviewError.value = cause instanceof Error && cause.message !== 'Failed to fetch'
-      ? cause.message : '保存失败，请检查网络连接后再保存。';
+    if (cause instanceof TypeError || cause instanceof SyntaxError) {
+      dialog.value = false;
+      await refresh();
+      ElMessage.warning('保存结果未收到，请核对材料列表和历史版本，避免重复上传。已保存的版本可从历史版本补传明细。');
+    } else {
+      reviewError.value = cause instanceof Error ? cause.message : '保存失败，请稍后重试。';
+    }
   } finally {
     recognitionMask.close();
     busy.value = false;
@@ -1151,7 +1176,7 @@ onMounted(async () => {
         </el-button>
       </template>
     </el-dialog>
-    <el-drawer :model-value="!!historyBatch" title="历史版本" size="min(860px, 100%)"
+    <el-drawer :model-value="!!historyBatch" title="历史版本" size="min(960px, 100%)"
       @update:model-value="(open: boolean) => { if (!open) historyBatch = undefined }">
       <template v-if="historyBatch">
         <div class="history-summary">
@@ -1172,21 +1197,35 @@ onMounted(async () => {
               </div>
             </template>
           </el-table-column>
-          <el-table-column prop="fileName" label="原文件" min-width="140" show-overflow-tooltip />
-          <el-table-column label="上传时间" width="155">
+          <el-table-column prop="fileName" label="PPT 原文件" min-width="140" show-overflow-tooltip />
+          <el-table-column label="上传时间" width="185">
             <template #default="{ row }">{{ dateText(row.uploadedAt) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="188">
+          <el-table-column label="操作" width="168" fixed="right">
             <template #default="{ row }">
               <div class="history-actions">
                 <!-- 暂时隐藏历史版本中的调整经办人入口。
                 <el-button v-if="row.status === 'ANALYZED'" link type="primary"
                   @click="openVersionAssignments(row.id, row.versionNo)">调整经办人</el-button> -->
-                <el-button link type="primary" @click="download(row)">下载原件</el-button>
-                <el-button v-if="row.uploadedBy === getLoggedInUser()?.userId" link type="primary"
-                  @click="pdfVersion = row">上传预览 PDF</el-button>
-                <el-button v-if="row.id === latestAnalyzedVersion" link type="primary"
-                  @click="openReRecognition(row.id, row.versionNo, row.fileName)">重新识别</el-button>
+                <el-button link type="primary" :title="row.fileName" @click="download(row)">下载原件</el-button>
+                <el-dropdown v-if="row.status === 'ANALYZED' || row.detailFileName || row.uploadedBy === getLoggedInUser()?.userId"
+                  trigger="click" placement="bottom-end" :show-arrow="false" popper-class="ppt-version-menu">
+                  <el-button link type="primary" class="history-more">更多<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-if="row.status === 'ANALYZED'" :icon="row.detailRevision ? Switch : Upload"
+                        @click="detailTarget = { version: row, batch: historyBatch?.name || '' }">
+                        {{ row.detailRevision ? '替换明细 Excel' : '上传明细 Excel' }}
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="row.detailFileName" :title="row.detailFileName" :icon="Download"
+                        @click="downloadDetails(row)">下载明细 Excel</el-dropdown-item>
+                      <el-dropdown-item v-if="row.uploadedBy === getLoggedInUser()?.userId" :icon="Document"
+                        @click="pdfVersion = row">上传 PPT 预览文件（PDF）</el-dropdown-item>
+                      <el-dropdown-item v-if="row.id === latestAnalyzedVersion" :icon="Refresh" divided
+                        @click="openReRecognition(row.id, row.versionNo, row.fileName)">按当前规则重新识别事项</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </template>
           </el-table-column>
@@ -1195,6 +1234,8 @@ onMounted(async () => {
     </el-drawer>
     <PptReRecognitionDialog v-if="reRecognition" :key="reRecognition.versionId" v-bind="reRecognition"
       @applied="refresh" @close="reRecognition = undefined" />
+    <PptDetailsDialog v-if="detailTarget" :key="detailTarget.version.id" v-bind="detailTarget" @close="detailTarget = undefined"
+      @refresh="loadHistory" />
     <PptPreviewPdfDialog v-if="pdfVersion" :key="pdfVersion.id" :version="pdfVersion" @close="pdfVersion = undefined" />
     <PptVersionAssignmentsDialog v-if="assignmentVersion" :key="assignmentVersion.id"
       :version-id="assignmentVersion.id" :version-no="assignmentVersion.versionNo"
@@ -1281,6 +1322,18 @@ onMounted(async () => {
               </div>
               <div id="ppt-file-hint" class="file-hint">支持 .pptx 格式</div>
             </div>
+          </div>
+        </el-form-item>
+        <el-form-item label="明细 Excel（可选）">
+          <div>
+            <input ref="detailInput" type="file" accept=".xlsx,.xls" hidden :disabled="busy"
+              @change="detailFile = readSelectedFile($event) ?? detailFile" />
+            <div class="file-picker-row">
+              <button type="button" class="file-picker-button" :disabled="busy" @click="detailInput?.click()">{{ detailFile ? '更换文件' : '选择文件' }}</button>
+              <span class="file-picker-name">{{ detailFile?.name || '未选择文件' }}</span>
+              <el-button v-if="detailFile" link type="danger" :disabled="busy" @click="detailFile = undefined">移除</el-button>
+            </div>
+            <div class="file-hint">支持 .xlsx、.xls，最大 10 MB。工作表以部门命名，包含「标题」「补充说明」两列。</div>
           </div>
         </el-form-item>
         <el-form-item label="预览 PDF（可选）">
@@ -1633,6 +1686,30 @@ onMounted(async () => {
   </div>
 </template>
 
+<style>
+/* 下拉层挂载到 body，仅为历史版本菜单设置样式。 */
+.el-popper.ppt-version-menu {
+  border: 1px solid #dfe6f1;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px #1836631a, 0 2px 6px #1836630a;
+}
+.ppt-version-menu .el-dropdown-menu { padding: 6px; border-radius: 10px; }
+.ppt-version-menu .el-dropdown-menu__item {
+  padding: 9px 12px;
+  border-radius: 6px;
+  color: #30435f;
+  font-size: 14px;
+  line-height: 20px;
+}
+.ppt-version-menu .el-dropdown-menu__item .el-icon { margin-right: 10px; font-size: 16px; color: #607899; }
+.ppt-version-menu .el-dropdown-menu__item:not(.is-disabled):is(:hover, :focus) {
+  background: #edf3ff;
+  color: #2454c6;
+}
+.ppt-version-menu .el-dropdown-menu__item:is(:hover, :focus) .el-icon { color: inherit; }
+.ppt-version-menu .el-dropdown-menu__item--divided { margin: 5px 10px; border-color: #e5ebf4; }
+</style>
+
 <style scoped>
 .history-summary {
   display: flex;
@@ -1648,8 +1725,11 @@ onMounted(async () => {
 .history-summary span { color: var(--el-text-color-secondary); font-size: 13px; }
 .history-error { display: flex; flex-wrap: wrap; gap: 12px; }
 .history-table { border: 1px solid var(--el-border-color-light); border-radius: 8px; }
-.history-version, .history-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.history-version { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.history-actions { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
 .history-actions :deep(.el-button) { flex: none; margin-left: 0; white-space: nowrap; }
+.history-more[aria-expanded="true"] { background: #edf3ff; color: #2454c6; }
+.history-more[aria-expanded="true"] .el-icon { transform: rotate(180deg); }
 .import-steps { margin-block: 12px; }
 #ppt-review-heading:focus { outline: none; }
 .review-error { margin-bottom: 12px; }

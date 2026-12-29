@@ -462,33 +462,35 @@ public class HtmlReportRenderer {
                 .replace("@@PADDING@@", includeToc || layout == Layout.LONG_TASK_NODE
                         ? "0px" : "var(--report-frame-padding)");
         if (layout == Layout.LONG_TASK_SUMMARY) {
-            // 左右预留等宽空间，右侧文案不会把主标题挤偏。窄屏按正文实际宽度换行。
+            // 主标题独占正文宽度，指标入口靠右另起一行，长标题换行时也能保持间距。
             return css + """
-                    #report { container-type: inline-size; }
                     #report .report-title-row {
-                        display: grid;
-                        grid-template-columns: 10em minmax(0, 1fr) 10em;
-                        align-items: center;
-                        margin: 16px 0 24px;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 8px;
+                        margin: 16px 0 20px;
                     }
                     #report .report-title-row .report-outline-title {
-                        grid-column: 2;
                         margin: 0;
                         padding: 0;
                         overflow-wrap: anywhere;
                     }
                     #report .report-title-row .report-metric-info {
-                        grid-column: 3;
-                        justify-self: end;
-                        color: #c00000;
-                        margin-right: 12px;
-                        text-decoration: none;
+                        align-self: flex-end;
+                        color: #1d4ed8;
+                        text-decoration: underline;
+                        text-underline-offset: 4px;
+                        text-decoration-thickness: 1px;
                     }
-                    #report .report-title-row .report-metric-info:hover { text-decoration: underline; }
-                    @container (max-width: 48em) {
-                        #report .report-title-row { grid-template-columns: 1fr; gap: 6px; }
-                        #report .report-title-row .report-outline-title,
-                        #report .report-title-row .report-metric-info { grid-column: 1; }
+                    #report .report-title-row .report-metric-info:hover { color: #1e40af; }
+                    /* 手机保留目录导航，同时给标题和指标入口留出可读宽度。 */
+                    @media (max-width: 640px) {
+                        body[data-report-summary] {
+                            --report-toc-width: 32vw;
+                            --report-toc-gap: 4px;
+                            --report-content-offset: calc(var(--report-toc-width) + var(--report-toc-gap));
+                        }
+                        #report-toc { padding-inline: 4px; }
                     }
                     """;
         }

@@ -348,6 +348,7 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
   if (!includeOriginalTitles) query.set('includeOriginalTitles', 'false');
   return parse<{
     fileName: string; materialMailLabel: string; archived: boolean; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
+    details: Partial<Record<number, { department: string; lines: string[] }[]>>;
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
@@ -768,6 +769,24 @@ export async function downloadVersion(version: Pick<PptVersion, 'id'> & Partial<
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 /** 将 PPT 原件上传为批次的新版本。 */
+/** 版本明细预检及提交共用同一文件和修订号，确认码仅对预检内容有效。 */
+export async function importPptDetails(version: PptVersion, file: File, confirmation?: string) {
+  const body = new FormData();
+  body.append('file', file);
+  body.append('revision', String(version.detailRevision ?? 0));
+  if (confirmation) body.append('confirmation', confirmation);
+  return parse<{
+    sheets: number; skippedSheets: string[]; total: number; matched: number; unmatched: number; saved: boolean; message: string;
+    issues: { sheet: string; row: number; title: string; reason: string }[];
+    removed: Record<string, number>; confirmation?: string;
+  }>(await fetch(`${base}/versions/${version.id}/details`, { method: 'POST', headers: headers(), body }));
+}
+
+/** 下载该版本最近一次成功导入的原表，文件名取自服务端。 */
+export async function downloadPptDetails(version: PptVersion) {
+  await downloadResultWord(`${base}/versions/${version.id}/details/file`, version.detailFileName || '明细.xlsx');
+}
+
 export async function uploadVersion(batchId: number, file: File, versionName?: string) {
   const body = new FormData();
   body.append('file', file);

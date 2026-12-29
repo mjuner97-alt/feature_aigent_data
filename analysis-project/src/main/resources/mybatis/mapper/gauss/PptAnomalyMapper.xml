@@ -1018,7 +1018,39 @@
 
     <!-- 按版本号倒序查询批次中的材料版本。 -->
     <select id="versions" resultType="com.agentscopea2a.v2.pptanomaly.PptAnomalyModels$Version">
-        SELECT id,batch_id,version_no,version_name,file_name,status,uploaded_at,uploaded_by FROM digital_qa_ppt_material_version WHERE batch_id=#{id} ORDER BY version_no DESC
+        SELECT id,batch_id,version_no,version_name,file_name,status,uploaded_at,uploaded_by,
+               detail_file_name,COALESCE(detail_revision,0) AS detail_revision
+        FROM digital_qa_ppt_material_version WHERE batch_id=#{id} ORDER BY version_no DESC
+    </select>
+
+    <!-- 下载与导入只读取版本状态和明细摘要。 -->
+    <select id="detailFile" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DetailFile">
+        SELECT status,detail_file_name AS name,detail_file_path AS path,COALESCE(detail_revision,0) AS revision
+        FROM digital_qa_ppt_material_version WHERE id=#{id}
+    </select>
+    <!-- 只在展示或导入覆盖时按版本主键读取正文。 -->
+    <select id="detailContent" resultType="string">
+        SELECT detail_content FROM digital_qa_ppt_material_version WHERE id=#{id}
+    </select>
+    <!-- 批次删除前收集所有版本的明细原件路径。 -->
+    <select id="detailPaths" resultType="string">
+        SELECT detail_file_path FROM digital_qa_ppt_material_version
+        WHERE batch_id=#{batch} AND length(detail_file_path) > 0
+    </select>
+    <!-- 仅替换同一已识别版本的明细，不写入任何反馈字段。 -->
+    <update id="replaceDetails">
+        UPDATE digital_qa_ppt_material_version
+        SET detail_file_name=#{name}, detail_file_path=#{path}, detail_content=#{content},
+            detail_revision=COALESCE(detail_revision,0)+1, detail_uploaded_by=#{user}, detail_uploaded_at=CURRENT_TIMESTAMP
+        WHERE id=#{id} AND status='ANALYZED'
+          AND COALESCE(detail_revision,0)=#{revision}
+    </update>
+    <!-- 读取有效事项用于明细匹配，排除已删除和移出识别范围的记录。 -->
+    <select id="detailTargets" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$DetailTarget">
+        SELECT s.page_no, f.title, f.auto_departments
+        FROM digital_qa_ppt_finding f JOIN digital_qa_ppt_slide s ON s.id=f.slide_id
+        WHERE f.version_id=#{id} AND f.status NOT IN ('DELETED','NOT_MATCHED')
+        ORDER BY f.id
     </select>
 
     <!-- 按当前用户汇总各版本的本人事项及待反馈数量。 -->

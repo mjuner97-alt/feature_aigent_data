@@ -42,17 +42,19 @@ public class PptAnomalyController {
     private final PptFeedbackNotifier notifier;
     private final PptResultService results;
     private final PptResultWordWriter writer;
+    private final PptDetailService details;
 
     /** 装配材料业务服务、规则引擎及用户部门查询依赖。 */
     public PptAnomalyController(PptAnomalyService service, PptRuleEngine ruleEngine,
                                 DeveloperPlPersonInfoMapper people, PptFeedbackNotifier notifier,
-                                PptResultService results, PptResultWordWriter writer) {
+                                PptResultService results, PptResultWordWriter writer, PptDetailService details) {
         this.service = service;
         this.ruleEngine = ruleEngine;
         this.people = people;
         this.notifier = notifier;
         this.results = results;
         this.writer = writer;
+        this.details = details;
     }
 
     /** 返回当前用户的部门和可访问材料版本，供反馈页初始化。 */
@@ -387,7 +389,8 @@ public class PptAnomalyController {
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
             boolean departmentViewOnly, LocalDateTime notificationSentAt,
-            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType) {}
+            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType,
+            Map<Long, List<PptDetailService.View>> details) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -421,13 +424,14 @@ public class PptAnomalyController {
                 handlers, service.feedbackEditors(versionId, handlers),
                 service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
                 service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed,
-                service.titleHandlerMaterialType(versionId));
+                service.titleHandlerMaterialType(versionId),
+                results.directoryDetails(versionId, departmentFindings, scope.detailDepartments()));
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
                                  List<PptAnomalyModels.Finding> departmentFindings,
                                  List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
-                                 boolean departmentViewOnly) {}
+                                 boolean departmentViewOnly, java.util.Set<String> detailDepartments) {}
 
     /** 计算登录用户、共享部门链接和筛选条件共同允许的反馈范围。 */
     private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId,
@@ -470,9 +474,18 @@ public class PptAnomalyController {
                 .filter(item -> myAssignmentIds.contains(item.id())).toList();
         var myPending = myAssigned.stream()
                 .filter(item -> "PENDING_FEEDBACK".equals(item.status())).toList();
+        // 多部门事项的经办权限不能自动扩展到其他部门的 Excel 内容。
+        var detailDepartments = new LinkedHashSet<>(departments);
+        assigned.stream().filter(item -> item.departments().size() == 1)
+                .forEach(item -> detailDepartments.addAll(item.departments()));
+        if (department != null) {
+            if (departmentLink || canViewAll) detailDepartments.add(department);
+            detailDepartments.retainAll(List.of(department));
+        }
         return new FeedbackScope(fileName, canViewAll,
                 department == null ? List.copyOf(visibleDepartments) : List.of(department), assigned, departmentFindings,
-                myPending, myAssigned, departmentViewOnly);
+                myPending, myAssigned, departmentViewOnly,
+                canViewAll && department == null ? null : detailDepartments);
     }
 
     /** 按所选可见范围导出分析 Word，并使用对应部门命名。 */
@@ -499,7 +512,7 @@ public class PptAnomalyController {
             var departments = items.stream().flatMap(item -> item.departments().stream()).distinct().toList();
             departmentLabel = departments.size() == 1 ? departments.get(0) : "多部门";
         }
-        return PptResultController.wordResponse(report, writer, userId, departmentLabel);
+        return PptResultController.wordResponse(report, writer, userId, departmentLabel, results.wordDetails(report, directory.detailDepartments()));
     }
 
     public record FeedbackNotification(List<String> to, List<String> cc) {}
@@ -605,6 +618,27 @@ public class PptAnomalyController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
         return Map.of("text", service.feedbackReminderText(versionId));
+    }
+
+    /** 为已识别版本导入 Excel，按预期修订号和可选确认码返回统计或预检结果，冲突时拒绝写入。 */
+    @PostMapping(value = "/versions/{versionId}/details", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public PptDetailService.Result uploadDetails(@PathVariable long versionId, @RequestPart MultipartFile file,
+            @RequestParam long revision, @RequestParam(required = false) String confirmation,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) throws java.io.IOException {
+        requireUser(userId);
+        return details.upload(versionId, userId, file, revision, confirmation);
+    }
+
+    /** 向当前版本管理人返回最新成功导入的 Excel 原件，无文件时返回 404。 */
+    @GetMapping("/versions/{versionId}/details/file")
+    public ResponseEntity<byte[]> downloadDetails(@PathVariable long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) throws java.io.IOException {
+        requireUser(userId);
+        var file = details.download(versionId, userId);
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(file.name(), StandardCharsets.UTF_8).build().toString()).body(file.bytes());
     }
 
     /** 在当前用户权限范围内下载 PPT 原件。 */
@@ -848,7 +882,7 @@ public class PptAnomalyController {
         service.confirmConfiguredImport(version.id(), userId, assignments);
         ruleEngine.analyze(version.id());
         return new Version(version.id(), version.batchId(), version.versionNo(), version.versionName(),
-                version.fileName(), "ANALYZED", version.uploadedAt(), version.uploadedBy());
+                version.fileName(), "ANALYZED", version.uploadedAt(), version.uploadedBy(), null, 0);
     }
 
     /** 确认参数，包含预览修订和操作人勾选重新确认的事项键。 */
