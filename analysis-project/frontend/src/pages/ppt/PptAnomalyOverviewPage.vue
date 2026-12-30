@@ -5,7 +5,7 @@ import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'v
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Clock, InfoFilled, Message } from '@element-plus/icons-vue';
+import { Clock, EditPen, InfoFilled, Message } from '@element-plus/icons-vue';
 import { editPptDetail, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
   searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFindingFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
@@ -821,7 +821,7 @@ onMounted(async () => {
               <li v-for="(line, index) in visibleDetails[item.id]" :key="index">
                 <span v-if="visibleDetails[item.id].length > 1" class="detail-number" aria-hidden="true">{{ index + 1 }}</span>
                 <p>{{ line.text }}</p>
-                <el-button v-if="directory?.canEditDetails && !readOnly" link type="primary"
+                <el-button v-if="directory?.canEditDetails && !readOnly" link type="primary" :icon="EditPen"
                   @click="detailEdit = { ...line, original: line.text }">编辑</el-button>
               </li>
             </ol>
@@ -874,14 +874,23 @@ onMounted(async () => {
       :title-handler-material-type="directory?.titleHandlerMaterialType"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
       @close="assignmentDialog = undefined" @saved="assignmentSaved" @reload="refreshAssignment" />
-    <el-dialog :model-value="!!detailEdit" title="编辑明细" width="min(560px, 94vw)" append-to-body
+    <el-dialog :model-value="!!detailEdit" title="编辑明细" class="ppt-dialog ppt-batch-dialog"
+      width="min(720px, 95vw)" align-center append-to-body
       :close-on-click-modal="false" :show-close="!detailSaving" :close-on-press-escape="!detailSaving"
       @close="detailEdit = undefined">
-      <template v-if="detailEdit">
-        <p>第 {{ detailEdit.page }} 页 · {{ detailEdit.department }}　保存后仅更新页面明细，Excel 原件保持不变。</p>
-        <el-input v-model="detailEdit.text" aria-label="明细内容" type="textarea" :rows="6"
-          :disabled="detailSaving" maxlength="10000" show-word-limit />
-      </template>
+      <div v-if="detailEdit" class="detail-editor">
+        <div class="detail-context">
+          <el-tag type="primary" effect="light">第 {{ detailEdit.page }} 页</el-tag>
+          <strong>{{ detailEdit.department }}</strong>
+        </div>
+        <label for="ppt-detail-text">明细内容</label>
+        <el-input id="ppt-detail-text" v-model="detailEdit.text" type="textarea" :rows="9"
+          placeholder="请输入明细内容" :disabled="detailSaving" maxlength="10000" show-word-limit />
+        <div class="detail-hint">
+          <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+          保存后仅更新页面明细，Excel 原件保持不变。
+        </div>
+      </div>
       <template #footer>
         <el-button :disabled="detailSaving" @click="detailEdit = undefined">取消</el-button>
         <el-button type="primary" :loading="detailSaving" :disabled="!detailEdit?.text.trim() || readOnly || !directory?.canEditDetails"
@@ -1045,6 +1054,28 @@ onMounted(async () => {
 .content { min-width: 0; flex: 1; overflow: auto; padding: clamp(12px, 1.8vw, 22px); }
 .feedback-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .feedback-column + .feedback-column { margin-top: 24px; padding-top: 20px; border-top: 1px solid #dfe6f0; }
+.detail-editor { color: #263954; line-height: 1.6; }
+.detail-context {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #f4f7fc;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+.detail-context .el-tag { flex-shrink: 0; }
+.detail-editor label { display: block; margin-bottom: 8px; font-weight: 600; }
+.detail-editor :deep(.el-textarea__inner) {
+  padding: 12px 14px 30px;
+  border-radius: 8px;
+  font-size: 15px;
+  line-height: 1.7;
+}
+.detail-hint { display: flex; gap: 6px; margin-top: 10px; color: #5b6e88; font-size: 13px; }
+.detail-hint .el-icon { margin-top: 3px; color: var(--el-color-primary); }
 .slide-details {
   padding: 12px clamp(12px, 1.5vw, 18px);
   border: 1px solid #dce6f6;

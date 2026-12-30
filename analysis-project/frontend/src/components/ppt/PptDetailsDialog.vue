@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 单次操作绑定一个已保存版本，允许独立重试、预检覆盖和查看逐行问题。 */
-import { ref } from 'vue';
+import { nextTick, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { importPptDetails, PptApiError } from '../../api/pptAnomaly';
 import type { PptVersion } from '../../types/pptAnomaly';
@@ -14,6 +14,15 @@ const busy = ref(false);
 const stale = ref(false);
 const error = ref('');
 const page = ref(1);
+const pageSize = 5;
+const issueSection = ref<HTMLElement>();
+
+/** 长标题和窄屏会使每页高度不同，换页后从第一条问题开始核对。 */
+async function showIssuePage(current: number) {
+  page.value = current;
+  await nextTick();
+  issueSection.value?.scrollIntoView({ block: 'start' });
+}
 
 /** 更换文件后丢弃前一次预检，不能沿用确认码。 */
 function choose(event: Event) {
@@ -72,60 +81,134 @@ defineExpose({ importAttachedFile });
 </script>
 
 <template>
-  <el-dialog :model-value="visible" append-to-body align-center width="min(680px, 95vw)"
+  <el-dialog :model-value="visible" append-to-body align-center class="ppt-dialog ppt-batch-dialog" width="min(940px, 95vw)"
     :title="result?.saved ? '明细导入结果' : version.detailRevision ? '替换明细 Excel' : '上传明细 Excel'" :show-close="!busy"
     :close-on-click-modal="false" :close-on-press-escape="!busy" @close="emit('close')">
     <div class="details-import">
-      <strong>{{ batch }} · V{{ version.versionNo }} · {{ version.fileName }}（版本 ID {{ version.id }}）</strong>
-      <span v-if="file">PPT 已保存，无需再次提交材料。</span>
+      <div class="file-info">
+        <strong>{{ batch }} · V{{ version.versionNo }} · {{ version.fileName }}</strong>
+        <span>版本 ID {{ version.id }}</span>
+      </div>
+      <div v-if="selected" class="file-info">
+        <span>{{ result?.saved ? '明细文件' : '新文件' }}</span>{{ selected.name }}
+      </div>
+      <span v-if="file && !result?.saved">PPT 已保存，无需再次提交材料。</span>
       <template v-if="version.detailRevision && !result?.saved">
-        <span>原表　{{ version.detailFileName }}</span>
+        <span>当前文件　{{ version.detailFileName }}</span>
         <el-alert type="warning" :closable="false" title="本次将替换该版本全部部门的明细，新文件未包含的部门和标题将不再显示明细。" />
       </template>
       <template v-if="!result?.saved && !stale">
-        <span>工作表名须包含当前材料类型配置的完整部门名，例如“杭州开发一部1228”。每张表只写一个部门，填写「页码」「补充说明」。同页多行按顺序合并展示。Excel 最大 10 MB。</span>
-        <span>请按当前版本的 PPT 原始页码填写（从 1 开始，含跳过页）。调整页面后请更新页码并重新上传。未填页码时仅匹配唯一标题。</span>
+        <span>支持 .xlsx 和 .xls 格式，文件大小不超过 10 MB。</span>
+        <span>请为每个部门单独建一张工作表，表名中须包含部门全称，例如“杭州开发一部1228”。每行填写「页码」和「补充说明」。</span>
+        <span>页码按 PPT 原始顺序从 1 开始计算，跳过的页面也要计入。同一页的多条说明会按填写顺序合并展示。</span>
         <input type="file" accept=".xlsx,.xls" aria-label="选择明细 Excel" :disabled="busy" @change="choose" />
       </template>
-      <span v-if="selected">新文件　{{ selected.name }}</span>
       <el-alert v-if="error" type="error" :title="error" :closable="false" />
       <template v-if="result">
-        <el-alert :type="result.saved ? 'success' : 'warning'" :closable="false"
-          :title="(file && !result.saved && !result.confirmation ? 'PPT 已保存，明细导入失败。' : '') + result.message" />
-        <span>工作表共 {{ result.sheets }} 张　有效 {{ result.sheets - result.skippedSheets.length }} 张　跳过 {{ result.skippedSheets.length }} 张</span>
-        <details v-if="result.skippedSheets.length">
-          <summary>查看跳过的工作表（未匹配部门、隐藏或空白）</summary>
-          {{ result.skippedSheets.join('、') }}
-        </details>
-        <span>非空明细 {{ result.total }} 行　匹配 {{ result.matched }} 行　未匹配 {{ result.unmatched }} 行</span>
+        <el-alert :type="result.saved ? 'success' : 'warning'" show-icon :closable="false"
+          :title="(file && !result.saved && !result.confirmation ? 'PPT 已保存，明细导入失败。' : '') + result.message"
+          :description="file && result.saved ? 'PPT 已保存，无需再次提交材料。' : undefined" />
+        <div class="statistics">
+          <div>非空明细<strong>{{ result.total }}</strong>行</div>
+          <div>已匹配<strong class="matched">{{ result.matched }}</strong>行</div>
+          <div>未匹配<strong :class="{ unmatched: result.unmatched }">{{ result.unmatched }}</strong>行</div>
+        </div>
+        <div class="sheet-summary">
+          <span>工作表共 {{ result.sheets }} 张，有效 {{ result.sheets - result.skippedSheets.length }} 张</span>
+          <details v-if="result.skippedSheets.length">
+            <summary>查看跳过的 {{ result.skippedSheets.length }} 张工作表</summary>
+            <div class="skipped">未匹配部门、隐藏或空白的工作表<br>{{ result.skippedSheets.join('、') }}</div>
+          </details>
+          <span v-else>跳过 0 张</span>
+        </div>
         <div v-if="result.confirmation && Object.keys(result.removed).length">
-          将移除的旧明细
+          将移除的明细
           <el-tag v-for="(count, dept) in result.removed" :key="dept" type="danger">{{ dept }} {{ count }} 条</el-tag>
         </div>
-        <template v-if="result.issues.length">
-          <span v-if="result.unmatched > result.issues.length">仅列出前 {{ result.issues.length }} 条问题</span>
-          <el-table :data="result.issues.slice((page - 1) * 10, page * 10)" max-height="260" size="small">
-            <el-table-column prop="sheet" label="工作表" />
-            <el-table-column prop="row" label="行号" width="65" />
-            <el-table-column prop="title" label="页码 / 标题" show-overflow-tooltip />
-            <el-table-column prop="reason" label="原因" width="190" />
-          </el-table>
-          <el-pagination v-model:current-page="page" hide-on-single-page layout="prev, pager, next" :total="result.issues.length" :page-size="10" />
-        </template>
+        <section v-if="result.issues.length" ref="issueSection">
+          <h3>问题明细 <small v-if="result.unmatched > result.issues.length">仅列出前 {{ result.issues.length }} 条问题</small></h3>
+          <table aria-label="问题明细">
+            <thead><tr><th>工作表</th><th>行号</th><th>页码 / 标题</th><th>原因</th></tr></thead>
+            <tbody>
+              <tr v-for="(issue, index) in result.issues.slice((page - 1) * pageSize, page * pageSize)" :key="index">
+                <td data-label="工作表">{{ issue.sheet }}</td>
+                <td data-label="行号">{{ issue.row }}</td>
+                <td data-label="页码 / 标题">{{ issue.title }}</td>
+                <td data-label="原因">{{ issue.reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
       </template>
     </div>
     <template #footer>
-      <el-button :disabled="busy" @click="emit('close')">关闭</el-button>
-      <el-button v-if="!result?.saved && !stale" :type="result?.confirmation ? 'danger' : 'primary'"
-        :disabled="!selected" :loading="busy" @click="submit">
-        {{ result?.confirmation ? (result.total ? '确认覆盖' : '确认清空全部明细') : version.detailRevision ? '预检更新' : error ? '重试明细' : '导入明细' }}
-      </el-button>
+      <div class="import-actions">
+        <el-pagination v-if="result && result.issues.length > pageSize" :current-page="page"
+          @update:current-page="showIssuePage"
+          layout="prev, pager, next" :pager-count="5" :total="result.issues.length" :page-size="pageSize" />
+        <div>
+          <el-button :disabled="busy" @click="emit('close')">关闭</el-button>
+          <el-button v-if="!result?.saved && !stale" :type="result?.confirmation ? 'danger' : 'primary'"
+            :disabled="!selected" :loading="busy" @click="submit">
+            {{ result?.confirmation ? (result.total ? '确认覆盖' : '确认清空全部明细') : version.detailRevision ? '预检更新' : error ? '重试明细' : '导入明细' }}
+          </el-button>
+        </div>
+      </div>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
-.details-import { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; max-height: 65vh; overflow-y: auto; }
+.details-import {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  color: #344663;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.file-info, .sheet-summary, .import-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.file-info strong { font-size: 16px; color: #142441; }
+.file-info span, small { color: #63748c; font-size: 13px; font-weight: 400; }
 .details-import .el-tag { margin: 3px; }
 .details-import summary { cursor: pointer; color: var(--el-color-primary); }
+details[open] { flex-basis: 100%; }
+.skipped { margin-top: 6px; padding: 8px 12px; background: #f6f8fc; }
+.statistics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 12px 0;
+  border-radius: 10px;
+  background: #f4f7fc;
+  text-align: center;
+}
+.statistics div + div { border-left: 1px solid #dae3f1; }
+.statistics strong { margin: 0 6px 0 12px; color: #142441; font-size: 22px; line-height: 1.3; }
+.statistics .matched { color: #137752; }
+.statistics .unmatched, td:last-child { color: #a44b09; }
+h3 { margin: 0 0 8px; color: #142441; font-size: 16px; }
+.details-import .el-alert--success { --el-color-success: #137752; }
+section { scroll-margin-top: 12px; }
+table { font: inherit; color: inherit; width: 100%; table-layout: fixed; border-spacing: 0; text-align: left; }
+th, td { box-sizing: border-box; padding: 9px 12px; border-bottom: 1px solid #e3eaf4; }
+th { background: #edf3fc; }
+th:first-child { width: 26%; }
+th:nth-child(2) { width: 64px; }
+th:last-child { width: 24%; }
+tbody tr:hover { background: #f6f9fe; }
+.import-actions { justify-content: flex-end; }
+.import-actions .el-pagination { margin-right: auto; }
+@media (max-width: 700px) {
+  .statistics strong { display: block; margin: 4px 0 0; }
+  thead { display: none; }
+  tr { display: block; padding: 8px 0; border-top: 1px solid #e3eaf4; }
+  td { display: grid; grid-template-columns: 84px 1fr; padding: 2px 0; border: 0; }
+  td::before { content: attr(data-label); color: #63748c; }
+  .import-actions .el-pagination { --el-pagination-button-width: 26px; }
+}
 </style>

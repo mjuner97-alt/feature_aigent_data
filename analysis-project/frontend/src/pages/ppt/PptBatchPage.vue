@@ -1251,15 +1251,15 @@ onMounted(async () => {
       :version-id="assignmentVersion.id" :version-no="assignmentVersion.versionNo"
       @close="assignmentVersion = undefined" />
 
-    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog" title="新增材料"
-      width="min(640px, 94vw)" align-center append-to-body
+    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog ppt-batch-dialog material-upload-dialog" title="新增材料"
+      width="min(880px, 96vw)" align-center append-to-body
       destroy-on-close :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy">
       <el-steps :active="0" finish-status="success" simple class="import-steps">
         <el-step title="上传 PPT" />
         <el-step title="核对页面" />
       </el-steps>
       <el-alert v-if="uploadError" :title="uploadError" type="error" :closable="false" class="notice" />
-      <el-form class="material-upload-form" label-position="top" :disabled="busy" @submit.prevent="submit">
+      <el-form id="material-upload-form" class="material-upload-form" label-position="top" :disabled="busy" @submit.prevent="submit">
         <el-form-item v-if="!fixedBatch" label="批次归属">
           <el-radio-group v-model="mode">
             <el-radio-button value="new">新建批次</el-radio-button>
@@ -1319,52 +1319,62 @@ onMounted(async () => {
             <div class="file-hint">支持 PNG、JPG、JPEG，最大 512 KB 和 400 万像素。</div>
           </div>
         </el-form-item>
-        <el-form-item label="PPT 文件">
-          <div class="file-picker" :class="{ 'has-file': file }">
-            <el-icon class="upload-icon"><UploadFilled /></el-icon>
-            <div class="file-picker-body">
-              <input ref="pptFileInput" type="file" accept=".pptx" hidden :disabled="busy"
-                @change="file = readSelectedFile($event) ?? file" />
-              <div class="file-picker-row">
-                <button type="button" class="file-picker-button" aria-label="选择文件（PPT）"
-                  aria-describedby="ppt-file-hint" :disabled="busy" @click="pptFileInput?.click()">选择文件</button>
-                <span class="file-picker-name" aria-live="polite">{{ file?.name || '未选择文件' }}</span>
-              </div>
-              <div id="ppt-file-hint" class="file-hint">支持 .pptx 格式</div>
-            </div>
-          </div>
+        <el-form-item>
+          <input ref="pptFileInput" type="file" accept=".pptx" hidden :disabled="busy"
+            @change="file = readSelectedFile($event) ?? file" />
+          <button type="button" class="file-picker" :class="{ 'has-file': file }"
+            :disabled="busy" @click="pptFileInput?.click()">
+            <el-icon class="upload-icon" aria-hidden="true"><UploadFilled /></el-icon>
+            <span class="ppt-file-info" aria-live="polite">
+              <strong>{{ file?.name || '点击选择 PPT 文件' }}</strong>
+              <span>{{ file ? '点击更换文件' : '支持 .pptx 格式' }}</span>
+            </span>
+          </button>
         </el-form-item>
-        <el-form-item label="明细 Excel（可选）">
-          <div>
+        <el-form-item label="明细 Excel（可选）" class="upload-field">
+          <div class="attachment">
             <input ref="detailInput" type="file" accept=".xlsx,.xls" hidden :disabled="busy"
               @change="detailFile = readSelectedFile($event) ?? detailFile" />
             <div class="file-picker-row">
-              <button type="button" class="file-picker-button" :disabled="busy" @click="detailInput?.click()">{{ detailFile ? '更换文件' : '选择文件' }}</button>
+              <button type="button" class="file-picker-button" aria-label="选择明细 Excel" aria-describedby="detail-file-hint detail-format"
+                :disabled="busy" @click="detailInput?.click()">{{ detailFile ? '更换文件' : '选择文件' }}</button>
               <span class="file-picker-name">{{ detailFile?.name || '未选择文件' }}</span>
               <el-button v-if="detailFile" link type="danger" :disabled="busy" @click="detailFile = undefined">移除</el-button>
+              <span id="detail-format" class="file-format">.xlsx / .xls · 最大 10 MB</span>
             </div>
-            <div class="file-hint">支持 .xlsx、.xls，最大 10 MB。工作表以部门命名，填写「页码」「补充说明」。按 PPT 原始页码填写（从 1 开始，含跳过页），同页多行按顺序合并展示。旧表可用唯一标题匹配。</div>
-            <div v-if="mode === 'existing'" class="file-hint">新版本不继承旧明细。增删或调整 PPT 页面后，请更新 Excel 页码并重新上传。</div>
+            <div id="detail-file-hint" class="attachment-guide">
+              <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+              <div>
+                <p>每个部门一张表，表名包含部门全称。每行填写「页码」和「补充说明」。</p>
+                <p>从 PPT 第 1 页开始计数，跳过的页面也算在内。同页说明按顺序合并。</p>
+                <p v-if="mode === 'existing'">新版本如需明细，请核对页码后重新上传 Excel。</p>
+              </div>
+            </div>
           </div>
         </el-form-item>
-        <el-form-item label="预览 PDF（可选）">
-          <div>
+        <el-form-item label="预览 PDF（可选）" class="upload-field">
+          <div class="attachment">
             <input ref="previewPdfInput" type="file" accept=".pdf,application/pdf" hidden :disabled="busy"
               @change="previewPdf = readSelectedFile($event) ?? previewPdf" />
             <div class="file-picker-row">
               <button type="button" class="file-picker-button" aria-label="选择文件（预览 PDF）"
-                aria-describedby="preview-pdf-hint" :disabled="busy" @click="previewPdfInput?.click()">选择文件</button>
+                aria-describedby="preview-pdf-hint pdf-format" :disabled="busy" @click="previewPdfInput?.click()">选择文件</button>
               <span class="file-picker-name" aria-live="polite">{{ previewPdf?.name || '未选择文件' }}</span>
+              <span id="pdf-format" class="file-format">.pdf · 最大 50 MB</span>
             </div>
-            <p id="preview-pdf-hint" class="file-hint">请从同一份 PPT 导出完整 PDF，页数和顺序须一致，最大 50 MB。PDF 用于预览，PPT 用于识别。</p>
+            <div id="preview-pdf-hint" class="attachment-guide">
+              <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+              <p>请从本次 PPT 导出完整 PDF，保持页数和顺序一致。PDF 仅用于预览。</p>
+            </div>
             <el-button v-if="previewPdf" link type="primary" :disabled="busy" @click="previewPdf = undefined">取消 PDF，使用 PPT 预览</el-button>
           </div>
         </el-form-item>
-        <div class="dialog-actions">
-          <el-button :disabled="busy" @click="dialog = false">取消</el-button>
-          <el-button type="primary" native-type="submit" :loading="busy" :disabled="!canSubmit || batchNameTaken">解析 PPT</el-button>
-        </div>
       </el-form>
+      <template #footer>
+        <el-button :disabled="busy" @click="dialog = false">取消</el-button>
+        <el-button type="primary" native-type="submit" form="material-upload-form" :loading="busy"
+          :disabled="!canSubmit || batchNameTaken">解析 PPT</el-button>
+      </template>
     </el-dialog>
     <section v-if="reviewing" class="review-screen" aria-labelledby="ppt-review-heading">
       <header class="page-header">
@@ -1698,6 +1708,11 @@ onMounted(async () => {
 </template>
 
 <style>
+/* 弹窗挂载到 body，单独调整可用高度，让常用上传项和底栏同时可见。 */
+.material-upload-dialog.ppt-dialog.el-dialog { max-height: 96dvh; }
+.material-upload-dialog.ppt-dialog .el-dialog__body { padding-block: 14px; }
+.material-upload-dialog .material-upload-form .el-form-item__label { margin-bottom: 4px; }
+.material-upload-dialog .material-upload-form .upload-field .el-form-item__label { margin-bottom: 0; }
 /* 下拉层挂载到 body，仅为历史版本菜单设置样式。 */
 .el-popper.ppt-version-menu {
   border: 1px solid #dfe6f1;
@@ -1741,7 +1756,7 @@ onMounted(async () => {
 .history-actions :deep(.el-button) { flex: none; margin-left: 0; white-space: nowrap; }
 .history-more[aria-expanded="true"] { background: #edf3ff; color: #2454c6; }
 .history-more[aria-expanded="true"] .el-icon { transform: rotate(180deg); }
-.import-steps { margin-block: 12px; }
+.import-steps { margin-bottom: 12px; padding-block: 10px; }
 #ppt-review-heading:focus { outline: none; }
 .review-error { margin-bottom: 12px; }
 .title-warning { color: #a5420b; font-size: 13px; line-height: 1.5; }
@@ -1957,7 +1972,31 @@ onMounted(async () => {
 .last-upload { width: 100%; margin-top: 6px; color: #667085; overflow-wrap: anywhere; }
 .dialog-actions { justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e9eef6; }
 .dialog-actions :deep(.el-button) { min-height: 38px; margin-left: 0; border-radius: 8px; }
-.material-upload-form :deep(.el-form-item) { margin-bottom: 22px; }
+.material-upload-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.material-upload-form :deep(.el-form-item) { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.material-upload-form :deep(.el-form-item__content) { min-width: 0; }
+.upload-field.el-form-item { display: grid; grid-template-columns: 150px minmax(0, 1fr); align-items: start; }
+.upload-field :deep(.el-form-item__label) { margin: 0; line-height: 32px; }
+.attachment { width: 100%; }
+.file-format { margin-left: auto; color: #526783; font-size: 13px; line-height: 1.5; white-space: nowrap; }
+.attachment-guide {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f4f7fc;
+  color: #425674;
+  font-size: 14px;
+  line-height: 22px;
+}
+.attachment-guide .el-icon { flex: none; margin-top: 4px; color: #5274b3; }
+.attachment-guide p { margin: 0; }
+@media (max-width: 740px) {
+  .upload-field.el-form-item { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .attachment .file-picker-row { flex-wrap: wrap; }
+  .attachment .file-format { flex-basis: 100%; }
+}
 .cloud-feedback-option.el-checkbox {
   box-sizing: border-box;
   width: 100%;
@@ -1985,16 +2024,34 @@ onMounted(async () => {
 .cloud-feedback-title { color: #173b92; font-size: 15px; font-weight: 700; }
 .cloud-feedback-hint { color: #465b7c; font-size: 13px; }
 .cloud-feedback-option.is-disabled { opacity: .65; }
-.file-picker { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; padding: clamp(14px, 2.5vw, 22px); border: 1px dashed #a9bde2; border-radius: 10px; background: #f5f8ff; }
-.file-picker:focus-within, .file-picker.has-file { border-color: #2855c4; }
-.file-picker-body { flex: 1; min-width: 0; }
-.upload-icon { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 9px; color: #2855c4; background: #e6eeff; font-size: 19px; }
+.file-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 88px;
+  padding: 14px 20px;
+  border: 1px dashed #91ade3;
+  border-radius: 10px;
+  background: #f5f8ff;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.file-picker:hover:not(:disabled) { background: #edf3ff; border-color: #2855c4; }
+.file-picker:focus-visible { outline: 2px solid #2855c4; outline-offset: 2px; }
+.file-picker:disabled { cursor: not-allowed; opacity: .65; }
+.file-picker.has-file { border-color: #2855c4; }
+.ppt-file-info { display: grid; min-width: 0; gap: 2px; color: #526783; font-size: 13px; line-height: 1.5; }
+.ppt-file-info strong { overflow-wrap: anywhere; font-size: 16px; color: #2049b0; }
+.upload-icon { width: 44px; height: 44px; flex: none; border-radius: 12px; color: #2855c4; background: #e3edff; font-size: 25px; }
 .file-picker-row { display: flex; align-items: center; gap: 8px; }
 .file-picker-button { flex: none; padding: 5px 10px; border: 1px solid #c3d2ee; border-radius: 6px; background: #fff; color: #2049b0; cursor: pointer; font: inherit; line-height: 1.35; }
 .file-picker-button:not(:disabled):hover { background: #e6eeff; }
 .file-picker-button:disabled { cursor: not-allowed; opacity: .65; }
 .file-picker-name { min-width: 0; color: #314661; line-height: 1.35; overflow-wrap: anywhere; }
-.file-hint { margin-top: 4px; color: #52627a; font-size: 12px; line-height: 1.5; }
+.file-hint { margin: 8px 0 0; color: #52627a; font-size: 14px; line-height: 1.65; }
 @media (max-width: 640px) {
   .page-header h2 { font-size: 24px; }
 }
