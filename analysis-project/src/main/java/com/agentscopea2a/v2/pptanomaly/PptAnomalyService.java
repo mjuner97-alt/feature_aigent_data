@@ -1868,11 +1868,13 @@ public class PptAnomalyService {
         var revisions = visibleFeedbackRevisions(findingId, userId, admin);
         var nextByAssignment = new java.util.HashMap<Integer, PptAnomalyMapper.FeedbackNote>();
         var edits = new ArrayList<FeedbackEdit>();
+        // 修改记录可能包含跨稿继承的多条修订，批量读取人员台账避免逐条查询拖慢弹窗首屏。
+        var directory = ledgerPeople(revisions.stream().map(PptAnomalyMapper.FeedbackRevision::userId).toList());
         for (int i = revisions.size() - 1; i >= 0; i--) {
             var row = revisions.get(i);
             var note = new PptAnomalyMapper.FeedbackNote(row.judgement(), row.explanation(), row.userId());
             var before = nextByAssignment.put(row.assignmentRevision(), note);
-            var person = ledgerPerson(row.userId());
+            var person = row.userId() == null ? null : directory.get(row.userId().strip());
             String editor = person != null && person.name() != null && !person.name().isBlank()
                     ? person.name() + "（" + row.userId() + "）" : row.userId();
             edits.add(new FeedbackEdit(row.id(), editor, row.createdAt(), before, note));
@@ -1886,7 +1888,11 @@ public class PptAnomalyService {
         var owner = persistence.owner(id);
         if (owner == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "异常不存在");
         boolean canSeeCurrent = admin || canReadFeedback(id, owner.userId(), user);
-        var revisions = persistence.feedbackRevisions(id).stream().filter(row -> admin
+        // 旧版迁移或跨稿继承期间可能暂时没有修订行，按空列表处理，不能让查看记录的弹窗因 NPE 失败。
+        List<PptAnomalyMapper.FeedbackRevision> stored = persistence.feedbackRevisions(id);
+        if (stored == null) stored = List.of();
+        var revisions = stored.stream().filter(Objects::nonNull).sorted(
+                Comparator.comparingLong(PptAnomalyMapper.FeedbackRevision::id).reversed()).filter(row -> admin
                 || (row.active() && canSeeCurrent)
                 || (!row.active() && row.department() != null && inDepartment(List.of(row.department()), user)))
                 .toList();

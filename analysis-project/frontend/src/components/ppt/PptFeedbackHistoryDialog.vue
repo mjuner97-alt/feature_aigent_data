@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 查看事项反馈及选定经办位置的历史修订。 */
 import { onBeforeUnmount, ref } from 'vue';
-import { feedbackAttachmentUrl, feedbackEdits, type FeedbackNote } from '../../api/pptAnomaly';
+import { feedbackAttachmentUrl, feedbackEdits, PptApiError, type FeedbackEdit, type FeedbackNote } from '../../api/pptAnomaly';
 import { decodeFeedback, unpackFeedback, type FeedbackDraft } from './feedbackContent';
 
 const props = defineProps<{
@@ -11,12 +11,19 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; overwrite: [] }>();
 
-const historyLoading = ref(true);
-const historyError = ref('');
+const historyLoading = ref(false);
+const errorMessages = {
+  unavailable: '事项已不存在或你无权查看，请关闭弹窗并刷新详情页。',
+  forbidden: '当前账号无权查看该事项的修改记录。',
+  retry: '暂时无法加载修改记录，请稍后重试。',
+};
+const historyError = ref<keyof typeof errorMessages>();
 type HistoryContent = ReturnType<typeof unpackFeedback>;
-const historyRows = ref<{
-  id: number; changedAt: string; changedBy: string; before: HistoryContent | null; after: HistoryContent;
-}[]>([]);
+type HistoryRow = Omit<FeedbackEdit, 'before' | 'after'> & {
+  before: HistoryContent | null;
+  after: HistoryContent | null;
+};
+const historyRows = ref<HistoryRow[]>([]);
 const request = new AbortController();
 const draftUrls: string[] = [];
 onBeforeUnmount(() => {
@@ -35,15 +42,32 @@ const comparisonRows = props.conflict?.rows.map(row => {
   };
 });
 
-/** 读取目标事项和反馈位置的历史记录。 */
+/** 缺少快照时保留同条记录的另一侧，已保存的空正文仍应显示为空白。 */
+function historyContent(note?: FeedbackNote | null) {
+  return note == null ? null : unpackFeedback(note.explanation ?? '', attachment);
+}
+
+/** 首次打开和重试都按原事项、原部门读取，只有成功返回空数组才展示暂无记录。 */
 async function loadHistory() {
+  if (historyLoading.value) return;
+  historyLoading.value = true;
+  historyError.value = undefined;
   try {
-    const edits = await feedbackEdits(props.findingId, props.department);
+    const edits = await feedbackEdits(props.findingId, props.department, request.signal);
     if (request.signal.aborted) return;
-    const content = (note: FeedbackNote) => unpackFeedback(note.explanation ?? '', attachment);
-    historyRows.value = edits.map(edit => ({ ...edit, before: edit.before ? content(edit.before) : null, after: content(edit.after) }));
-  } catch {
-    if (!request.signal.aborted) historyError.value = '修改记录加载失败，请重试';
+    historyRows.value = edits.map(edit => ({
+      ...edit, before: historyContent(edit.before), after: historyContent(edit.after),
+    }));
+  } catch (error) {
+    if (request.signal.aborted) return;
+    // 后端用相同的 404 保护已删除和不可见事项。旧服务缺少路由时允许稍后重试。
+    if (error instanceof PptApiError && error.status === 404 && !/^No static resource /i.test(error.message)) {
+      historyError.value = 'unavailable';
+    } else if (error instanceof PptApiError && error.status === 403) {
+      historyError.value = 'forbidden';
+    } else {
+      historyError.value = 'retry';
+    }
   } finally {
     if (!request.signal.aborted) historyLoading.value = false;
   }
@@ -78,12 +102,14 @@ if (!props.conflict) void loadHistory();
       </article>
     </div>
     <div v-else v-loading="historyLoading" class="edit-history">
-      <el-alert v-if="historyError" :title="historyError" type="error" :closable="false" />
+      <el-alert v-if="historyError" :title="errorMessages[historyError]" type="error" :closable="false">
+        <el-button v-if="historyError === 'retry'" link type="primary" @click="loadHistory">重试</el-button>
+      </el-alert>
       <el-empty v-else-if="!historyLoading && !historyRows.length" description="暂无修改记录" />
       <article v-for="row in historyRows" :key="row.id" class="edit-entry">
         <header class="edit-entry-header">
           <strong>{{ row.changedBy }}</strong>
-          <time :datetime="row.changedAt">{{ row.changedAt?.replace('T', ' ').slice(0, 19) }}</time>
+          <time v-if="row.changedAt" :datetime="row.changedAt">{{ row.changedAt.replace('T', ' ').slice(0, 19) }}</time>
         </header>
         <div class="edit-comparison">
           <section v-for="{ label, content, updated } in [
@@ -97,6 +123,7 @@ if (!props.conflict) void loadHistory();
                 <img :src="feedbackAttachmentUrl(findingId, name, department)" alt="反馈截图" loading="lazy" />
               </div>
             </template>
+            <p v-else-if="updated && !content" class="edit-version-empty">记录不完整，缺少修改后内容</p>
             <p v-else class="edit-version-empty">{{ content ? '空白' : '未填写' }}</p>
           </section>
         </div>

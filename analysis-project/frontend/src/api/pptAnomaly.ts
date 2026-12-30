@@ -405,10 +405,10 @@ export async function resolveFeedbackLink(versionId: number, findingId: number, 
 export interface FeedbackNote { judgement: string; explanation: string | null; userId: string }
 export interface FeedbackEdit {
   id: number;
-  changedBy: string;
-  changedAt: string;
+  changedBy: string | null;
+  changedAt: string | null;
   before: FeedbackNote | null;
-  after: FeedbackNote;
+  after?: FeedbackNote | null;
 }
 type CurrentSlot = Omit<Awaited<ReturnType<typeof feedbackHistory>>, 'previous'> & {
   handler: string; shared: boolean;
@@ -481,9 +481,11 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   );
 }
 
-/** 读取所选事项反馈位置的历史修订记录。 */
-export async function feedbackEdits(findingId: number, department?: string) {
-  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, { headers: headers() }));
+/** 按事项 ID 和可选共享部门读取可见修订，关闭弹窗时可用 signal 取消请求，访问失败仍抛出接口错误。 */
+export async function feedbackEdits(findingId: number, department?: string, signal?: AbortSignal) {
+  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, {
+    headers: headers(), cache: 'no-store', signal,
+  }));
 }
 
 export interface PptFeedbackReuseOption {
