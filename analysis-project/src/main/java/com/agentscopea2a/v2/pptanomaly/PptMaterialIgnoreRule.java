@@ -16,6 +16,20 @@ final class PptMaterialIgnoreRule {
     private static final Pattern STANDALONE_NUMBER = Pattern.compile(
             "[0-9０-９]{1,3}(?:[\\p{Zs}\\t]*[" + CHAPTER_DASHES + "][\\p{Zs}\\t]*[0-9０-９]+)+");
 
+    // 与 PptBatchPage 的 chapterPrefix 同步。普通数字限三位，保留“2024 年报”等正文。
+    static final Pattern REVIEW_PREFIX = Pattern.compile(
+            "^(?:第\\s*([0-9０-９一二三四五六七八九十百零]+)\\s*章|([一二三四五六七八九十百零]+)(?=[.．、：:\\s]|$)|([0-9０-９]{1,3})(?:(?:\\s*[-－–—‑.．]\\s*[0-9０-９]+)+|(?=[.．、：:\\s]|$)))[.．、：:\\s]*", Pattern.UNICODE_CHARACTER_CLASS);
+
+    /** 仅章节归属模式使用，与核对时去掉的前缀共享一级编号捕获规则。 */
+    static Integer reviewChapter(String title) {
+        var match = REVIEW_PREFIX.matcher(title);
+        if (!match.find()) return null;
+        for (int i = 1; i <= match.groupCount(); i++) {
+            if (match.group(i) != null) return parseChapter(match.group(i));
+        }
+        return null;
+    }
+
     private PptMaterialIgnoreRule() {}
 
     /** 根据忽略规则标记不参与识别的页面。 */
@@ -24,7 +38,7 @@ final class PptMaterialIgnoreRule {
         if (ignored.isEmpty()) return pages;
         return pages.stream().map(page -> ignored.contains(page.page())
                 ? new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(), true,
-                        "NO_SCAN", page.excluded()) : page).toList();
+                        "NO_SCAN", page.excluded(), false, page.chapterNumber()) : page).toList();
     }
 
     /** 计算当前忽略规则覆盖的页面集合。 */
@@ -79,7 +93,10 @@ final class PptMaterialIgnoreRule {
         if (title == null) return null;
         var match = CHAPTER.matcher(title);
         if (!match.find()) return null;
-        String value = match.group(1);
+        return parseChapter(match.group(1));
+    }
+
+    private static Integer parseChapter(String value) {
         try { return Integer.parseInt(value); }
         catch (NumberFormatException e) { return chineseNumber(value); }
     }

@@ -869,6 +869,8 @@ export async function listVersions(batchId:number){return parse<PptVersion[]>(aw
 /** PPT 解析预览中的页面归属信息。 */
 export interface PptImportPage {
   page: number;
+  /** PPT 原件识别出的一级章节号，板块调整不会改变该值。 */
+  chapterNumber?: number | null;
   title: string;
   section: string | null;
   skipped: boolean;

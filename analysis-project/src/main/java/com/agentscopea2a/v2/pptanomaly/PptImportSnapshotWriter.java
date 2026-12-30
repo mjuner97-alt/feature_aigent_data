@@ -61,17 +61,16 @@ final class PptImportSnapshotWriter {
             if (!excluded && !titleKey(page.title()).isEmpty() && titleKey(title).isEmpty()) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请填写第 " + page.page() + " 页的标题");
             }
-            String section = assignment == null ? page.section() : assignment.section();
-            addTitle(titles, chapterMode ? section : null, title, page.page());
+            addTitle(titles, chapterMode, page.chapterNumber(), title, page.page());
         }
-        rejectDuplicates(titles);
+        rejectDuplicates(titles, chapterMode);
     }
 
     /** 复核最终保存的页面，避免重新解析后产生新的重复标题。 */
     static void validateTitles(List<PptAnomalyMapper.AnalysisSlide> slides, boolean chapterMode) {
         var pages = new LinkedHashMap<ReviewTitle, List<Integer>>();
-        for (var slide : slides) addTitle(pages, chapterMode ? slide.section() : null, slide.title(), slide.pageNo());
-        rejectDuplicates(pages);
+        for (var slide : slides) addTitle(pages, chapterMode, slide.chapterNumber(), slide.title(), slide.pageNo());
+        rejectDuplicates(pages, chapterMode);
     }
 
     static String titleKey(String title) {
@@ -79,17 +78,32 @@ final class PptImportSnapshotWriter {
                 .replaceAll("^[\\s\\p{Z}\\uFEFF]+|[\\s\\p{Z}\\uFEFF]+$", "");
     }
 
-    /** 章节模式使用核对后的板块区分同名页面，其余模式共享空板块。 */
-    private record ReviewTitle(String section, String title) {}
-
-    private static void addTitle(Map<ReviewTitle, List<Integer>> pages, String section, String title, int page) {
-        String key = titleKey(title);
-        if (!key.isEmpty()) pages.computeIfAbsent(new ReviewTitle(section == null ? "" : section.strip(), key), ignored -> new java.util.ArrayList<>()).add(page);
+    /** 章节模式按原件一级章节号分组，未识别章节的页面共享一组。 */
+    private record ReviewTitle(Integer chapter, String title) {
+        /** 在冲突提示中显示章节范围，方便定位同名页。 */
+        private String label(boolean chapterMode) {
+            if (!chapterMode) return "";
+            return chapter == null ? "未识别章节 · " : "第 " + chapter + " 章 · ";
+        }
     }
 
-    private static void rejectDuplicates(Map<ReviewTitle, List<Integer>> pages) {
+    /** 预检和最终保存共用同一查重口径，非章节模式按完整页标题在整份材料中查重。 */
+    private static void addTitle(Map<ReviewTitle, List<Integer>> pages, boolean chapterMode,
+                                 Integer chapter, String title, int page) {
+        String key = titleKey(title);
+        if (key.isEmpty()) return;
+        if (chapterMode) {
+            String text = PptMaterialIgnoreRule.REVIEW_PREFIX.matcher(key).replaceFirst("");
+            // 纯编号页保留原值，避免全部变为空标题。
+            if (!text.isEmpty()) key = text;
+        }
+        var group = new ReviewTitle(chapterMode ? chapter : null, key);
+        pages.computeIfAbsent(group, ignored -> new java.util.ArrayList<>()).add(page);
+    }
+
+    private static void rejectDuplicates(Map<ReviewTitle, List<Integer>> pages, boolean chapterMode) {
         var conflicts = pages.entrySet().stream().filter(e -> e.getValue().size() > 1)
-                .map(e -> (e.getKey().section().isEmpty() ? "" : e.getKey().section() + " · ") + "“" + e.getKey().title() + "”页码 " + e.getValue()).toList();
+                .map(e -> e.getKey().label(chapterMode) + "“" + e.getKey().title() + "”页码 " + e.getValue()).toList();
         if (!conflicts.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                 "页面标题重复，请修改标题后再导入：" + String.join("；", conflicts));
     }

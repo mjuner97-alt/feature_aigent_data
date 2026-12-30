@@ -1813,11 +1813,11 @@
         ORDER BY s.page_no
     </select>
 
-    <!-- 按页码查询页面标题、板块归属及跳过标记。 -->
+    <!-- 按页码读取核对信息，保留原件章节号供标题查重，避免受手动分配板块影响。 -->
     <select id="pageAssignments" resultType="com.agentscopea2a.mapper.gauss.PptAnomalyMapper$PageAssignment">
         SELECT s.page_no AS page,s.title,s.assigned_section AS section,
                (s.assignment_skipped OR NOT (<include refid="slideInRecognitionScope"/>)) AS skipped,
-               COALESCE(s.recognition_type,'FULL') AS mode, s.assignment_skipped AS excluded, s.department_routed
+               COALESCE(s.recognition_type,'FULL') AS mode, s.assignment_skipped AS excluded, s.department_routed, s.chapter_number
         FROM digital_qa_ppt_slide s
         WHERE s.version_id=#{id} ORDER BY s.page_no
     </select>
@@ -1827,6 +1827,18 @@
         UPDATE digital_qa_ppt_slide
         SET chapter_number=#{chapter,jdbcType=INTEGER}, department_routed=#{routed}
         WHERE version_id=#{id} AND page_no=#{page}
+    </update>
+
+    <!-- 按版本和页码批量校准章节号，原件已无法识别的章节允许清空 -->
+    <update id="updateSlideChapters">
+        UPDATE digital_qa_ppt_slide
+        SET chapter_number = CASE page_no
+            <foreach collection="pages" item="p">
+                WHEN #{p.page} THEN CAST(#{p.chapterNumber,jdbcType=INTEGER} AS INTEGER)
+            </foreach>
+            ELSE chapter_number END
+        WHERE version_id = #{id} AND page_no IN
+        <foreach collection="pages" item="p" open="(" separator="," close=")">#{p.page}</foreach>
     </update>
 
     <!-- 保存页面采用的识别方式和对应规则参数。 -->

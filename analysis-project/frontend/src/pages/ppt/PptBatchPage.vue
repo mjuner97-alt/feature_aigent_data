@@ -140,6 +140,7 @@ const reviewPeople = ref<PptPerson[]>([]);
 type RecognitionMethod = 'default' | 'rules';
 type ReviewRow = {
   page: number;
+  chapterNumber?: number | null;
   originalTitle: string;
   reviewedTitle?: string;
   initiallyExcluded: boolean;
@@ -607,7 +608,7 @@ async function saveRecognitionSettings() {
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
-// 匹配预设只决定识别和分派，查重仍按用户核对的完整页标题。
+// 匹配预设只决定识别和分派，查重从用户核对的页标题提取比较文本。
 function pageTitle(row: ReviewRow) {
   return row.titleCandidateIndex >= 0 ? row.reviewedTitle ?? row.originalTitle : row.title;
 }
@@ -618,16 +619,19 @@ function editPageTitle(row: ReviewRow, value: string) {
   else changeReviewTitle(row, value);
 }
 
+// 与 PptImportSnapshotWriter 同步。编号可能在独立文本框中，分组始终使用原件章节号。
+const chapterPrefix = /^(?:第\s*([0-9０-９一二三四五六七八九十百零]+)\s*章|([一二三四五六七八九十百零]+)(?=[.．、：:\s]|$)|([0-9０-９]{1,3})(?:(?:\s*[-－–—‑.．]\s*[0-9０-９]+)+|(?=[.．、：:\s]|$)))[.．、：:\s]*/;
 const duplicateTitles = computed(() => {
   const groups = new Map<string, { title: string; pages: number[] }>();
   for (const row of reviewRows.value) {
     if (row.skip || (row.initiallyExcluded && reviewRecognitionMode(row) === 'NO_SCAN')) continue;
-    const title = pageTitle(row).trim().replace(/（/g, '(').replace(/）/g, ')');
-    if (!title) continue;
-    // 章节模式按核对后的板块查重，避免修改归属后仍使用原章节。
-    const section = chapterMode.value ? row.section.trim() : '';
-    const key = JSON.stringify([section, title]);
-    const group = groups.get(key) ?? { title: section ? section + ' · ' + title : title, pages: [] as number[] };
+    const fullTitle = pageTitle(row).trim().replace(/（/g, '(').replace(/）/g, ')');
+    if (!fullTitle) continue;
+    const chapter = chapterMode.value ? row.chapterNumber ?? null : null;
+    const title = chapterMode.value ? fullTitle.replace(chapterPrefix, '') || fullTitle : fullTitle;
+    const key = JSON.stringify([chapter, title]);
+    const scope = chapter == null ? '未识别章节' : `第 ${chapter} 章`;
+    const group = groups.get(key) ?? { title: chapterMode.value ? `${scope} · ${title}` : title, pages: [] as number[] };
     group.pages.push(row.page);
     groups.set(key, group);
   }
@@ -903,6 +907,7 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
       const useRules = recognition != null && recognition.ruleMode === page.mode;
       const row: ReviewRow = {
         page: page.page,
+        chapterNumber: page.chapterNumber,
         originalTitle: titleMatch?.originalTitle ?? page.title ?? '',
         title: page.title ?? '',
         section: noBoardMode.value || ((!page.departmentRouted || chapterMode.value) && boardOptions.value.includes(page.section ?? ''))
@@ -1389,7 +1394,7 @@ onMounted(async () => {
             <el-icon aria-hidden="true"><WarningFilled /></el-icon>
             <div>
               <strong role="status">发现 {{ duplicateTitles.length }} 组重复标题，涉及 {{ duplicatePages.size }} 页</strong>
-              <p>{{ chapterMode ? '同一章节内标题不能重复。' : '' }}点击页码修改标题，或跳过无需导入的页面。</p>
+              <p>{{ chapterMode ? '同一章内的标题去掉编号后不能重复。' : '' }}点击页码修改标题，或跳过无需导入的页面。</p>
             </div>
             <button type="button" aria-controls="ppt-conflict-list" :aria-expanded="!conflictsCollapsed"
               @click="conflictsCollapsed = !conflictsCollapsed">

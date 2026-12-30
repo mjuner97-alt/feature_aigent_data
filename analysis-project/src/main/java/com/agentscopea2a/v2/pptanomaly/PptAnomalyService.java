@@ -2001,12 +2001,51 @@ public class PptAnomalyService {
 
     /** 在页面尚未解析或含历史跳过记录时重新提取 PPT 内容。 */
     public void prepareSlides(long versionId) {
-        if (persistence.slideCount(versionId) > 0 && !persistence.hasSkippedSlides(versionId)) return;
+        prepareImportSlides(versionId);
+    }
+
+    /** 返回是否已从原件重新建页，避免新导入时重复打开 PPT。 */
+    private boolean prepareImportSlides(long versionId) {
+        if (persistence.slideCount(versionId) > 0 && !persistence.hasSkippedSlides(versionId)) return false;
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
             parseSlides(versionId, input);
+            return true;
         } catch (IOException e) {
             throw new IllegalStateException("解析 PPT 失败", e);
         }
+    }
+
+    /** 历史版本可能缺失章节号；直接确认也按原件校准，事务内仅批量写回差异。 */
+    private List<PptAnomalyMapper.PageAssignment> refreshOriginalChapters(
+            long versionId, List<PptAnomalyMapper.PageAssignment> pages) {
+        try (var input = originalFile(versionId).resource().getInputStream(); var show = PptxReader.open(input)) {
+            return calibrateChapters(versionId, pages, show, persistence);
+        } catch (IOException e) {
+            throw new IllegalStateException("读取历史版本原件章节失败", e);
+        }
+    }
+
+    /** 从同一份原件生成预检数据和批量更新参数，保留用户核对的标题及分派。 */
+    static List<PptAnomalyMapper.PageAssignment> calibrateChapters(long versionId,
+            List<PptAnomalyMapper.PageAssignment> pages, XMLSlideShow show, PptAnomalyMapper persistence) {
+        var changes = new ArrayList<PptAnomalyMapper.PageAssignment>();
+        var slides = show.getSlides();
+        double height = show.getPageSize().getHeight();
+        var result = new ArrayList<PptAnomalyMapper.PageAssignment>(pages.size());
+        for (var page : pages) {
+            if (page.page() < 1 || page.page() > slides.size()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "原件页码与历史版本不一致，请重新导入");
+            }
+            Integer chapter = inferSlideHeading(slides.get(page.page() - 1), height, true).chapter();
+            if (!Objects.equals(chapter, page.chapterNumber())) {
+                page = new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(),
+                        page.skipped(), page.mode(), page.excluded(), page.departmentRouted(), chapter);
+                changes.add(page);
+            }
+            result.add(page);
+        }
+        if (!changes.isEmpty()) persistence.updateSlideChapters(versionId, changes);
+        return result;
     }
 
     /** 将版本识别状态记为失败。 */
@@ -2108,7 +2147,7 @@ public class PptAnomalyService {
         var chapterSections = chapterMode ? configuredChapterSections(typeId) : Map.<Integer, String>of();
         try (InputStream input = file.getInputStream()) {
             parseSlides(typeId, input, previousPages, Map.of(), scanDepartmentPages, chapterSections,
-                scanDepartmentPages ? scopedScans : null,
+                scanDepartmentPages ? scopedScans : null, chapterMode,
                 (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
                 originalTitles.put(page, originalTitle);
                 pageTexts.put(page, pageText);
@@ -2120,7 +2159,7 @@ public class PptAnomalyService {
                         : match == null ? titles.getOrDefault(title, titles.get(unnumberedTitle(title)))
                         : titleMatches.get(page).candidates().get(0).section();
                 pages.add(new PptAnomalyMapper.PageAssignment(page, title,
-                        mode == PageMode.OUT_OF_SCOPE ? null : section, mode == PageMode.OUT_OF_SCOPE, mode.name(), false));
+                        mode == PageMode.OUT_OF_SCOPE ? null : section, mode == PageMode.OUT_OF_SCOPE, mode.name(), false, false, chapter));
                 if (canScanForDepartment(mode)) {
                     candidates.add(new PptAnomalyMapper.AnalysisSlide(page, title, write(texts), section, null, page, chapter));
                 }
@@ -2148,14 +2187,14 @@ public class PptAnomalyService {
         var routedPages = pages.stream().map(page -> {
             if (chapterMode && page.section() == null) {
                 return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), null,
-                        page.skipped(), page.mode(), page.excluded());
+                        page.skipped(), page.mode(), page.excluded(), false, page.chapterNumber());
             }
             if (auto.contains(page.page())) {
                 return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), page.section(), false,
-                        page.mode(), false, true);
+                        page.mode(), false, true, page.chapterNumber());
             }
             if (scopedScans.contains(page.page())) {
-                return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), null, true, "OUT_OF_SCOPE", false);
+                return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), null, true, "OUT_OF_SCOPE", false, false, page.chapterNumber());
             }
             return page;
         }).toList();
@@ -2249,22 +2288,24 @@ public class PptAnomalyService {
         var titleMatches = new LinkedHashMap<Integer, ImportTitleMatch>();
         var recognitionByPage = new LinkedHashMap<Integer, ImportRecognition>();
         var savedTitles = new HashMap<Integer, String>();
-        var parsedChapterSections = new HashMap<Integer, String>();
+        var parsedChapters = new HashMap<Integer, Integer>();
         pages.forEach(page -> savedTitles.put(page.page(), page.title()));
         var titles = chapterMode || noBoardMode ? Map.<String, String>of() : importTitleSections(previousPages, typeId);
         var chapterSections = chapterMode ? configuredChapterSections(typeId) : Map.<Integer, String>of();
         try (InputStream input = originalFile(versionId).resource().getInputStream()) {
             // 旧的待确认版本可能已经按标题预填板块，章节模式重新从原件校准。
-            parseSlides(typeId, input, previousPages, Map.of(), false, chapterSections, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
-                if (chapterMode) parsedChapterSections.put(page, chapterSection);
+            parseSlides(typeId, input, previousPages, Map.of(), false, chapterSections, null, chapterMode, (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
+                if (chapterMode) parsedChapters.put(page, chapter);
                 if (match != null) titleMatches.put(page, withTitleSections(match, titles));
                 if (recognition != null && title.equals(savedTitles.get(page))) recognitionByPage.put(page, recognition);
             });
             if (chapterMode) {
                 pages = pages.stream().map(page -> {
-                    String section = parsedChapterSections.getOrDefault(page.page(), page.section());
+                    if (!parsedChapters.containsKey(page.page())) return page;
+                    Integer chapter = parsedChapters.get(page.page());
+                    String section = chapter == null ? null : chapterSections.get(chapter);
                     return new PptAnomalyMapper.PageAssignment(page.page(), page.title(), section, page.skipped(),
-                            page.mode(), page.excluded(), section != null && page.departmentRouted());
+                            page.mode(), page.excluded(), section != null && page.departmentRouted(), chapter);
                 }).toList();
             }
         } catch (ResponseStatusException e) {
@@ -2421,10 +2462,13 @@ public class PptAnomalyService {
                 .anyMatch(a -> a.remember() || a.rememberOwner())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有权限保存默认板块和标题配置");
         }
-        prepareSlides(versionId);
+        boolean rebuilt = prepareImportSlides(versionId);
         if (!chapterMode && !noBoardMode) persistence.snapshotSections(versionId);
         var pending = new java.util.LinkedHashMap<Integer, PptAnomalyMapper.PageAssignment>();
         var pages = persistence.pageAssignments(versionId);
+        if (configuredImport && chapterMode && !rebuilt) {
+            pages = refreshOriginalChapters(versionId, pages);
+        }
         if (configuredImport) PptImportSnapshotWriter.validateReviewTitles(pages, assignments, chapterMode);
         if (configuredImport && pages.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "PPT 没有页面");
@@ -3864,7 +3908,7 @@ public class PptAnomalyService {
         var pageTexts = new HashMap<Integer, String>();
         var chapters = new HashMap<Integer, Integer>();
         parseSlides(typeId, input, previousTitlePages(persistence.previousAnalyzed(versionId)), Map.of(), true, chapterSections,
-                scanDepartmentPages ? scopedScans : null,
+                scanDepartmentPages ? scopedScans : null, chapterMode,
                 (page, title, texts, mode, match, recognition, originalTitle, pageText, chapter, chapterSection) -> {
                     persistence.createSlide(versionId, page, title, write(texts), "UNAVAILABLE", mode.name());
                     String section = chapterSection != null ? chapterSection : routing.defaultBoard();
@@ -3961,13 +4005,13 @@ public class PptAnomalyService {
                              Map<Integer, ImportAssignment> corrections, boolean extractTexts,
                              Map<Integer, String> chapterSections,
                              ParsedPageConsumer consumer) throws IOException {
-        parseSlides(typeId, input, previousPages, corrections, extractTexts, chapterSections, null, consumer);
+        parseSlides(typeId, input, previousPages, corrections, extractTexts, chapterSections, null, false, consumer);
     }
 
     /** 读取 PPT 页并提取标题、正文及表格等识别输入。 */
     private void parseSlides(long typeId, InputStream input, List<PptAnomalyMapper.PageAssignment> previousPages,
                              Map<Integer, ImportAssignment> corrections, boolean extractTexts,
-                             Map<Integer, String> chapterSections, Set<Integer> scopedScans,
+                             Map<Integer, String> chapterSections, Set<Integer> scopedScans, boolean chapterMode,
                              ParsedPageConsumer consumer) throws IOException {
         var scanRules = persistence.scanRules(typeId);
         var configuredTitles = new HashSet<String>();
@@ -3986,7 +4030,7 @@ public class PptAnomalyService {
                 page++;
                 var correction = corrections.get(page);
                 if (!corrections.isEmpty() && correction == null) continue;
-                var heading = inferSlideHeading(slide, show.getPageSize().getHeight(), !chapterSections.isEmpty());
+                var heading = inferSlideHeading(slide, show.getPageSize().getHeight(), chapterMode);
                 String originalTitle = heading.title();
                 String pageText = pageFeatureText(slide);
                 // 章节归属判定：章节序号命中板块映射时按该板块归属，标题预设模式映射为空不参与。
@@ -4003,7 +4047,7 @@ public class PptAnomalyService {
                         : fuzzyTitles.isEmpty() ? titleText : fuzzyTitles.get(0);
                 String normalizedTitle = importTitleKey(correction == null ? ruleTitle : titleText, titlesForContainment);
                 // 自动提取的纯章节编号没有可保留的后缀，归一化后仍用原编号显示。
-                String title = correction == null && !chapterSections.isEmpty() && normalizedTitle.isBlank()
+                String title = correction == null && chapterMode && normalizedTitle.isBlank()
                         && DOTTED_CHAPTER_NUMBER.matcher(originalTitle).matches() ? originalTitle : normalizedTitle;
                 var resolution = resolvePageRule(dictionary, scanRules, ruleTitle, page, pageText,
                         titlesForContainment.contains(ruleTitle));
@@ -4197,7 +4241,8 @@ public class PptAnomalyService {
                         .thenComparingDouble(candidate -> candidate.score(slideHeight))
                         .thenComparingDouble(candidate -> -candidate.y()))
                 .orElseThrow());
-        Integer chapter = PptMaterialIgnoreRule.chapterNumber(title.text());
+        Integer chapter = allowDottedChapter ? PptMaterialIgnoreRule.reviewChapter(title.text())
+                : PptMaterialIgnoreRule.chapterNumber(title.text());
         if (chapter == null) {
             // 编号可以是组合图形里独立的艺术字，只从页首标题同一行左侧补读。
             chapter = chapterNumbers.stream()
@@ -4244,7 +4289,8 @@ public class PptAnomalyService {
                 // 在确定最靠上的标题行之前排除页眉说明，避免它遮住下方的章节标题。
                 if (HEADER_NOTE_PREFIX.matcher(firstLine).lookingAt()) continue;
                 // 同一标题框可能先写编号再换行写标题，合并两行以保留编号后的文字。
-                if (lines.length > 1 && DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches()) {
+                if (lines.length > 1 && (DOTTED_CHAPTER_NUMBER.matcher(firstLine).matches()
+                        || allowDottedChapter && PptMaterialIgnoreRule.isStandaloneChapterNumber(firstLine))) {
                     String nextLine = lines[1].stripLeading().split("\\R", 2)[0].strip();
                     if (!nextLine.isEmpty()) firstLine += " " + nextLine;
                 }

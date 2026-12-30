@@ -321,11 +321,18 @@ public interface PptAnomalyMapper {
             this(id, title, texts, section, defaultOwner, pageNo, null);
         }
     }
-    /** 导入页面的标题、板块归属和跳过状态。 */
+    /** 导入核对用的页面信息。原件一级章节号独立于可调整的板块，未识别时为 null。 */
     record PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded,
-                          boolean departmentRouted) {
+                          boolean departmentRouted, Integer chapterNumber) {
+        /** 从页面查询结果读取核对字段和原件章节编号。 */
         @org.apache.ibatis.annotations.AutomapConstructor
         public PageAssignment {}
+        /** 未提供章节号时保留页面归属和部门分派状态。 */
+        public PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded,
+                              boolean departmentRouted) {
+            this(page, title, section, skipped, mode, excluded, departmentRouted, null);
+        }
+        /** 构造未按部门分派、无章节信息的核对页。 */
         public PageAssignment(int page, String title, String section, boolean skipped, String mode, boolean excluded) {
             this(page, title, section, skipped, mode, excluded, false);
         }
@@ -357,6 +364,14 @@ public interface PptAnomalyMapper {
                               boolean enabled) implements IgnoreRule {}
     record DepartmentIgnoreRule(String department, String ruleType, String ruleValue, String ruleScope,
                                 boolean enabled) implements IgnoreRule {}
+    /**
+     * 批量校准历史版本的原件章节号，不修改已确认的分派信息。
+     * @param versionId 当前版本 ID
+     * @param pages 章节号发生变化的页面，不能为空列表
+     * @return 更新页数
+     */
+    int updateSlideChapters(@Param("id") long versionId, @Param("pages") List<PageAssignment> pages);
+
     /** 正文匹配关键词及其目标部门。 */
     record DepartmentMapping(String keyword, String department) {}
     record DepartmentKeywordHandler(long configId, String keyword, String department, String userId) {}
