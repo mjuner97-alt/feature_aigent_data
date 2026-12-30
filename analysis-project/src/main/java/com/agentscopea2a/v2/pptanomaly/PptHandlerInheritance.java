@@ -8,10 +8,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /** 保存人工分派依据，供新版发布和同版本重新识别使用。调用方持有版本锁。 */
 final class PptHandlerInheritance {
@@ -42,55 +42,86 @@ final class PptHandlerInheritance {
                 && override.matches(match.handlers(), existing.handlers());
     }
 
-    /** 新版已完成自动分派。批量取两版经办人，避免逐条查询候选事项。 */
-    void carry(long versionId, long previous) {
-        var candidates = persistence.handlerCarrySources(versionId, previous).stream()
-                .filter(row -> (row.handlerOverride() != null || row.legacyAutomatic() != null) && sameKeywords(row))
-                .toList();
-        if (candidates.isEmpty()) return;
-
-        var currentIds = candidates.stream().map(HandlerCarrySource::findingId).collect(Collectors.toSet());
-        var priorIds = candidates.stream().map(HandlerCarrySource::sourceFindingId).collect(Collectors.toSet());
-        var current = handlers(versionId, currentIds);
-        var prior = handlers(previous, priorIds);
-        for (var candidate : candidates) {
-            var override = readOverride(candidate.handlerOverride());
-            if (override == null) {
-                override = new HandlerOverride(readList(candidate.legacyAutomatic()), readList(candidate.legacySelected()), List.of());
+    /** 按反馈匹配结果恢复人工分派，并在同一事务中同步后续反馈合并使用的名单。 */
+    void carry(long versionId, long previous, List<PptFeedbackMatcher.Group> groups, Map<Long, List<String>> handlers) {
+        if (groups.isEmpty()) return;
+        var overrides = new HashMap<Long, HandlerOverride>();
+        for (HandlerCarrySource row : persistence.handlerCarrySources(previous)) {
+            var override = readOverride(row.handlerOverride());
+            if (override == null && row.legacyAutomatic() != null) {
+                override = new HandlerOverride(readList(row.legacyAutomatic()), readList(row.legacySelected()), List.of());
             }
-            long findingId = candidate.findingId();
-            if (!override.matches(current.getOrDefault(findingId, List.of()),
-                    prior.getOrDefault(candidate.sourceFindingId(), List.of()))) continue;
-
-            // 这里只更新待发布快照。版本发布成功后统一按最终名单通知。
-            persistence.prepareFindingHandlerChange(findingId);
-            persistence.deleteAssignmentHandlers(findingId);
-            for (String handler : override.selected()) persistence.addAssignmentHandler(findingId, handler);
-            persistence.saveHandlerOverride(findingId, encode(override));
+            if (override != null) overrides.put(row.sourceFindingId(), override);
+        }
+        var orders = new ArrayList<PptAnomalyMapper.HandlerOrderPair>();
+        for (var group : groups) {
+            for (var target : group.targets()) {
+                long id = target.findingId();
+                var automatic = handlers.getOrDefault(id, List.of());
+                var inherited = resolve(group, overrides, automatic, handlers);
+                if (inherited == null) {
+                    // 没有手调时只继承唯一来源的排序，绝不恢复已被移除的人员。
+                    if (group.sources().size() == 1 && automatic.size() > 1) {
+                        orders.add(new PptAnomalyMapper.HandlerOrderPair(id, group.sources().get(0).findingId()));
+                    }
+                    continue;
+                }
+                if (!automatic.equals(inherited.selected())) {
+                    persistence.prepareFindingHandlerChange(id);
+                    persistence.deleteAssignmentHandlers(id);
+                    persistence.saveHandlerOrder(id, inherited.selected());
+                    handlers.put(id, inherited.selected());
+                }
+                persistence.saveHandlerOverride(id, encode(inherited));
+            }
+        }
+        for (int i = 0; i < orders.size(); i += 500) {
+            var batch = orders.subList(i, Math.min(i + 500, orders.size()));
+            if (persistence.carryHandlerOrder(batch) == 0) continue;
+            // 只在实际继承了排序时批量重读，确保分栏顺序与数据库的空序号、同序号规则一致。
+            var ids = new LinkedHashSet<Long>();
+            batch.forEach(pair -> ids.add(pair.findingId()));
+            var sorted = new HashMap<Long, List<String>>();
+            for (var row : persistence.visibleFindingHandlers(versionId, ids)) {
+                sorted.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
+            }
+            handlers.putAll(sorted);
         }
     }
 
-    /** 确定事项从预设分派或上一版本继承的经办人。 */
-    private Map<Long, List<String>> handlers(long versionId, Set<Long> findingIds) {
-        var handlers = new HashMap<Long, List<String>>();
-        for (var row : persistence.visibleFindingHandlers(versionId, findingIds)) {
-            handlers.computeIfAbsent(row.findingId(), ignored -> new ArrayList<>()).add(row.userId());
+    /** 分页合并时若多份手调名单冲突，则保留新稿自动分派，避免仅按出现顺序选人。 */
+    private HandlerOverride resolve(PptFeedbackMatcher.Group group, Map<Long, HandlerOverride> overrides,
+            List<String> automatic, Map<Long, List<String>> handlers) {
+        HandlerOverride choice = null;
+        boolean conflict = false;
+        for (var source : group.sources()) {
+            var override = overrides.get(source.findingId());
+            if (override == null) continue;
+            var inherited = override.forNextVersion(automatic, handlers.getOrDefault(source.findingId(), List.of()));
+            if (inherited == null) continue;
+            if (choice == null) choice = inherited;
+            else if (!Set.copyOf(choice.selected()).equals(Set.copyOf(inherited.selected()))) conflict = true;
         }
-        return handlers;
+        return conflict ? null : choice;
     }
 
-    /** 新记录比较结构化关键词，旧记录有分隔歧义时验证原先的命中指纹。 */
-    private boolean sameKeywords(HandlerCarrySource row) {
-        var current = Set.copyOf(readList(row.keywords()));
-        if (current.isEmpty()) return false;
-        if (row.sourceKeywords() != null) return current.equals(Set.copyOf(readList(row.sourceKeywords())));
-        if (row.sourceKeyword() == null || row.sourceKeyword().isBlank()) return false;
-        if (!row.sourceKeyword().contains("、")) return current.equals(Set.of(row.sourceKeyword()));
-        return new PptImportSnapshotWriter(persistence, mapper).matchesLegacyKeywords(
-                row.sourceSlideTitle(), row.sourceSlideText(), current, row.sourceFingerprint());
-    }
-
+    /** 自动名单、人工确认名单及上次被替换的名单，兼容旧快照缺少 replaced。 */
     private record HandlerOverride(List<String> automatic, List<String> selected, List<String> replaced) {
+        /** 只在归属唯一且人工快照仍有效时跨稿合并，避免旧调整覆盖全新的自动分派。 */
+        HandlerOverride forNextVersion(List<String> current, List<String> previousActual) {
+            if (selected.isEmpty() || !Set.copyOf(selected).equals(Set.copyOf(previousActual))) return null;
+            var known = new LinkedHashSet<>(automatic);
+            if (replaced != null) known.addAll(replaced);
+            if (!current.isEmpty() && java.util.Collections.disjoint(current, known)
+                    && java.util.Collections.disjoint(current, selected)) return null;
+
+            // 已手动移除的账号不能因重新自动命中而复活；本稿首次出现的账号仍需保留。
+            var merged = new LinkedHashSet<>(previousActual);
+            for (String user : current) if (!known.contains(user)) merged.add(user);
+            known.removeAll(merged);
+            return new HandlerOverride(current, List.copyOf(merged), List.copyOf(known));
+        }
+
         boolean matches(List<String> currentAutomatic, List<String> previousActual) {
             var current = Set.copyOf(currentAutomatic);
             // 首次从未分派调整为有人负责时，空名单也是有效的自动分派基准。

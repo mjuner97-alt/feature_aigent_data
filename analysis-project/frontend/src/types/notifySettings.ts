@@ -3,6 +3,8 @@
  * 收件人为人员表校验过的 userId(统一认证号);发送时整名单一次批量透传邮件 toUserList。
  */
 export interface NotifySettings {
+  /** 单份长任务的部分报告，版本在节点重试并重新汇总后变化。 */
+  partialReport?: { version: string | null; failed: number; blocked: number; available: boolean } | null;
   recipientDepartment?: string | null;
   recipientTeam?: string | null;
   /** 执行通知弹窗使用的最新已保存正文与流程名称。 */

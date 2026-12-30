@@ -42,17 +42,19 @@ public class PptAnomalyController {
     private final PptFeedbackNotifier notifier;
     private final PptResultService results;
     private final PptResultWordWriter writer;
+    private final PptDetailService details;
 
     /** 装配材料业务服务、规则引擎及用户部门查询依赖。 */
     public PptAnomalyController(PptAnomalyService service, PptRuleEngine ruleEngine,
                                 DeveloperPlPersonInfoMapper people, PptFeedbackNotifier notifier,
-                                PptResultService results, PptResultWordWriter writer) {
+                                PptResultService results, PptResultWordWriter writer, PptDetailService details) {
         this.service = service;
         this.ruleEngine = ruleEngine;
         this.people = people;
         this.notifier = notifier;
         this.results = results;
         this.writer = writer;
+        this.details = details;
     }
 
     /** 返回当前用户的部门和可访问材料版本，供反馈页初始化。 */
@@ -125,11 +127,17 @@ public class PptAnomalyController {
 
     /** 仅明确列出的管理部门享有例会材料产品部权限。 */
     static boolean isProductDepartmentUser(String userId, DeveloperPlPersonInfoMapper people) {
-        return people.selectByUserId(userId).stream()
-                .map(DeveloperPlPersonInfo::getDepartment)
-                .filter(Objects::nonNull)
-                .map(String::strip)
-                .anyMatch(department -> "杭州产品部".equals(department) || "产品部".equals(department));
+        return hasProductAccess(productDepartments(userId, people));
+    }
+
+    /** 一次读取登录人的部门，区分材料管理与杭州产品部专属的正文编辑权限。 */
+    private static java.util.Set<String> productDepartments(String userId, DeveloperPlPersonInfoMapper people) {
+        return people.selectByUserId(userId).stream().map(DeveloperPlPersonInfo::getDepartment)
+                .filter(Objects::nonNull).map(String::strip).collect(Collectors.toSet());
+    }
+
+    private static boolean hasProductAccess(java.util.Set<String> departments) {
+        return departments.contains("杭州产品部") || departments.contains("产品部");
     }
 
     /** 返回当前用户的材料管理权限、全量配置权限、板块与标题维护权限及可选部门。 */
@@ -192,6 +200,22 @@ public class PptAnomalyController {
         return service.sectionWork(versionId);
     }
 
+    /**
+     * 按事项批量返回当前补充说明，避免每位经办人重复鉴权和查询。
+     * @param findingId 事项编号
+     * @param department 共享通知指定的责任部门，可空
+     * @param userId 当前会话账号
+     * @return 有权查看的反馈栏，未登录或越权时拒绝访问
+     */
+    @GetMapping("/findings/{findingId}/feedback-slots")
+    public List<PptAnomalyService.CurrentSlot> currentSlots(@PathVariable long findingId,
+            @RequestParam(required = false) String department,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
+        requireUser(userId);
+        return service.currentSlots(findingId, userId,
+                canViewAllFeedback(userId) || service.isSharedDepartmentFinding(findingId, department));
+    }
+
     /** 在访问权限范围内读取本次、历史反馈及标题明细链接。 */
     @GetMapping("/findings/{findingId}/feedback-history")
     public PptAnomalyService.FeedbackHistory feedbackHistory(@PathVariable long findingId,
@@ -204,7 +228,7 @@ public class PptAnomalyController {
         boolean sharedView = !admin && service.isSharedDepartmentFinding(findingId, department);
         var history = service.feedbackHistory(findingId, userId, admin || sharedView, handler, shared);
         return sharedView ? new PptAnomalyService.FeedbackHistory(
-                history.current(), null, history.detailLinks(), history.baseRevision()) : history;
+                history.current(), null, history.detailLinks(), history.baseRevision(), history.entries(), history.needsReview()) : history;
     }
 
     /** 根据当前事项、标题关键词及登录用户权限返回可选历史版本及默认稿反馈。 */
@@ -387,7 +411,8 @@ public class PptAnomalyController {
             Map<Long, List<PptAnomalyService.FeedbackHandler>> handlers,
             Map<Long, List<PptAnomalyService.FeedbackEditor>> feedbackEditors, boolean canDownloadOriginal,
             boolean departmentViewOnly, LocalDateTime notificationSentAt,
-            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType) {}
+            String viewerId, Map<Long, List<String>> completedHandlers, String titleHandlerMaterialType,
+            Map<Long, List<PptDetailService.View>> details, boolean canEditDetails) {}
 
     /** 汇总反馈记录事项、可见事项、登录人的待反馈事项及板块联系人。 */
     @GetMapping("/versions/{versionId}/feedback-directory")
@@ -421,19 +446,23 @@ public class PptAnomalyController {
                 handlers, service.feedbackEditors(versionId, handlers),
                 service.canDownloadOriginal(versionId, userId), scope.departmentViewOnly(),
                 service.latestAnalysisNotificationAt(versionId, notificationDepartments), userId, completed,
-                service.titleHandlerMaterialType(versionId));
+                service.titleHandlerMaterialType(versionId),
+                results.directoryDetails(versionId, departmentFindings, scope.detailDepartments()),
+                scope.canEditDetails());
     }
 
     private record FeedbackScope(String fileName, boolean admin, List<String> departments, List<PptAnomalyModels.Finding> assigned,
                                  List<PptAnomalyModels.Finding> departmentFindings,
                                  List<PptAnomalyModels.Finding> myPending, List<PptAnomalyModels.Finding> myAssigned,
-                                 boolean departmentViewOnly) {}
+                                 boolean departmentViewOnly, boolean canEditDetails, java.util.Set<String> detailDepartments) {}
 
     /** 计算登录用户、共享部门链接和筛选条件共同允许的反馈范围。 */
     private FeedbackScope feedbackScope(long versionId, String recordOwner, String department, String userId,
                                         boolean allowDepartmentView) {
         requireUser(userId);
-        boolean canViewAll = canViewAllFeedback(userId);
+        var memberships = productDepartments(userId, people);
+        boolean canEditDetails = memberships.contains("杭州产品部");
+        boolean canViewAll = hasProductAccess(memberships);
         if (recordOwner != null && !userId.equals(recordOwner) && !canViewAll) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "没有查看此反馈记录的权限");
         }
@@ -470,9 +499,18 @@ public class PptAnomalyController {
                 .filter(item -> myAssignmentIds.contains(item.id())).toList();
         var myPending = myAssigned.stream()
                 .filter(item -> "PENDING_FEEDBACK".equals(item.status())).toList();
+        // 多部门事项的经办权限不能自动扩展到其他部门的 Excel 内容。
+        var detailDepartments = new LinkedHashSet<>(departments);
+        assigned.stream().filter(item -> item.departments().size() == 1)
+                .forEach(item -> detailDepartments.addAll(item.departments()));
+        if (department != null) {
+            if (departmentLink || canViewAll) detailDepartments.add(department);
+            detailDepartments.retainAll(List.of(department));
+        }
         return new FeedbackScope(fileName, canViewAll,
                 department == null ? List.copyOf(visibleDepartments) : List.of(department), assigned, departmentFindings,
-                myPending, myAssigned, departmentViewOnly);
+                myPending, myAssigned, departmentViewOnly, canEditDetails,
+                canViewAll && department == null ? null : detailDepartments);
     }
 
     /** 按所选可见范围导出分析 Word，并使用对应部门命名。 */
@@ -605,6 +643,37 @@ public class PptAnomalyController {
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         requireProductDepartment(userId, people);
         return Map.of("text", service.feedbackReminderText(versionId));
+    }
+
+    /** 按版本和原行位置修改明细，返回保存的正文。仅杭州产品部登录人可写，内容过期返回冲突。 */
+    @PutMapping("/versions/{versionId}/details/line")
+    public Map<String, String> editDetail(@PathVariable long versionId, @RequestBody PptDetailService.Edit edit,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) throws java.io.IOException {
+        requireUser(userId);
+        if (!productDepartments(userId, people).contains("杭州产品部"))
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "仅杭州产品部可编辑明细");
+        return Map.of("text", details.edit(versionId, edit));
+    }
+
+    /** 为已识别版本导入 Excel，按预期修订号和可选确认码返回统计或预检结果，冲突时拒绝写入。 */
+    @PostMapping(value = "/versions/{versionId}/details", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public PptDetailService.Result uploadDetails(@PathVariable long versionId, @RequestPart MultipartFile file,
+            @RequestParam long revision, @RequestParam(required = false) String confirmation,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) throws java.io.IOException {
+        requireUser(userId);
+        return details.upload(versionId, userId, file, revision, confirmation);
+    }
+
+    /** 向当前版本管理人返回最新成功导入的 Excel 原件，无文件时返回 404。 */
+    @GetMapping("/versions/{versionId}/details/file")
+    public ResponseEntity<byte[]> downloadDetails(@PathVariable long versionId,
+            @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) throws java.io.IOException {
+        requireUser(userId);
+        var file = details.download(versionId, userId);
+        return ResponseEntity.ok().contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(file.name(), StandardCharsets.UTF_8).build().toString()).body(file.bytes());
     }
 
     /** 在当前用户权限范围内下载 PPT 原件。 */
@@ -848,7 +917,7 @@ public class PptAnomalyController {
         service.confirmConfiguredImport(version.id(), userId, assignments);
         ruleEngine.analyze(version.id());
         return new Version(version.id(), version.batchId(), version.versionNo(), version.versionName(),
-                version.fileName(), "ANALYZED", version.uploadedAt(), version.uploadedBy());
+                version.fileName(), "ANALYZED", version.uploadedAt(), version.uploadedBy(), null, 0);
     }
 
     /** 确认参数，包含预览修订和操作人勾选重新确认的事项键。 */

@@ -12,6 +12,26 @@ import org.apache.ibatis.annotations.Param;
 
 /** 例会材料持久化接口，对应 PptAnomalyMapper.xml 中的配置、批次、识别、分派、反馈和通知 SQL。 */
 public interface PptAnomalyMapper {
+    /** 过滤后用于 Excel 匹配的页面和分派部门。 */
+    record DetailTarget(int page, String title, String departments) {}
+    /** 按版本 ID 返回有效事项的匹配字段，按事项 ID 稳定排序。 */
+    List<DetailTarget> detailTargets(@Param("id") long id);
+
+    /** 仅供管理操作使用的原件引用及并发控制信息。 */
+    record DetailFile(String status, String name, String path, long revision) {}
+    /** 按版本 ID 获取当前明细摘要，不存在返回 null。 */
+    DetailFile detailFile(@Param("id") long id);
+    /** 按版本 ID 读取一次明细 JSON，未导入时返回 null。 */
+    String detailContent(@Param("id") long id);
+    /** 按版本 ID 和预期修订号保存编辑后的明细 JSON，返回更新行数，零表示状态或修订号已变化。 */
+    int updateDetailContent(@Param("id") long id, @Param("revision") long revision, @Param("content") String content);
+    /** 按批次 ID 返回删除提交后需清理的明细相对路径。 */
+    List<String> detailPaths(@Param("batch") long batch);
+    /** 更新指定版本的原名、相对路径、正文和操作人，预期修订号或状态不符时返回零。 */
+    int replaceDetails(@Param("id") long id, @Param("revision") long revision, @Param("name") String name,
+                       @Param("path") String path, @Param("content") String content, @Param("user") String user);
+
+
     /** 判断同一批次是否没有更晚的已识别版本，调用方另行校验当前版本状态。 */
     boolean isLatestAnalyzedVersion(@Param("id") long versionId);
 
@@ -574,13 +594,11 @@ public interface PptAnomalyMapper {
      */
     int saveHandlerOrder(@Param("id") long id, @Param("handlers") List<String> handlers);
 
-    /**
-     * 为两稿间唯一匹配的事项批量继承仍在岗的经办人顺序。
-     * @param id 新稿版本主键
-     * @param previous 上一稿版本主键
-     * @return 继承序号的关联数
-     */
-    int carryHandlerOrder(@Param("id") long id, @Param("previous") long previous);
+    /** 已通过跨稿标题及分页校验的经办人排序来源。 */
+    record HandlerOrderPair(long findingId, long priorId) {}
+
+    /** 按非空的目标与来源事项列表 pairs 批量继承共用账号顺序，返回更新的关联数。 */
+    int carryHandlerOrder(@Param("pairs") List<HandlerOrderPair> pairs);
 
     /** 清除旧版单人负责人记录，并将补齐经办人的事项转为待反馈。 */
     int prepareFindingHandlerChange(@Param("id") long id);
@@ -822,10 +840,12 @@ public interface PptAnomalyMapper {
     Long previous(@Param("id") long id);
     /** 读取当前版本之前最近一次已完成识别的版本。 */
     Long previousAnalyzed(@Param("id") long id);
-    /** 跨版本匹配快照。没有识别事项的页面也参与人工事项定位。 */
+    /** 跨版本匹配快照。章节材料按核对板块隔离，同名页不跨章节继承。无事项页也参与人工事项定位。 */
     record CarryRow(long versionId, long slideId, int pageNo, String titleKey, Long findingId,
                     String department, boolean manual, String status,
-                    Integer revision, Long feedbackId, String handlerFeedback, String explanation) {}
+                    Integer revision, Long feedbackId, String handlerFeedback, String explanation,
+                    String keywords, String keyword, String fingerprint, String judgement,
+                    String author, java.time.LocalDateTime feedbackTime, String chapterScope) {}
     /**
      * 读取发布时已锁定的两版页面和事项，包含未反馈的候选以防误判唯一性。
      * @param id 待发布版本 ID
@@ -833,6 +853,9 @@ public interface PptAnomalyMapper {
      * @return 两版匹配快照，未命中事项的页面保留空事项 ID
      */
     List<CarryRow> carryRows(@Param("id") long id, @Param("previous") long previous);
+    /** 调整经办人时，返回版本 id 中的 targetId 事项和上一稿 previous 同 department 的候选，其他页仅带标题用于分页判断。 */
+    List<CarryRow> refillRows(@Param("id") long id, @Param("previous") long previous,
+                              @Param("targetId") long targetId, @Param("department") String department);
     /** 仅供重名页面消歧的原始识别文本。 */
     record CarryText(long slideId, String title, String texts) {}
     /**
@@ -845,14 +868,11 @@ public interface PptAnomalyMapper {
     void keepCarriedManualFinding(@Param("id") long findingId, @Param("status") String status);
     /** 按归一化标题关联上一版本，标记延续事项。 */
     int reconcile(@Param("id") long id, @Param("previous") long previous);
-    /** 新旧版本可唯一对应的事项及历史手动分派依据。 */
-    record HandlerCarrySource(long findingId, long sourceFindingId, String keywords,
-                              String sourceKeyword, String sourceKeywords, String handlerOverride,
-                              String legacyAutomatic, String legacySelected, String sourceFingerprint,
-                              String sourceSlideTitle, String sourceSlideText) {}
+    /** 上一稿手动分派的快照及旧数据的调整依据。 */
+    record HandlerCarrySource(long sourceFindingId, String handlerOverride, String legacyAutomatic, String legacySelected) {}
 
-    /** 读取可供新版继承的旧版经办人和分派来源。 */
-    List<HandlerCarrySource> handlerCarrySources(@Param("id") long versionId, @Param("previous") long previous);
+    /** 根据上一稿版本 previous 批量读取有效事项的人工分派依据，返回按来源事项标识的记录。 */
+    List<HandlerCarrySource> handlerCarrySources(@Param("previous") long previous);
 
     /** 首次写入分派快照时，兼容曾在同一责任部门多次手调的历史事项。 */
     String legacyAutomaticHandlers(@Param("id") long findingId);
@@ -861,6 +881,24 @@ public interface PptAnomalyMapper {
     void saveHandlerOverride(@Param("id") long findingId, @Param("state") String state);
     /** 复制来源反馈，按传入布局保存旧栏位和新增栏位。 */
     int carryFeedback(@Param("id") long findingId, @Param("source") long feedbackId, @Param("layout") String layout);
+    /**
+     * 为同组同顺序的目标批量复制合并快照，保留首条来源的行级提交信息。
+     * @param ids 已验证的目标事项
+     * @param source 来源反馈行
+     * @param judgement 汇总判断
+     * @param explanation 含截图索引的完整说明
+     * @param layout 有序条目及来源修订
+     * @return 写入的目标数
+     */
+    int insertMergedFeedback(@Param("ids") List<Long> ids, @Param("source") long source,
+            @Param("judgement") String judgement, @Param("explanation") String explanation, @Param("layout") String layout);
+
+    /** 将 users 中的经办人标为已完成，ids 为同组目标事项，返回更新的分派行数。 */
+    int completeMergedHandlers(@Param("ids") List<Long> ids, @Param("users") Set<String> users);
+
+    /** 按共同判断设置已全员完成的事项状态，ids 为目标事项，status 为最终状态，返回更新数。 */
+    int completeMergedFindings(@Param("ids") List<Long> ids, @Param("status") String status);
+
     /** 统计指定类别及筛选条件下的配置数量。 */
     List<Entry> scopedConfigs(@Param("kind") String kind, @Param("typeId") long typeId);
     /** 在材料类型作用域内新增配置项。 */

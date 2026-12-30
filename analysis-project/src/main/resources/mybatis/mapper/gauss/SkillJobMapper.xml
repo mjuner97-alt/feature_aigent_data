@@ -33,6 +33,7 @@
         s.name AS skill_name
     </sql>
 
+    <!-- 创建独立任务并返回生成的任务 ID。 -->
     <insert id="insertSkillJob" parameterType="com.agentscopea2a.v2.skillManager.entity.SkillJob" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO skill_job (name, skill_id, question_template, output_path, enabled, schedule_rules, notify_receivers, created_by, metric_id, metric_ids, metric_override_configured)
         VALUES (#{name}, #{skillId}, #{questionTemplate}, #{outputPath}, #{enabled}, #{scheduleRules}, #{notifyReceivers}, #{createdBy}, #{metricId}, #{metricIds},
@@ -42,28 +43,32 @@
         </choose>)
     </insert>
 
+    <!-- 按 ID 读取未删除任务配置。 -->
     <select id="selectJobById" resultMap="SkillJobResultMap">
         SELECT <include refid="skillJobCols"/>
         FROM skill_job j
         LEFT JOIN skill_dependency_metric m ON m.id = j.metric_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
-        WHERE j.id = #{id}
+        WHERE j.id = #{id} AND j.deleted_at IS NULL
     </select>
 
+    <!-- 仅按名称定位有效任务，允许复用已删除名称。 -->
     <select id="selectJobByName" resultMap="SkillJobResultMap">
         SELECT <include refid="skillJobCols"/>
         FROM skill_job j
         LEFT JOIN skill_dependency_metric m ON m.id = j.metric_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
-        WHERE j.name = #{name}
+        WHERE j.name = #{name} AND j.deleted_at IS NULL
     </select>
 
+    <!-- 按创建人和状态筛选未删除的独立任务。 -->
     <select id="selectJobList" resultMap="SkillJobResultMap">
         SELECT <include refid="skillJobCols"/>
         FROM skill_job j
         LEFT JOIN skill_dependency_metric m ON m.id = j.metric_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
         <where>
+            j.deleted_at IS NULL
             <if test="enabled != null">AND j.enabled = #{enabled}</if>
             <if test="keyword != null and keyword != ''">AND j.name LIKE CONCAT('%', #{keyword}, '%')</if>
             <if test="createdBy != null and createdBy != ''">AND j.created_by = #{createdBy}</if>
@@ -73,11 +78,13 @@
 
     <sql id="jobPageFilters">
         <where>
+            j.deleted_at IS NULL
             <if test="enabled != null">AND j.enabled = #{enabled}</if>
             <if test="keyword != null and keyword != ''">AND j.name LIKE CONCAT('%', #{keyword}, '%')</if>
             <if test="createdBy != null and createdBy != ''">AND j.created_by = #{createdBy}</if>
         </where>
     </sql>
+    <!-- 分页展示未删除的独立任务。 -->
     <select id="selectJobPage" resultMap="SkillJobResultMap">
         SELECT j.id, j.name, j.skill_id, j.enabled, j.metric_id, j.created_by, j.created_at, j.updated_at,
                m.code AS metric_code, m.name AS metric_name, s.name AS skill_name
@@ -87,6 +94,7 @@
         <include refid="jobPageFilters"/>
         ORDER BY j.created_at DESC, j.id DESC LIMIT #{limit} OFFSET #{offset}
     </select>
+    <!-- 使用与任务列表一致的范围统计总数。 -->
     <select id="countJobs" resultType="long">
         SELECT COUNT(*) FROM skill_job j <include refid="jobPageFilters"/>
     </select>
@@ -96,24 +104,28 @@
             <if test="createdBy != null and createdBy != ''">AND j.created_by = #{createdBy}</if>
         </where>
     </sql>
+    <!-- 按执行记录分页，保留已删除任务的历史名称和归属。 -->
     <select id="selectExecutionCenterPage" resultMap="SkillJobExecutionResultMap">
         SELECT e.id, e.job_id, e.trigger_type, e.status, e.md_file_exists, e.created_at,
                CASE WHEN LENGTH(TRIM(e.error_msg)) > 0 THEN 'error' ELSE NULL END AS error_msg,
-               j.name AS job_name, s.name AS skill_name, j.created_by
+               j.name AS job_name, s.name AS skill_name, j.created_by, (j.deleted_at IS NOT NULL) AS job_deleted
         FROM skill_job_execution e JOIN skill_job j ON j.id = e.job_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
         <include refid="executionPageFilters"/>
         ORDER BY e.created_at DESC, e.id DESC LIMIT #{limit} OFFSET #{offset}
     </select>
+    <!-- 保留已删除任务的执行记录计数，保持分页一致。 -->
     <select id="countExecutionCenter" resultType="long">
         SELECT COUNT(*) FROM skill_job_execution e JOIN skill_job j ON j.id = e.job_id
         <include refid="executionPageFilters"/>
     </select>
+    <!-- 读取排队中的执行用于估算等待位置。 -->
     <select id="selectInflightQueue" resultMap="SkillJobExecutionResultMap">
         SELECT id, trigger_type, status FROM skill_job_execution
         WHERE status IN ('PENDING', 'RUNNING') ORDER BY id
     </select>
 
+    <!-- 更新有效任务，防止并发编辑恢复已删除配置。 -->
     <update id="updateJobById" parameterType="com.agentscopea2a.v2.skillManager.entity.SkillJob">
         UPDATE skill_job
         SET name=#{name}, skill_id=#{skillId}, question_template=#{questionTemplate},
@@ -124,12 +136,19 @@
                 <when test="metricOverrideConfigured">TRUE</when>
                 <otherwise>FALSE</otherwise>
             </choose>, updated_at=NOW()
-        WHERE id = #{id}
+        WHERE id = #{id} AND deleted_at IS NULL
     </update>
 
-    <delete id="deleteJobById">
-        DELETE FROM skill_job WHERE id = #{id}
-    </delete>
+    <!-- 删除时同步停用，保留任务 ID 供执行中心和历史报告关联。 -->
+    <update id="deleteJobById">
+        UPDATE skill_job SET deleted_at=NOW(), updated_at=NOW(), enabled=FALSE
+        WHERE id=#{id} AND deleted_at IS NULL
+    </update>
+
+    <!-- 仅为历史通知与报告鉴权读取原名称及创建人，包含已删除任务，不能用于重新调度。 -->
+    <select id="selectExecutionJob" resultMap="SkillJobResultMap">
+        SELECT name, created_by FROM skill_job WHERE id=#{id}
+    </select>
 
     <!-- 查询某指标下启用的 job（供 triggerByMetric） -->
     <select id="selectEnabledJobsByMetricId" resultMap="SkillJobResultMap">
@@ -138,14 +157,16 @@
         LEFT JOIN skill_dependency_metric m ON m.id = j.metric_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
         WHERE j.metric_id = #{metricId}
-          AND j.enabled = TRUE
+          AND j.enabled = TRUE AND j.deleted_at IS NULL
         ORDER BY j.created_at DESC
     </select>
 
+    <!-- 指标触发前锁定仍有效的任务。 -->
     <select id="lockJobForMetric" resultType="java.lang.Long">
-        SELECT id FROM skill_job WHERE id = #{jobId} FOR UPDATE
+        SELECT id FROM skill_job WHERE id = #{jobId} AND deleted_at IS NULL FOR UPDATE
     </select>
 
+    <!-- 避免同一任务当天重复触发指标执行。 -->
     <select id="hasMetricExecutionOnDate" resultType="boolean">
         SELECT EXISTS (
             SELECT 1 FROM skill_job_execution
@@ -170,6 +191,7 @@
         <result column="started_at" property="startedAt"/>
         <result column="completed_at" property="completedAt"/>
         <result column="created_at" property="createdAt"/>
+        <result column="job_deleted" property="jobDeleted"/>
         <result column="job_name" property="jobName"/>
         <result column="skill_name" property="skillName"/>
         <result column="created_by" property="createdBy"/>
@@ -208,7 +230,7 @@
         SELECT e.id, e.job_id, e.trigger_type, e.status, e.conversation_id,
                e.resolved_output_path, e.report_markdown, e.md_file_written, e.md_file_exists, e.error_msg,
                e.started_at, e.completed_at, e.created_at,
-               j.name AS job_name, s.name AS skill_name, j.created_by
+               j.name AS job_name, s.name AS skill_name, j.created_by, (j.deleted_at IS NOT NULL) AS job_deleted
         FROM skill_job_execution e
         JOIN skill_job j ON j.id = e.job_id
         LEFT JOIN skill_manage s ON s.id = j.skill_id
@@ -252,11 +274,14 @@
             status IN ('RUNNING', 'PENDING')
             OR (status = 'FAILED' AND error_msg LIKE '应用重启中断%')
         )
+        <!-- 已删除任务不再参与重启恢复。 -->
+        AND EXISTS (SELECT 1 FROM skill_job j WHERE j.id=skill_job_execution.job_id AND j.deleted_at IS NULL)
         AND created_at >= CURRENT_DATE
         AND created_at &lt; CURRENT_DATE + 1
         ORDER BY id
     </select>
 
+    <!-- 为有效任务重置当天被中断的执行状态。 -->
     <update id="recoverTodayInterruptedExecutions">
         UPDATE skill_job_execution
         SET status = 'PENDING',
@@ -266,6 +291,8 @@
             status IN ('RUNNING', 'PENDING')
             OR (status = 'FAILED' AND error_msg LIKE '应用重启中断%')
         )
+        <!-- 已删除任务不再参与重启恢复。 -->
+        AND EXISTS (SELECT 1 FROM skill_job j WHERE j.id=skill_job_execution.job_id AND j.deleted_at IS NULL)
         AND created_at >= CURRENT_DATE
         AND created_at &lt; CURRENT_DATE + 1
     </update>

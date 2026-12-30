@@ -12,35 +12,123 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-/** 在两版识别快照中双向定位反馈，常规条件不能唯一定位时才比较已识别的正文。 */
+/** 按组继承自动反馈，人工事项单独定位页面。 */
 final class PptFeedbackMatcher {
     /** 人工事项没有自动关键词，先定位页面，再按部门检查是否已有新命中。 */
     record Match(CarryRow source, CarryRow target, boolean createManual) {}
-    /** 关键字用于识别，反馈归属只看标题、部门和最终经办人集合。 */
-    private record Key(String title, String department, Set<String> handlers) {}
+    /** 自动事项只比较业务归属，关键词与人员顺序不影响结果。 */
+    private record Key(String chapter, String title, String department, Set<String> keywords) {}
+
+    /** 人工事项按章节和完整标题定位，跨稿增删页不会影响匹配。 */
+    private record PageKey(String chapter, String title) {}
+
+    /** 同一组来源只需合并一次，再复制到各目标。 */
+    record Group(List<CarryRow> sources, List<CarryRow> targets) {}
+
+    // 只认末尾 1～999，保留年份、前导零、连字符和业务括号。
+    private static final Pattern PAGE_SUFFIX = Pattern.compile("\\([1-9][0-9]{0,2}\\)$");
+
+    /** 统一中英文括号，先去除首尾空白，再提取分页基础标题。 */
+    static String groupTitle(String title) {
+        return PAGE_SUFFIX.matcher(PptImportSnapshotWriter.titleKey(title)).replaceFirst("").stripTrailing();
+    }
+
+    /** 先判断两稿是否涉及分页，再按章节、基础标题和责任部门确定同一批名单和反馈来源。 */
+    static List<Group> candidates(PptAnomalyMapper db, long previous, List<CarryRow> rows,
+            Function<String, List<String>> decode, Set<Long> occupied, PptImportSnapshotWriter writer, Long refillId) {
+        var paged = new LinkedHashSet<PageKey>();
+        for (var row : rows) {
+            String title = PptImportSnapshotWriter.titleKey(row.titleKey());
+            if (PAGE_SUFFIX.matcher(title).find()) paged.add(new PageKey(row.chapterScope(), groupTitle(title)));
+        }
+        var groups = new LinkedHashMap<Key, Group>();
+        var legacy = new ArrayList<CarryRow>();
+        for (var row : rows) {
+            if (row.manual() || row.findingId() == null || row.department() == null || row.department().isBlank()) continue;
+            String title = groupTitle(row.titleKey());
+            if (title.isBlank()) continue;
+            boolean source = row.versionId() == previous;
+            if (!source && (occupied.contains(row.findingId())
+                    || (refillId == null ? !untouched(row) : !row.findingId().equals(refillId)))) continue;
+            // 单页变多页、多页变单页时，无后缀的一边同样需要按关键词归组。
+            boolean needsKeywords = paged.contains(new PageKey(row.chapterScope(), title));
+            if (needsKeywords && row.keywords() == null && source && row.keyword() != null && row.keyword().contains("、")) {
+                legacy.add(row);
+                continue;
+            }
+            Set<String> words = !needsKeywords ? Set.of() : row.keywords() != null ? Set.copyOf(decode.apply(row.keywords()))
+                    : row.keyword() == null || row.keyword().isBlank() ? Set.of() : Set.of(row.keyword());
+            if (needsKeywords && words.isEmpty()) continue;
+            var key = new Key(row.chapterScope(), title, row.department(), words);
+            var group = groups.computeIfAbsent(key, k -> new Group(new ArrayList<>(), new ArrayList<>()));
+            (source ? group.sources() : group.targets()).add(row);
+        }
+        var ids = legacy.stream().map(CarryRow::slideId).distinct().toList();
+        var texts = new HashMap<Long, PptAnomalyMapper.CarryText>();
+        for (int i = 0; i < ids.size(); i += 500) {
+            for (var text : db.carryTexts(Set.copyOf(ids.subList(i, Math.min(ids.size(), i + 500)))))
+                texts.put(text.slideId(), text);
+        }
+        for (var row : legacy) {
+            var text = texts.get(row.slideId());
+            if (text == null) continue;
+            for (var entry : groups.entrySet()) {
+                var key = entry.getKey();
+                if (!entry.getValue().targets().isEmpty() && java.util.Objects.equals(key.chapter(), row.chapterScope())
+                        && key.title().equals(groupTitle(row.titleKey()))
+                        && key.department().equals(row.department())
+                        && writer.matchesLegacyKeywords(text.title(), text.texts(), key.keywords(), row.fingerprint())) {
+                    entry.getValue().sources().add(row);
+                    break;
+                }
+            }
+        }
+        var matches = new ArrayList<Group>();
+        for (var entry : groups.entrySet()) {
+            var group = entry.getValue();
+            if (group.sources().isEmpty() || group.targets().isEmpty()) continue;
+            // 历史数据可能存在同章同部门完全同名的独立页，缺少分页标记时不擅自合并。
+            if (entry.getKey().keywords().isEmpty() && (group.sources().size() > 1 || group.targets().size() > 1)) continue;
+            group.sources().sort(java.util.Comparator.comparingInt(CarryRow::pageNo));
+            matches.add(group);
+        }
+        return matches;
+    }
+
+    /** 名单恢复后再按账号交集筛选来源，不能提前丢掉仅有手调经办人的上一稿。 */
+    static List<Group> forHandlers(List<Group> matches, Map<Long, List<String>> handlers) {
+        var result = new ArrayList<Group>();
+        for (var group : matches) {
+            // 不同目标的交集可能不同，按目标名单分别合并，避免把其他经办人的反馈复制到本页。
+            var targets = group.targets().stream().collect(Collectors.groupingBy(
+                    row -> Set.copyOf(handlers.getOrDefault(row.findingId(), List.of()))));
+            targets.forEach((selected, pages) -> {
+                var sources = group.sources().stream().filter(row -> !java.util.Collections.disjoint(
+                        selected, handlers.getOrDefault(row.findingId(), List.of()))).toList();
+                if (!sources.isEmpty()) result.add(new Group(sources, pages));
+            });
+        }
+        return result;
+    }
 
     /** 对比全部候选（含未反馈项），避免仅有一条已反馈时误认为页面唯一。 */
-    static List<Match> match(PptAnomalyMapper db, long previous, List<CarryRow> rows,
-                             Map<Long, List<String>> handlers, Function<String, List<String>> decode) {
+    static List<Match> manual(PptAnomalyMapper db, long previous, List<CarryRow> rows,
+                             Function<String, List<String>> decode) {
         var pages = rows.stream().collect(Collectors.groupingBy(CarryRow::slideId, LinkedHashMap::new, Collectors.toList()));
         var manualTitles = rows.stream().filter(r -> r.versionId() == previous && r.manual())
-                .map(CarryRow::titleKey).collect(Collectors.toSet());
-        var groups = new LinkedHashMap<Key, List<CarryRow>>();
+                .map(row -> new PageKey(row.chapterScope(), row.titleKey())).collect(Collectors.toSet());
+        var groups = new LinkedHashMap<PageKey, List<CarryRow>>();
         for (var page : pages.values()) {
             var first = page.get(0);
             String title = first.titleKey();
             if (title == null || title.isBlank()) continue;
             // 同页可能有多个部门，人工事项按页消歧时每页只能计一次。
-            if (manualTitles.contains(title)) {
-                groups.computeIfAbsent(new Key(title, null, Set.of()), k -> new ArrayList<>()).add(first);
-            }
-            for (var row : page) {
-                if (row.manual() || row.findingId() == null || row.department() == null || row.department().isBlank()) continue;
-                var key = new Key(title, row.department(),
-                        Set.copyOf(handlers.getOrDefault(row.findingId(), List.of())));
-                groups.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+            var key = new PageKey(first.chapterScope(), title);
+            if (manualTitles.contains(key)) {
+                groups.computeIfAbsent(key, k -> new ArrayList<>()).add(first);
             }
         }
         var matches = new ArrayList<Match>();
@@ -50,7 +138,7 @@ final class PptFeedbackMatcher {
             long old = group.stream().filter(r -> r.versionId() == previous).count();
             if (old == 0 || old == group.size()) continue;
             if (group.size() == 2) {
-                pair(group, previous, entry.getKey().department() == null, pages, matches);
+                pair(group, previous, pages, matches);
             } else {
                 group.forEach(row -> ids.add(row.slideId()));
             }
@@ -66,18 +154,13 @@ final class PptFeedbackMatcher {
         }
         for (var entry : groups.entrySet()) {
             var group = entry.getValue();
-            boolean manual = entry.getKey().department() == null;
             if (group.size() > 2) {
                 // 只在原分组内按完整正文匹配，不按页码、出现顺序或剩余候选推断。
                 var byBody = group.stream().filter(row -> bodies.containsKey(row.slideId()))
                         .collect(Collectors.groupingBy(row -> bodies.get(row.slideId()), LinkedHashMap::new, Collectors.toList()));
-                byBody.values().forEach(items -> pair(items, previous, manual, pages, matches));
+                byBody.values().forEach(items -> pair(items, previous, pages, matches));
             }
         }
-        // 同名页按正文定位的人工事项，优先于只按标题、部门、经办人匹配的其他页事项。
-        var manualTargets = matches.stream().filter(m -> m.source().manual() && !m.createManual())
-                .map(m -> m.target().findingId()).collect(Collectors.toSet());
-        matches.removeIf(m -> !m.source().manual() && manualTargets.contains(m.target().findingId()));
         return matches;
     }
 
@@ -87,18 +170,12 @@ final class PptFeedbackMatcher {
     }
 
     /** 两版页面唯一对应时，人工事项可复用同部门尚未处理的新命中。 */
-    private static void pair(List<CarryRow> group, long previous, boolean manual, Map<Long, List<CarryRow>> pages,
+    private static void pair(List<CarryRow> group, long previous, Map<Long, List<CarryRow>> pages,
                              List<Match> matches) {
         if (group.size() != 2 || group.get(0).versionId() == group.get(1).versionId()) return;
         int index = group.get(0).versionId() == previous ? 0 : 1;
         var source = group.get(index);
         var target = group.get(1 - index);
-        if (!manual) {
-            if (untouched(target)) {
-                matches.add(new Match(source, target, false));
-            }
-            return;
-        }
         var old = pages.get(source.slideId());
         for (var row : old) {
             String department = row.department();

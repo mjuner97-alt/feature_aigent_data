@@ -1,12 +1,12 @@
 <script setup lang="ts">
 /** 例会反馈详情页，根据本人经办关系选择默认目录并维护反馈草稿。 */
 
-import { computed, h, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { Directive } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { Clock, InfoFilled, Message } from '@element-plus/icons-vue';
-import { deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
+import { Clock, EditPen, InfoFilled, Message } from '@element-plus/icons-vue';
+import { editPptDetail, deletePptFinding, feedbackHistory, downloadFeedbackDirectory, downloadVersion, feedbackDirectory, feedbackOriginalTitles, overviewContext, resolveFeedbackLink,
   searchPptPeople, sendPptFeedbackNotification, slidePreviewUrl, saveFindingFeedback, pptAnomalyPermissions, PptApiError, pptSourceErrorMessage,
   getPptReportRecipients, type PptReportRecipients } from '../../api/pptAnomaly';
 import { searchSkillUsers } from '../../api/skill';
@@ -285,6 +285,20 @@ const displayedFindings = computed(() => {
   const items = scope.value === 'all' ? findings.value : selected.value ? [selected.value] : [];
   return items.map(item => readOnly.value && item.editable ? { ...item, editable: false } : item);
 });
+// 仅去重当前可见卡片间重复的部门，切换到单事项时仍能看到该事项的全部授权明细。
+const visibleDetails = computed(() => {
+  const seen = new Set<string>();
+  const groups = directory.value?.details;
+  return Object.fromEntries(displayedFindings.value.map(item => [item.id,
+    // 隐去部门后按原顺序连续编号，保留 Excel 中重复的说明行。
+    (groups?.[item.id] ?? []).flatMap(group => {
+      const key = item.pageNo + '/' + group.department;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return group.lines.map((text, index) => ({ text, index, department: group.department, page: item.pageNo }));
+    }),
+  ]));
+});
 /** 草稿和冲突按事项及经办人分栏保存。 */
 function setDraft(key: string, draft: FeedbackDraft) {
   if (!readOnly.value) drafts.value.set(key, draft);
@@ -339,7 +353,7 @@ function feedbackSlotReadOnly(item: PptFinding, handler: string) {
 }
 
 /** 保存当前反馈位置的内容及其修订值。 */
-async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?: string) {
+async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?: string, decision?: string) {
   if (!item || saving.value || loading.value || readOnly.value) return;
   const editors = feedbackEditors(item.id).filter(editor => editor.key === editorKey);
   const editor = editors[0];
@@ -349,7 +363,7 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
     return draft ? [{ ...draft, handler, key, label }] : [];
   });
   if (changes.some(change => new TextEncoder().encode(change.explanation).length > 16 * 1024)) {
-    saveError.value = '请缩减补充说明，每位经办人最多 16 KB。';
+    saveError.value = '请缩减补充说明，每条反馈最多 16 KB。';
     return;
   }
   const unchangedSlot = baseRevision
@@ -362,7 +376,7 @@ async function submitFeedback(item: PptFinding, editorKey: string, baseRevision?
   const openedAt = loadId;
   try {
     const submissions = changes.length ? changes : unchangedSlot ? [unchangedSlot] : [];
-    const result = await saveFindingFeedback(item.id, submissions, false);
+    const result = await saveFindingFeedback(item.id, submissions.map(row => ({ ...row, decision })), false);
     if (openedAt !== loadId) return;
     for (const { key } of changes) drafts.value.delete(key);
     // 保存后刷新各栏的显示内容和编辑起点。
@@ -416,8 +430,9 @@ function findingAdded(department: string) {
 
 /** 重新加载事项分派和经办信息。 */
 function refreshAssignment() {
+  const id = assignmentDialog.value?.finding.id;
   assignmentDialog.value = undefined;
-  void reload();
+  void reload(id === undefined ? undefined : new Set([id]));
 }
 
 /** 将分派编辑结果同步到当前视图。 */
@@ -594,6 +609,12 @@ async function reload(refreshIds?: ReadonlySet<number>) {
         scope.value = 'all';
       }
       directory.value = result;
+      // 加人也可能补回原经办人的空栏，目录返回后再刷新目标事项，保留其他事项和本地草稿。
+      refreshIds?.forEach(findingId => {
+        for (const { key } of feedbackEditors(findingId, true)) {
+          savedEditors.value.set(key, (savedEditors.value.get(key) ?? 0) + 1);
+        }
+      });
       // 原始标题需要读取 PPT，目录先展示，标题随后补齐。
       if (!result.originalTitles || !Object.keys(result.originalTitles).length) {
         void feedbackOriginalTitles(targetVersion, notificationDepartment.value).then(titles => {
@@ -650,6 +671,54 @@ function openNotificationHistory() {
     ...(linkedDepartment.value ? { department: linkedDepartment.value } : {}),
   } } });
 }
+const detailEdit = ref<{ page: number; department: string; index: number; original: string; text: string }>();
+const detailSaving = ref(false);
+watch(versionId, () => { detailEdit.value = undefined; });
+
+/** 保存后同步同页其他事项共享的明细，不重载正在编辑的反馈表单。 */
+async function saveDetail() {
+  const edit = detailEdit.value;
+  const current = directory.value;
+  const version = versionId.value;
+  if (!edit || !current?.canEditDetails || readOnly.value || detailSaving.value) return;
+  detailSaving.value = true;
+  try {
+    const saved = await editPptDetail(version, edit);
+    detailChannel?.postMessage(version);
+    if (version !== versionId.value) return;
+    ++detailRequest;
+    for (const item of departmentFindings.value) {
+      if (item.pageNo !== edit.page) continue;
+      const group = directory.value?.details[item.id]?.find(g => g.department === edit.department);
+      if (group?.lines[edit.index] === edit.original) group.lines[edit.index] = saved.text;
+    }
+    detailEdit.value = undefined;
+    ElMessage.success('明细已保存');
+  } catch (cause) {
+    ElMessage.error(cause instanceof PptApiError ? cause.message : '明细保存失败，请稍后重试');
+  } finally {
+    detailSaving.value = false;
+  }
+}
+
+// 其他标签页导入或编辑后只更新明细，避免覆盖正在填写的反馈草稿。
+const detailChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ppt-details') : undefined;
+let detailRequest = 0;
+detailChannel?.addEventListener('message', async event => {
+  const current = directory.value;
+  if (!current || event.data !== versionId.value) return;
+  const request = ++detailRequest;
+  try {
+    const result = await feedbackDirectory(versionId.value, recordOwner.value, linkedDepartment.value, false);
+    if (request === detailRequest && current === directory.value) {
+      current.details = result.details;
+      current.canEditDetails = result.canEditDetails;
+    }
+  } catch {
+    ElMessage.warning('明细刷新失败，请稍后重新打开详情。');
+  }
+});
+onBeforeUnmount(() => detailChannel?.close());
 onMounted(async () => {
   void pptAnomalyPermissions().then(permissions => {
     canManage.value = permissions.canManageMaterials;
@@ -674,7 +743,7 @@ onMounted(async () => {
         <h2>{{ pageTitle }}</h2>
         <div v-if="directory?.archived && !error" class="archive-note">
           <strong><el-icon aria-hidden="true"><InfoFilled /></el-icon>材料已归档</strong>
-          <span>反馈完成后不再自动通知。<template v-if="canNotify">可点击「通知」手动发送。</template></span>
+          <span>系统已停止自动逾期催办和反馈完成通知。<template v-if="canNotify">可点击「通知」手动发送。</template></span>
         </div>
       </div>
       <div class="page-actions">
@@ -746,6 +815,17 @@ onMounted(async () => {
             <PptSlideViewer :page-no="item.pageNo"
               :request-url="visibleFeedback.has(item.id) || selected?.id === item.id ? slidePreviewUrl(versionId, item.pageNo, notificationDepartment) : undefined" />
           </div>
+          <section v-if="visibleDetails[item.id]?.length" class="slide-details">
+            <h4>明细 <small>仅供分析时查看，不随 Word 导出</small></h4>
+            <ol>
+              <li v-for="(line, index) in visibleDetails[item.id]" :key="index">
+                <span v-if="visibleDetails[item.id].length > 1" class="detail-number" aria-hidden="true">{{ index + 1 }}</span>
+                <p>{{ line.text }}</p>
+                <el-button v-if="directory?.canEditDetails && !readOnly" link type="primary" :icon="EditPen"
+                  @click="detailEdit = { ...line, original: line.text }">编辑</el-button>
+              </li>
+            </ol>
+          </section>
           <section v-if="visibleFeedback.has(item.id) || selected?.id === item.id" class="feedback-editors"
             :class="{ 'is-unassigned': !handlersFor(item.id).length }"
             :aria-labelledby="`feedback-title-${item.id}`">
@@ -767,7 +847,7 @@ onMounted(async () => {
               :read-only="editor.historical || feedbackSlotReadOnly(item, editor.handler)"
               :requires-draft-to-save="editor.handler ? editor.handler !== directory?.viewerId : isFeedbackComplete(item)"
               :department="notificationDepartment" :shared="editor.shared"
-              @draft="setDraft(editor.key, $event)" @save="submitFeedback(item, editor.key, $event)" />
+              @draft="setDraft(editor.key, $event)" @save="(revision, decision) => submitFeedback(item, editor.key, revision, decision)" />
           </section>
           <div class="board-contact">
             <template v-if="boardContacts[item.id]?.userId">
@@ -794,6 +874,29 @@ onMounted(async () => {
       :title-handler-material-type="directory?.titleHandlerMaterialType"
       :fixed-department="assignmentDialog.handlersOnly ? assignmentDialog.finding.departments[0] : undefined"
       @close="assignmentDialog = undefined" @saved="assignmentSaved" @reload="refreshAssignment" />
+    <el-dialog :model-value="!!detailEdit" title="编辑明细" class="ppt-dialog ppt-batch-dialog"
+      width="min(720px, 95vw)" align-center append-to-body
+      :close-on-click-modal="false" :show-close="!detailSaving" :close-on-press-escape="!detailSaving"
+      @close="detailEdit = undefined">
+      <div v-if="detailEdit" class="detail-editor">
+        <div class="detail-context">
+          <el-tag type="primary" effect="light">第 {{ detailEdit.page }} 页</el-tag>
+          <strong>{{ detailEdit.department }}</strong>
+        </div>
+        <label for="ppt-detail-text">明细内容</label>
+        <el-input id="ppt-detail-text" v-model="detailEdit.text" type="textarea" :rows="9"
+          placeholder="请输入明细内容" :disabled="detailSaving" maxlength="10000" show-word-limit />
+        <div class="detail-hint">
+          <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+          保存后仅更新页面明细，Excel 原件保持不变。
+        </div>
+      </div>
+      <template #footer>
+        <el-button :disabled="detailSaving" @click="detailEdit = undefined">取消</el-button>
+        <el-button type="primary" :loading="detailSaving" :disabled="!detailEdit?.text.trim() || readOnly || !directory?.canEditDetails"
+          @click="saveDetail">保存</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="notifyDepartmentOpen" title="选择通知部门" width="min(420px, 94vw)" append-to-body
       :show-close="!notifyLoading" :close-on-click-modal="false" :close-on-press-escape="!notifyLoading">
       <el-select v-model="notifyDepartment" filterable placeholder="请选择部门" aria-label="通知部门"
@@ -951,6 +1054,55 @@ onMounted(async () => {
 .content { min-width: 0; flex: 1; overflow: auto; padding: clamp(12px, 1.8vw, 22px); }
 .feedback-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .feedback-column + .feedback-column { margin-top: 24px; padding-top: 20px; border-top: 1px solid #dfe6f0; }
+.detail-editor { color: #263954; line-height: 1.6; }
+.detail-context {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #f4f7fc;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+.detail-context .el-tag { flex-shrink: 0; }
+.detail-editor label { display: block; margin-bottom: 8px; font-weight: 600; }
+.detail-editor :deep(.el-textarea__inner) {
+  padding: 12px 14px 30px;
+  border-radius: 8px;
+  font-size: 15px;
+  line-height: 1.7;
+}
+.detail-hint { display: flex; gap: 6px; margin-top: 10px; color: #5b6e88; font-size: 13px; }
+.detail-hint .el-icon { margin-top: 3px; color: var(--el-color-primary); }
+.slide-details {
+  padding: 12px clamp(12px, 1.5vw, 18px);
+  border: 1px solid #dce6f6;
+  border-radius: 8px;
+  background: #f7faff;
+  color: #263954;
+}
+.slide-details h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 15px; line-height: 22px; }
+.slide-details h4 small { color: var(--el-text-color-secondary); font-size: 13px; font-weight: normal; }
+.slide-details li p { flex: 1; min-width: 0; }
+.slide-details h4::before { content: ''; width: 3px; height: 14px; border-radius: 2px; background: #2856cb; }
+.slide-details ol { margin: 0; padding: 0; list-style: none; }
+.slide-details li { display: flex; align-items: flex-start; gap: 10px; }
+.slide-details li + li { margin-top: 6px; }
+.detail-number {
+  flex: none;
+  min-width: 20px;
+  box-sizing: border-box;
+  margin-top: 2px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: #e3edff;
+  color: #244fb9;
+  text-align: center;
+  font: 600 12px/20px system-ui, sans-serif;
+}
+.slide-details p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 24px; }
 .feedback-editors {
   display: grid;
   /* 共用姓名列，使多行输入框对齐，同时按实际文字宽度收紧。 */

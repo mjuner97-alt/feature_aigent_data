@@ -340,6 +340,15 @@ export async function versionFindings(versionId: number, recordOwner?: string) {
   const query = recordOwner ? `?${new URLSearchParams({ recordOwner })}` : '';
   return parse<PptFinding[]>(await fetch(`${base}/versions/${versionId}/findings${query}`, { headers: headers() }));
 }
+/** 按版本、页码、部门与组内位置保存一条明细，返回实际保存的正文，原文变更时返回冲突。 */
+export async function editPptDetail(versionId: number, line: {
+  page: number; department: string; index: number; original: string; text: string;
+}) {
+  return parse<{ text: string }>(await fetch(`${base}/versions/${versionId}/details/line`, {
+    method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(line),
+  }));
+}
+
 /** 读取本人事项、部门事项和联系人组成的反馈目录。 */
 export async function feedbackDirectory(versionId: number, recordOwner?: string, department?: string, includeOriginalTitles = true) {
   const query = new URLSearchParams();
@@ -348,6 +357,8 @@ export async function feedbackDirectory(versionId: number, recordOwner?: string,
   if (!includeOriginalTitles) query.set('includeOriginalTitles', 'false');
   return parse<{
     fileName: string; materialMailLabel: string; archived: boolean; departments: string[]; assigned: PptFinding[]; departmentFindings: PptFinding[]; myPending: PptFinding[]; myAssigned: PptFinding[]; originalTitles?: Record<number, string>;
+    canEditDetails: boolean;
+    details: Partial<Record<number, { department: string; lines: string[] }[]>>;
     contacts: Partial<Record<number, { name: string | null; userId: string }>>;
     handlers: Partial<Record<number, { name: string | null; userId: string }[]>>;
     feedbackEditors?: Partial<Record<number, { handler: string; historical: boolean; shared: boolean }[]>>;
@@ -394,11 +405,69 @@ export async function resolveFeedbackLink(versionId: number, findingId: number, 
 export interface FeedbackNote { judgement: string; explanation: string | null; userId: string }
 export interface FeedbackEdit {
   id: number;
-  changedBy: string;
-  changedAt: string;
+  changedBy: string | null;
+  changedAt: string | null;
   before: FeedbackNote | null;
-  after: FeedbackNote;
+  after?: FeedbackNote | null;
 }
+type CurrentSlot = Omit<Awaited<ReturnType<typeof feedbackHistory>>, 'previous'> & {
+  handler: string; shared: boolean;
+};
+
+// 前后端分批发布时，短暂记住缺失的路由，避免每次翻页都等待失败请求。
+let retrySlotsAfter = 0;
+
+// 同一张卡片的并发读取共享请求，刷新目录后新事项对象不会复用旧结果。
+const slotRequests = new WeakMap<object, {
+  department?: string; controller: AbortController; readers: number; result: Promise<CurrentSlot[] | null>;
+}>();
+
+/** 按当前卡片和共享部门读取一个经办栏，最后一位读者离开时取消请求。 */
+export async function currentFeedbackSlot(finding: { id: number }, signal: AbortSignal,
+  handler: string, shared = false, department?: string) {
+  signal.throwIfAborted();
+  const loadSingle = () => feedbackHistory(finding.id, signal, handler, shared, department);
+  if (Date.now() < retrySlotsAfter) return loadSingle();
+  let request = slotRequests.get(finding);
+  if (!request || request.department !== department) {
+    const controller = new AbortController();
+    const suffix = department ? '?' + new URLSearchParams({ department }) : '';
+    const result = fetch(`${base}/findings/${finding.id}/feedback-slots${suffix}`, {
+      headers: headers(), signal: controller.signal,
+    }).then(response => parse<CurrentSlot[]>(response)).catch((error: unknown) => {
+      // Spring 的缺失路由可能被统一异常处理包装为 500，不能把事项不存在或鉴权失败误判为旧版。
+      if (error instanceof PptApiError && (error.status === 404 || error.status === 500)
+          && /^No static resource .*\/findings\/\d+\/feedback-slots\.?$/i.test(error.message)) {
+        retrySlotsAfter = Date.now() + 60_000;
+        return null;
+      }
+      throw error;
+    });
+    request = { department, controller, readers: 0, result };
+    slotRequests.set(finding, request);
+  }
+  const current = request;
+  current.readers++;
+  const release = () => {
+    if (--current.readers > 0) return;
+    if (slotRequests.get(finding) === current) slotRequests.delete(finding);
+    current.controller.abort();
+  };
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    const slots = await current.result;
+    signal.throwIfAborted();
+    // 旧接口按人读取，沿用各栏自己的取消信号、部门权限和保存修订号。
+    if (slots === null) return loadSingle();
+    const slot = slots.find(item => item.handler === handler && item.shared === shared);
+    if (!slot) throw new Error('经办人已调整，请刷新页面');
+    return slot;
+  } finally {
+    signal.removeEventListener('abort', release);
+    if (!signal.aborted) release();
+  }
+}
+
 /** 读取事项反馈和标题明细；可按经办人取单栏，也可单独读取旧共享说明。 */
 export async function feedbackHistory(findingId: number, signal?: AbortSignal, handler?: string, shared = false, department?: string) {
   const query = new URLSearchParams();
@@ -407,14 +476,16 @@ export async function feedbackHistory(findingId: number, signal?: AbortSignal, h
   else if (handler !== undefined) query.set('handler', handler);
   const queryString = query.toString();
   const suffix = queryString ? `?${queryString}` : '';
-  return parse<{ current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
+  return parse<{ needsReview?: boolean; entries?: { id: string; explanation: string; judgement: string }[]; current: FeedbackNote | null; previous: FeedbackNote | null; detailLinks?: PptTitleDetailLink[]; baseRevision: string }>(
     await fetch(`${base}/findings/${findingId}/feedback-history${suffix}`, { headers: headers(), signal }),
   );
 }
 
-/** 读取所选事项反馈位置的历史修订记录。 */
-export async function feedbackEdits(findingId: number, department?: string) {
-  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, { headers: headers() }));
+/** 按事项 ID 和可选共享部门读取可见修订，关闭弹窗时可用 signal 取消请求，访问失败仍抛出接口错误。 */
+export async function feedbackEdits(findingId: number, department?: string, signal?: AbortSignal) {
+  return parse<FeedbackEdit[]>(await fetch(`${base}/findings/${findingId}/feedback-edits${departmentQuery(department)}`, {
+    headers: headers(), cache: 'no-store', signal,
+  }));
 }
 
 export interface PptFeedbackReuseOption {
@@ -768,6 +839,24 @@ export async function downloadVersion(version: Pick<PptVersion, 'id'> & Partial<
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 /** 将 PPT 原件上传为批次的新版本。 */
+/** 版本明细预检及提交共用同一文件和修订号，确认码仅对预检内容有效。 */
+export async function importPptDetails(version: PptVersion, file: File, confirmation?: string) {
+  const body = new FormData();
+  body.append('file', file);
+  body.append('revision', String(version.detailRevision ?? 0));
+  if (confirmation) body.append('confirmation', confirmation);
+  return parse<{
+    sheets: number; skippedSheets: string[]; total: number; matched: number; unmatched: number; saved: boolean; message: string;
+    issues: { sheet: string; row: number; title: string; reason: string }[];
+    removed: Record<string, number>; confirmation?: string;
+  }>(await fetch(`${base}/versions/${version.id}/details`, { method: 'POST', headers: headers(), body }));
+}
+
+/** 下载该版本最近一次成功导入的原表，文件名取自服务端。 */
+export async function downloadPptDetails(version: PptVersion) {
+  await downloadResultWord(`${base}/versions/${version.id}/details/file`, version.detailFileName || '明细.xlsx');
+}
+
 export async function uploadVersion(batchId: number, file: File, versionName?: string) {
   const body = new FormData();
   body.append('file', file);
@@ -870,6 +959,7 @@ export interface PptImportTitleMatch {
 }
 /** 提交给后端的页面板块和联系人分派结果。 */
 export interface PptImportAssignment {
+  pageTitle?: string;
   page: number;
   section: string;
   owner: string | null;
@@ -1035,13 +1125,13 @@ export async function completePptFeedback(id: number, baseRevision: string) {
 
 /** 按事项提交已编辑的分栏，截图以各栏的顺序附在同一请求中。 */
 export async function saveFindingFeedback(id: number, drafts: {
-  handler: string; explanation: string | null; baseRevision: string; files: File[];
+  handler: string; explanation: string | null; baseRevision: string; entryId?: string; decision?: string; files: File[];
 }[], complete: boolean) {
   const url = `${base}/findings/${id}/feedback-save`;
   const submission = JSON.stringify({
     complete,
-    drafts: drafts.map(({ handler, explanation, baseRevision, files }) => ({
-      handler, explanation, baseRevision, attachmentCount: files.length,
+    drafts: drafts.map(({ handler, explanation, baseRevision, entryId, decision, files }) => ({
+      handler, explanation, baseRevision, entryId, decision, attachmentCount: files.length,
     })),
   });
   if (drafts.every(draft => draft.files.length === 0)) {

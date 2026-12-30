@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
+import TaskDeleteDialog from './TaskDeleteDialog.vue';
 import {
   getSkillFlow,
   deleteSkillFlow,
@@ -17,7 +18,6 @@ import { configuredFlowTypes } from '../utils/flowCreation';
 import type { SkillFlow } from '../types/skillFlow';
 import { batchUserNames, currentUserId } from '../api/skill';
 import type { SkillFlowSummary, FlowMetricPrecheck } from '../types/skillFlow';
-import { manualTriggerMessage } from './skillFlowExecutionPresentation';
 import { parseScheduleRules } from '../utils/scheduleRules';
 import { isAdmin } from '../utils/auth';
 
@@ -177,29 +177,13 @@ async function toggle(flow: SkillFlowSummary) {
     alert(e instanceof Error ? e.message : '更新流程状态失败');
   }
 }
-async function remove(flow: SkillFlowSummary) {
-  if (!confirm(`确认删除流程「${flow.name}」？历史执行记录将保留。`)) return;
-  try {
-    await deleteSkillFlow(flow.id);
-    await fetchPage();
-  } catch (e) {
-    alert(e instanceof Error ? e.message : '删除流程失败');
-  }
+const deleteDialog = ref<InstanceType<typeof TaskDeleteDialog>>();
+
+/** 按当前行的类型和创建人展示长任务删除确认。 */
+function remove(flow: SkillFlowSummary) {
+  deleteDialog.value?.open({ id: flow.id, name: flow.name, detail: typeName(flow.typeId), owner: ownerLabel(flow) });
 }
 
-function statusText(value: string) {
-  return (
-    (
-      { WAITING_METRICS: '排队中', QUEUED: '排队中', RUNNING: '执行中', SUMMARIZING: '汇总中' } as Record<
-        string,
-        string
-      >
-    )[value] || value
-  );
-}
-function metricLabel(item: { metricId: number; metricCode?: string; metricName?: string }) {
-  return item.metricName || item.metricCode || `指标 #${item.metricId}`;
-}
 async function showMetrics(flow: SkillFlowSummary) {
   metricDialogFlow.value = flow;
   metricDialogOpen.value = true;
@@ -216,7 +200,7 @@ async function showMetrics(flow: SkillFlowSummary) {
     if (metricDialogFlow.value?.id === flow.id) metricLoading.value = false;
   }
 }
-/** 手动执行:先查指标就绪,有未就绪的弹确认;确认后触发(未就绪时任务挂起等数据)。 */
+/** 手动执行前预检指标，未就绪时由后端处理等待。 */
 async function run(flow: SkillFlowSummary) {
   if (runLoading.value) return;
   runLoading.value = true;
@@ -234,10 +218,8 @@ async function run(flow: SkillFlowSummary) {
     runLoading.value = false;
   }
 
-  let missing: string[] = [];
   try {
-    const metrics = await getSkillFlowMetricPrecheck(flow.id);
-    missing = metrics.filter((item) => item.status !== 'READY').map(metricLabel);
+    await getSkillFlowMetricPrecheck(flow.id);
   } catch {
     // 预检失败不阻塞,仍尝试触发,由后端兜底判定
   }
@@ -361,6 +343,7 @@ watch(
         </tbody>
       </table>
     </div>
+    <TaskDeleteDialog ref="deleteDialog" kind="长任务" :delete-task="deleteSkillFlow" @deleted="fetchPage()" />
     <FlowMetricDialog v-model="metricDialogOpen" :name="metricDialogFlow?.name || ''"
       :rows="metricRows" :loading="metricLoading" :error="metricError" />
     <div v-if="!loading && total > 0" class="pagination-bar">

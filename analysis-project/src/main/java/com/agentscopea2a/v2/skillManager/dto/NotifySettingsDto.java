@@ -21,8 +21,12 @@ public record NotifySettingsDto(
     String flowName,
     String reportLinkTitle,
     String recipientDepartment,
-    String recipientTeam
+    String recipientTeam,
+    PartialReport partialReport
 ) {
+    /** 仅供单份报告发送确认，版本关联本次汇总，重试后旧确认失效。 */
+    public record PartialReport(String version, long failed, long blocked, boolean available) {}
+
     public NotifySettingsDto(
         List<String> notifyReceivers,
         List<String> notifyReceiverTriggers,
@@ -44,6 +48,7 @@ public record NotifySettingsDto(
             notifyBodyTemplate,
             flowName,
             reportLinkTitle,
+            null,
             null,
             null
         );

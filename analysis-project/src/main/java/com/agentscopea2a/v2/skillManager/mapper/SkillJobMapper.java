@@ -35,6 +35,9 @@ public interface SkillJobMapper {
 
     SkillJob selectJobById(@Param("id") Long id);
 
+    /** 按任务 ID 查询历史执行的原任务名称及创建人账号，包含已删除任务，不存在时返回 null。 */
+    SkillJob selectExecutionJob(@Param("id") Long id);
+
     SkillJob selectJobByName(@Param("name") String name);
 
     List<SkillJob> selectJobList(@Param("enabled") Boolean enabled,
@@ -51,6 +54,7 @@ public interface SkillJobMapper {
 
     void updateJobById(SkillJob job);
 
+    /** 按任务 ID 标记删除并停止调度，保留执行记录所需的关联，无返回值。 */
     void deleteJobById(@Param("id") Long id);
 
     /** 查询某依赖指标下启用的 job（供 triggerByMetric） */

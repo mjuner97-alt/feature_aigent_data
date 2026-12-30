@@ -61,6 +61,19 @@
         ORDER BY id
     </select>
 
+    <!-- 会话列表和导出只需账号与姓名，不加载人员的其他属性。 -->
+    <select id="selectNamesByUserIds" resultMap="personInfoMap">
+        SELECT "统一认证号", "姓名"
+        FROM developer_pl_person_info
+        WHERE "统一认证号" IN
+        <foreach collection="userIds" item="uid" open="(" separator="," close=")">
+            #{uid}
+        </foreach>
+        <include refid="currentVersionFilter"/>
+          AND length(trim("姓名")) > 0
+        ORDER BY id
+    </select>
+
     <select id="countByUserId" resultType="int">
         SELECT COUNT(*) FROM developer_pl_person_info
 

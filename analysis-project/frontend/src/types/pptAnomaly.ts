@@ -16,7 +16,7 @@ export interface PptBatchSummary extends PptBatch {
   uploadedBy: string | null;
 }
 /** 同一批次的一次材料上传版本。 */
-export interface PptVersion { id:number; batchId:number; versionNo:number; versionName:string; fileName:string; status:string; uploadedAt:string; uploadedBy:string }
+export interface PptVersion { detailFileName: string | null; detailRevision: number; id:number; batchId:number; versionNo:number; versionName:string; fileName:string; status:string; uploadedAt:string; uploadedBy:string }
 /** 当前用户在版本中的经办事项及待反馈统计。 */
 export interface PptVersionWork {
   id: number; batchId: number; versionNo: number; versionName: string; fileName: string;

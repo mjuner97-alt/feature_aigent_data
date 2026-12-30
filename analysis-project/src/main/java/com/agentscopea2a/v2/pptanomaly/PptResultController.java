@@ -40,7 +40,8 @@ public class PptResultController {
     public ResponseEntity<byte[]> word(@PathVariable long batchId, @RequestParam long versionId,
             @SessionAttribute(name = AuthController.SESSION_USER, required = false) String userId) {
         PptAnomalyController.requireProductDepartment(userId, people);
-        return wordResponse(results.generate(batchId, versionId), writer, userId, "全部部门");
+        var report = results.generate(batchId, versionId);
+        return wordResponse(report, writer, userId, "全部部门");
     }
 
     /** 构建带统一文件名和禁止缓存标头的 Word 下载响应。 */

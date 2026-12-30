@@ -355,12 +355,13 @@ export async function resendSkillFlowExecutionNotification(
   id: number,
   notifyReceivers: string[],
   ccReceivers: string[] = [],
-  notifyBodyTemplate?: string
+  notifyBodyTemplate?: string,
+  partialReportVersion?: string
 ): Promise<void> {
   const res = await fetch(`${EXECUTION_BASE}/${id}/notifications/resend`, {
     method: 'POST',
     headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ confirmed: true, notifyReceivers, ccReceivers, notifyBodyTemplate }),
+    body: JSON.stringify({ confirmed: true, notifyReceivers, ccReceivers, notifyBodyTemplate, partialReportVersion }),
   });
   if (!res.ok) throw await requestError(res, '补发通知失败');
 }

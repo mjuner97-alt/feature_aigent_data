@@ -15,6 +15,25 @@ final class PptFeedbackLayout {
     // 共享说明使用专用键，空字符串仍表示当前未分派事项的填写栏。
     static final String SHARED = "\u0000";
 
+    private static final String MULTI = "ppt-feedback-layout:v2\n";
+
+    /** 同源条目跨页复制时沿用修订，编辑时单独生成新修订。 */
+    record Item(String origin, String revision, String explanation, String judgement, String author, String time) {}
+
+    /** 保持现有汇总与导出接口，按账号另存可独立编辑的明细。 */
+    static final class Slots extends LinkedHashMap<String, String> {
+        final Map<String, List<Item>> items = new LinkedHashMap<>();
+
+        /** 更新本栏汇总，确保附件索引与条目顺序一致。 */
+        void replaceItems(String account, List<Item> values, java.util.function.Function<List<String>, String> combine) {
+            items.put(account, List.copyOf(values));
+            put(account, combine.apply(values.stream().map(Item::explanation).toList()));
+        }
+    }
+
+    /** 汇总值与明细在同一反馈行原子保存。 */
+    private record Snapshot(Map<String, String> columns, Map<String, List<Item>> items) {}
+
     private final ObjectMapper mapper;
 
     PptFeedbackLayout(ObjectMapper mapper) {
@@ -22,10 +41,18 @@ final class PptFeedbackLayout {
     }
 
     /** 还原历史栏位和附件引用，补齐当前经办人的填写栏。 */
-    LinkedHashMap<String, String> slots(String stored, String explanation, List<String> handlers) {
-        var slots = new LinkedHashMap<String, String>();
+    Slots slots(String stored, String explanation, List<String> handlers) {
+        var slots = new Slots();
         if (stored == null) {
             if (explanation != null && !explanation.isEmpty()) slots.put(SHARED, explanation);
+        } else if (stored.startsWith(MULTI)) {
+            try {
+                var snapshot = mapper.readValue(stored.substring(MULTI.length()), Snapshot.class);
+                slots.putAll(snapshot.columns());
+                slots.items.putAll(snapshot.items());
+            } catch (IOException e) {
+                throw new IllegalStateException("无法读取反馈明细", e);
+            }
         } else if (stored.startsWith(PREFIX)) {
             slots.putAll(read(stored.substring(PREFIX.length())));
         } else {
@@ -50,7 +77,8 @@ final class PptFeedbackLayout {
         append(slots, handlers);
         var active = java.util.Set.copyOf(handlers);
         var order = handlers.iterator();
-        var result = new LinkedHashMap<String, String>();
+        var result = new Slots();
+        if (slots instanceof Slots source) result.items.putAll(source.items);
         for (String key : slots.keySet()) {
             String account = active.contains(key) ? order.next() : key;
             result.put(account, slots.get(account));
@@ -61,6 +89,9 @@ final class PptFeedbackLayout {
     /** 序列化带格式前缀的有序分栏，复用现有反馈字段。 */
     String encode(Map<String, String> slots) {
         try {
+            if (slots instanceof Slots source && !source.items.isEmpty()) {
+                return MULTI + mapper.writeValueAsString(new Snapshot(slots, source.items));
+            }
             return PREFIX + mapper.writeValueAsString(slots);
         } catch (IOException e) {
             throw new IllegalStateException("无法保存经办人反馈", e);

@@ -28,7 +28,7 @@ import java.util.stream.Stream;
 public class FlowReportStorage {
 
     private static final Logger log = LoggerFactory.getLogger(FlowReportStorage.class);
-    private static final Pattern REPORT_NAME = Pattern.compile("flow-\\d+-report\\.html");
+    private static final Pattern REPORT_NAME = Pattern.compile("flow-\\d+-(?:partial-)?report\\.html");
 
     private final Path root;
     private final long minimumFreeBytes;
@@ -53,9 +53,17 @@ public class FlowReportStorage {
     }
 
     public String write(String userId, Long flowId, String html) {
+        return write(userId, flowId, html, false);
+    }
+
+    /**
+     * 按用户和执行 ID 原子写入 HTML，返回相对路径。部分报告另存，避免覆盖历史手工编辑的原文件。
+     * 写入失败时抛出 ReportStorageException。
+     */
+    public String write(String userId, Long flowId, String html, boolean partial) {
         if (flowId == null) throw new ReportStorageException("REPORT_PATH_INVALID", "流程ID不能为空", null);
         Path userDirectory = resolveUserDirectory(userId);
-        Path target = userDirectory.resolve("flow-" + flowId + "-report.html").normalize();
+        Path target = userDirectory.resolve("flow-" + flowId + (partial ? "-partial-report.html" : "-report.html")).normalize();
         if (!target.startsWith(root)) {
             throw new ReportStorageException("REPORT_PATH_INVALID", "报告路径不合法", null);
         }

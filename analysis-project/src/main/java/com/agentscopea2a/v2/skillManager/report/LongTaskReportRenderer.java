@@ -13,7 +13,18 @@ import java.util.regex.Pattern;
  */
 @Component
 public class LongTaskReportRenderer {
-    public record ReportPart(String content, boolean node) {
+    /** 汇总内容块，主标题保留原始文本，交给汇总页统一转义和排版。 */
+    public record ReportPart(String content, boolean node, boolean title) {
+        /** 根据正文和节点标记构造普通章节或节点，不作为报告主标题。 */
+        public ReportPart(String content, boolean node) {
+            this(content, node, false);
+        }
+
+        /** 将包含业务日期的标题文本封装为汇总页的首个内容块。 */
+        public static ReportPart title(String text) {
+            return new ReportPart(text, false, true);
+        }
+
         public static ReportPart heading(String content) {
             return new ReportPart(content, false);
         }

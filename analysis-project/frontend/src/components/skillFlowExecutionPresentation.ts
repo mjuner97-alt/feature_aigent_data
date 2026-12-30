@@ -32,6 +32,15 @@ export function canRetryExecutionNode(execution: SkillFlowExecution, node: Skill
   return ['FAILED', 'PARTIAL_SUCCESS'].includes(execution.status) && ['FAILED', 'BLOCKED'].includes(node.status);
 }
 
+/** 旧记录可能还没有报告文件，允许预览接口按成功结果补建。 */
+export function partialReportState(execution?: SkillFlowExecution | null) {
+  if (!execution || execution.batchId || !['FAILED', 'PARTIAL_SUCCESS'].includes(execution.status)) return null;
+  const summary = execution.summaryJson as { partialReport?: { available: boolean } } | null;
+  const nodes = execution.nodes ?? [];
+  if (!nodes.some(node => ['FAILED', 'BLOCKED'].includes(node.status))) return null;
+  return summary?.partialReport?.available ?? nodes.some(node => node.status === 'SUCCESS' && node.hasResult);
+}
+
 export function canRetryExecutionSummary(execution?: SkillFlowExecution | null): boolean {
   if (!execution || execution.reportPath || !['SUCCESS', 'FAILED', 'PARTIAL_SUCCESS'].includes(execution.status)) return false;
   if (execution.triggerType !== 'AUTO_METRIC') return true;

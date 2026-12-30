@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /** 例会材料管理页，提供批次、上传确认、全局默认配置维护和原件下载。 */
 
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { InfoFilled, Plus, Search, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
+import { ArrowDown, Document, Download, InfoFilled, Plus, Refresh, Search, Switch, Upload, UploadFilled, WarningFilled } from '@element-plus/icons-vue';
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus';
 import type { Options } from '@popperjs/core';
 import { confirmPptImport, deleteBatch, setBatchArchived, downloadVersion, getPptTitleRecognitionSettings, listBatchSummaries, listPptMaterialTypes, listPptPeople, listVersions, pptSourceErrorMessage, previewPptImport, previewPptImportImage, previewPptImportRecognition, reviewPptImport, savePptImport, savePptTitleRecognitionSettings, searchPptPeople } from '../../api/pptAnomaly';
@@ -18,6 +18,8 @@ import PptPreviewPdfDialog from '../../components/ppt/PptPreviewPdfDialog.vue';
 import PptReRecognitionDialog from '../../components/ppt/PptReRecognitionDialog.vue';
 import PptRecognitionSettings from '../../components/ppt/PptRecognitionSettings.vue';
 import PptTitleHandlerReuseDialog from '../../components/ppt/PptTitleHandlerReuseDialog.vue';
+import PptDetailsDialog from '../../components/ppt/PptDetailsDialog.vue';
+import { downloadPptDetails } from '../../api/pptAnomaly';
 import PptVersionAssignmentsDialog from '../../components/ppt/PptVersionAssignmentsDialog.vue';
 import { getLoggedInUser } from '../../utils/auth';
 
@@ -47,10 +49,25 @@ const batchActionPending = computed(() => deletingBatchId.value !== undefined ||
 const error = ref('');
 const query = ref('');
 const dialog = ref(false);
+const detailInput = ref<HTMLInputElement>();
+const detailFile = ref<File>();
+const detailsDialog = ref<InstanceType<typeof PptDetailsDialog>>();
+const detailTarget = ref<{ version: PptVersion; batch: string; file?: File }>();
+
+
+/** 历史版本原表只通过受权限保护的下载接口取得。 */
+async function downloadDetails(version: PptVersion) {
+  try {
+    await downloadPptDetails(version);
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '下载明细失败');
+  }
+}
 const uploadError = ref('');
 const mode = ref<'new' | 'existing'>('new');
 const fixedBatch = ref(false);
 const batchId = ref<number>();
+watch([mode, batchId, dialog], () => { detailFile.value = undefined; });
 const batchName = ref('');
 const materialTypes = ref<PptMaterialTypeOption[]>([]);
 const materialType = ref('');
@@ -124,6 +141,8 @@ type RecognitionMethod = 'default' | 'rules';
 type ReviewRow = {
   page: number;
   originalTitle: string;
+  reviewedTitle?: string;
+  initiallyExcluded: boolean;
   title: string;
   section: string;
   departmentRouted?: boolean;
@@ -588,7 +607,48 @@ async function saveRecognitionSettings() {
 const pendingRows = computed(() => reviewRows.value.filter(row => pageStatus(row).key === 'pending'));
 const missingHandlerCount = computed(() => reviewRows.value.filter(
   row => usesTitleHandlers(row) && !titleHandlerIds(row.title).length).length);
-const canConfirm = computed(() => reviewLoaded.value && pendingRows.value.every(row => pageStatus(row).optional));
+// 匹配预设只决定识别和分派，查重仍按用户核对的完整页标题。
+function pageTitle(row: ReviewRow) {
+  return row.titleCandidateIndex >= 0 ? row.reviewedTitle ?? row.originalTitle : row.title;
+}
+
+/** 修改实际页标题时保留已选预设及其分派配置。 */
+function editPageTitle(row: ReviewRow, value: string) {
+  if (row.titleCandidateIndex >= 0) row.reviewedTitle = value;
+  else changeReviewTitle(row, value);
+}
+
+const duplicateTitles = computed(() => {
+  const groups = new Map<string, { title: string; pages: number[] }>();
+  for (const row of reviewRows.value) {
+    if (row.skip || (row.initiallyExcluded && reviewRecognitionMode(row) === 'NO_SCAN')) continue;
+    const title = pageTitle(row).trim().replace(/（/g, '(').replace(/）/g, ')');
+    if (!title) continue;
+    // 章节模式按核对后的板块查重，避免修改归属后仍使用原章节。
+    const section = chapterMode.value ? row.section.trim() : '';
+    const key = JSON.stringify([section, title]);
+    const group = groups.get(key) ?? { title: section ? section + ' · ' + title : title, pages: [] as number[] };
+    group.pages.push(row.page);
+    groups.set(key, group);
+  }
+  return [...groups.values()].filter(group => group.pages.length > 1);
+});
+const duplicatePages = computed(() => new Set(duplicateTitles.value.flatMap(group => group.pages)));
+const conflictsCollapsed = ref(false);
+watch(() => reviewLoaded.value && duplicateTitles.value.length > 0, active => {
+  if (active) conflictsCollapsed.value = false;
+});
+
+/** 先解除筛选，保证从冲突提示定位的页面在左侧目录可见。 */
+function locateDuplicate(page: number) {
+  reviewFilter.value = 'all';
+  reviewSearch.value = '';
+  selectedPage.value = page;
+}
+
+const emptyTitlePages = computed(() => new Set(reviewRows.value.filter(row =>
+  !row.initiallyExcluded && row.originalTitle.trim() && !pageTitle(row).trim()).map(row => row.page)));
+const canConfirm = computed(() => reviewLoaded.value && !emptyTitlePages.value.size && !duplicateTitles.value.length && pendingRows.value.every(row => pageStatus(row).optional));
 const reviewFilters = computed(() => {
   const skippedCount = reviewRows.value.filter(row => row.skip).length;
   return [
@@ -608,7 +668,7 @@ const visibleReviewRows = computed(() => {
       : reviewFilter.value === 'all' || reviewFilter.value === pageStatus(row).key
         || (reviewFilter.value === 'pending' && handlerPickerPage.value === row.page);
     return included && (!term || (pageNumber ? row.page === Number(pageNumber[1])
-      : row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
+      : pageTitle(row).toLowerCase().includes(term) || row.title.toLowerCase().includes(term) || row.section.toLowerCase().includes(term)
         || row.originalTitle.toLowerCase().includes(term)));
   });
 });
@@ -851,6 +911,7 @@ async function loadReview(load: () => ReturnType<typeof reviewPptImport>) {
         defaultRecognitionMode: selectableRecognitionMode((useRules ? recognition?.defaultMode : page.mode) ?? 'FULL'),
         recognitionMethod: useRules ? 'rules' : 'default',
         recognition,
+        initiallyExcluded: page.excluded || page.mode === 'NO_SCAN' || (page.skipped && page.title === '目录'),
         skip: page.excluded || page.mode === 'NO_SCAN' || (page.skipped && page.title === '目录'),
         titleMatch,
         titleCandidateIndex,
@@ -892,7 +953,7 @@ async function confirmReview() {
         ? null : ownerChoices.value.get(section) || null;
       // 页面归属随版本保存，只有具备全局维护权限时才维护默认联系人。
       const recognitionMode = row.skip && departmentAssignment ? 'NO_SCAN' : reviewRecognitionMode(row) || (row.skip ? 'NO_SCAN' : undefined);
-      return { page: row.page, title: row.title, recognitionMode,
+      return { page: row.page, title: row.title, pageTitle: pageTitle(row), recognitionMode,
         useDefaultRecognition: row.recognition && row.recognitionMethod === 'default' ? true : undefined,
         refreshRecognition: reviewTarget.value && row.refreshedRecognition?.has(row.title.trim()) ? true : undefined,
         section, owner, rememberOwner: canMaintainDefaults.value && !!owner, skip: row.skip, remember: false,
@@ -904,22 +965,38 @@ async function confirmReview() {
     } else if (selectedFile && (mode.value === 'new' || selectedBatchId !== undefined)) {
       const batch = mode.value === 'new' ? { batchName: batchName.value.trim() } : { batchId: selectedBatchId! };
       // 已有批次由服务端读取其材料类型，避免上传表单覆盖批次配置。
-      await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
+      const saved = await savePptImport(selectedFile, batch, assignments, previewPdf.value, versionName.value,
         mode.value === 'new' ? materialType.value : undefined, {
         cloudDocFeedback: notificationFields.value?.feedbackAddress && cloudDocFeedback.value,
         newsUrl: notificationFields.value?.newsAddress ? newsUrl.value.trim() : undefined,
         detailUrl: notificationFields.value?.detailAddress ? detailUrl.value.trim() : undefined,
         contactImage: notificationFields.value?.materialContact ? contactImage.value : undefined,
       });
+      // PPT 已独立提交，后续失败只重试此版本的 Excel。
+      if (detailFile.value) {
+        detailTarget.value = { version: saved, batch: mode.value === 'new' ? batchName.value : selectedBatch.value?.name || '', file: detailFile.value };
+      }
     } else {
       return;
     }
     query.value = '';
-    await refresh();
     dialog.value = false;
+    // 沿用材料提交遮罩，列表刷新与明细导入并行，避免出现第二次选文件的弹窗。
+    if (detailTarget.value?.file) {
+      recognitionMask.setText('材料已保存，正在导入明细…');
+      await nextTick();
+      await Promise.all([refresh(), detailsDialog.value?.importAttachedFile()]);
+    } else {
+      await refresh();
+    }
   } catch (cause) {
-    reviewError.value = cause instanceof Error && cause.message !== 'Failed to fetch'
-      ? cause.message : '保存失败，请检查网络连接后再保存。';
+    if (cause instanceof TypeError || cause instanceof SyntaxError) {
+      dialog.value = false;
+      await refresh();
+      ElMessage.warning('保存结果未收到，请核对材料列表和历史版本，避免重复上传。已保存的版本可从历史版本补传明细。');
+    } else {
+      reviewError.value = cause instanceof Error ? cause.message : '保存失败，请稍后重试。';
+    }
   } finally {
     recognitionMask.close();
     busy.value = false;
@@ -1093,11 +1170,11 @@ onMounted(async () => {
         <div class="archive-impact" :class="{ restoring: archiveBatch.archived }">
           <el-icon aria-hidden="true"><InfoFilled v-if="archiveBatch.archived" /><WarningFilled v-else /></el-icon>
           <div v-if="archiveBatch.archived">
-            <strong>恢复自动发送反馈完成通知</strong>
-            <p>后续反馈完成时，系统将按原配置发送通知，归档期间的通知不会补发。上传新稿后，系统才会重新计算 5 天的归档期限。</p>
+            <strong>恢复自动逾期催办和反馈完成通知</strong>
+            <p>仍未反馈的事项将按原配置恢复催办。归档期间已完成的反馈不会补发完成通知。上传新稿后，系统才会重新计算 5 天的归档期限。</p>
           </div>
           <div v-else>
-            <strong>停止自动发送反馈完成通知</strong>
+            <strong>停止自动逾期催办和反馈完成通知</strong>
             <p>归档后，所有版本仍可正常反馈和手动发送通知。手动归档后，即使上传新稿，也需手动取消归档才能恢复自动通知。</p>
           </div>
         </div>
@@ -1109,7 +1186,7 @@ onMounted(async () => {
         </el-button>
       </template>
     </el-dialog>
-    <el-drawer :model-value="!!historyBatch" title="历史版本" size="min(860px, 100%)"
+    <el-drawer :model-value="!!historyBatch" title="历史版本" size="min(960px, 100%)"
       @update:model-value="(open: boolean) => { if (!open) historyBatch = undefined }">
       <template v-if="historyBatch">
         <div class="history-summary">
@@ -1130,21 +1207,35 @@ onMounted(async () => {
               </div>
             </template>
           </el-table-column>
-          <el-table-column prop="fileName" label="原文件" min-width="140" show-overflow-tooltip />
-          <el-table-column label="上传时间" width="155">
+          <el-table-column prop="fileName" label="PPT 原文件" min-width="140" show-overflow-tooltip />
+          <el-table-column label="上传时间" width="185">
             <template #default="{ row }">{{ dateText(row.uploadedAt) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="188">
+          <el-table-column label="操作" width="168" fixed="right">
             <template #default="{ row }">
               <div class="history-actions">
                 <!-- 暂时隐藏历史版本中的调整经办人入口。
                 <el-button v-if="row.status === 'ANALYZED'" link type="primary"
                   @click="openVersionAssignments(row.id, row.versionNo)">调整经办人</el-button> -->
-                <el-button link type="primary" @click="download(row)">下载原件</el-button>
-                <el-button v-if="row.uploadedBy === getLoggedInUser()?.userId" link type="primary"
-                  @click="pdfVersion = row">上传预览 PDF</el-button>
-                <el-button v-if="row.id === latestAnalyzedVersion" link type="primary"
-                  @click="openReRecognition(row.id, row.versionNo, row.fileName)">重新识别</el-button>
+                <el-button link type="primary" :title="row.fileName" @click="download(row)">下载原件</el-button>
+                <el-dropdown v-if="row.status === 'ANALYZED' || row.detailFileName || row.uploadedBy === getLoggedInUser()?.userId"
+                  trigger="click" placement="bottom-end" :show-arrow="false" popper-class="ppt-version-menu">
+                  <el-button link type="primary" class="history-more">更多<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-if="row.status === 'ANALYZED'" :icon="row.detailRevision ? Switch : Upload"
+                        @click="detailTarget = { version: row, batch: historyBatch?.name || '' }">
+                        {{ row.detailRevision ? '替换明细 Excel' : '上传明细 Excel' }}
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="row.detailFileName" :title="row.detailFileName" :icon="Download"
+                        @click="downloadDetails(row)">下载明细 Excel</el-dropdown-item>
+                      <el-dropdown-item v-if="row.uploadedBy === getLoggedInUser()?.userId" :icon="Document"
+                        @click="pdfVersion = row">上传 PPT 预览文件（PDF）</el-dropdown-item>
+                      <el-dropdown-item v-if="row.id === latestAnalyzedVersion" :icon="Refresh" divided
+                        @click="openReRecognition(row.id, row.versionNo, row.fileName)">按当前规则重新识别事项</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </div>
             </template>
           </el-table-column>
@@ -1153,20 +1244,22 @@ onMounted(async () => {
     </el-drawer>
     <PptReRecognitionDialog v-if="reRecognition" :key="reRecognition.versionId" v-bind="reRecognition"
       @applied="refresh" @close="reRecognition = undefined" />
+    <PptDetailsDialog v-if="detailTarget" ref="detailsDialog" :key="detailTarget.version.id" v-bind="detailTarget" @close="detailTarget = undefined"
+      @refresh="loadHistory" />
     <PptPreviewPdfDialog v-if="pdfVersion" :key="pdfVersion.id" :version="pdfVersion" @close="pdfVersion = undefined" />
     <PptVersionAssignmentsDialog v-if="assignmentVersion" :key="assignmentVersion.id"
       :version-id="assignmentVersion.id" :version-no="assignmentVersion.versionNo"
       @close="assignmentVersion = undefined" />
 
-    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog" title="新增材料"
-      width="min(640px, 94vw)" align-center append-to-body
+    <el-dialog v-if="!reviewing" v-model="dialog" class="ppt-dialog ppt-batch-dialog material-upload-dialog" title="新增材料"
+      width="min(880px, 96vw)" align-center append-to-body
       destroy-on-close :show-close="!busy" :close-on-click-modal="false" :close-on-press-escape="!busy">
       <el-steps :active="0" finish-status="success" simple class="import-steps">
         <el-step title="上传 PPT" />
         <el-step title="核对页面" />
       </el-steps>
       <el-alert v-if="uploadError" :title="uploadError" type="error" :closable="false" class="notice" />
-      <el-form class="material-upload-form" label-position="top" :disabled="busy" @submit.prevent="submit">
+      <el-form id="material-upload-form" class="material-upload-form" label-position="top" :disabled="busy" @submit.prevent="submit">
         <el-form-item v-if="!fixedBatch" label="批次归属">
           <el-radio-group v-model="mode">
             <el-radio-button value="new">新建批次</el-radio-button>
@@ -1213,7 +1306,7 @@ onMounted(async () => {
         </el-form-item>
         <el-form-item v-if="notificationFields?.materialContact" label="材料联系人（选填）" :error="contactImageError">
           <div>
-            <input ref="contactImageInput" type="file" accept="image/png,image/jpeg" hidden :disabled="busy"
+            <input ref="contactImageInput" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg,image/jpg" hidden :disabled="busy"
               @change="selectContactImage" />
             <div class="file-picker-row">
               <button type="button" class="file-picker-button" aria-label="选择材料联系人图片"
@@ -1223,42 +1316,65 @@ onMounted(async () => {
                 {{ contactImage ? '移除' : '清除' }}
               </el-button>
             </div>
-            <div class="file-hint">支持 PNG、JPEG，最大 512 KB 和 400 万像素。</div>
+            <div class="file-hint">支持 PNG、JPG、JPEG，最大 512 KB 和 400 万像素。</div>
           </div>
         </el-form-item>
-        <el-form-item label="PPT 文件">
-          <div class="file-picker" :class="{ 'has-file': file }">
-            <el-icon class="upload-icon"><UploadFilled /></el-icon>
-            <div class="file-picker-body">
-              <input ref="pptFileInput" type="file" accept=".pptx" hidden :disabled="busy"
-                @change="file = readSelectedFile($event) ?? file" />
-              <div class="file-picker-row">
-                <button type="button" class="file-picker-button" aria-label="选择文件（PPT）"
-                  aria-describedby="ppt-file-hint" :disabled="busy" @click="pptFileInput?.click()">选择文件</button>
-                <span class="file-picker-name" aria-live="polite">{{ file?.name || '未选择文件' }}</span>
+        <el-form-item>
+          <input ref="pptFileInput" type="file" accept=".pptx" hidden :disabled="busy"
+            @change="file = readSelectedFile($event) ?? file" />
+          <button type="button" class="file-picker" :class="{ 'has-file': file }"
+            :disabled="busy" @click="pptFileInput?.click()">
+            <el-icon class="upload-icon" aria-hidden="true"><UploadFilled /></el-icon>
+            <span class="ppt-file-info" aria-live="polite">
+              <strong>{{ file?.name || '点击选择 PPT 文件' }}</strong>
+              <span>{{ file ? '点击更换文件' : '支持 .pptx 格式' }}</span>
+            </span>
+          </button>
+        </el-form-item>
+        <el-form-item label="明细 Excel（可选）" class="upload-field">
+          <div class="attachment">
+            <input ref="detailInput" type="file" accept=".xlsx,.xls" hidden :disabled="busy"
+              @change="detailFile = readSelectedFile($event) ?? detailFile" />
+            <div class="file-picker-row">
+              <button type="button" class="file-picker-button" aria-label="选择明细 Excel" aria-describedby="detail-file-hint detail-format"
+                :disabled="busy" @click="detailInput?.click()">{{ detailFile ? '更换文件' : '选择文件' }}</button>
+              <span class="file-picker-name">{{ detailFile?.name || '未选择文件' }}</span>
+              <el-button v-if="detailFile" link type="danger" :disabled="busy" @click="detailFile = undefined">移除</el-button>
+              <span id="detail-format" class="file-format">.xlsx / .xls · 最大 10 MB</span>
+            </div>
+            <div id="detail-file-hint" class="attachment-guide">
+              <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+              <div>
+                <p>每个部门一张表，表名包含部门全称。每行填写「页码」和「补充说明」。</p>
+                <p>从 PPT 第 1 页开始计数，跳过的页面也算在内。同页说明按顺序合并。</p>
+                <p v-if="mode === 'existing'">新版本如需明细，请核对页码后重新上传 Excel。</p>
               </div>
-              <div id="ppt-file-hint" class="file-hint">支持 .pptx 格式</div>
             </div>
           </div>
         </el-form-item>
-        <el-form-item label="预览 PDF（可选）">
-          <div>
+        <el-form-item label="预览 PDF（可选）" class="upload-field">
+          <div class="attachment">
             <input ref="previewPdfInput" type="file" accept=".pdf,application/pdf" hidden :disabled="busy"
               @change="previewPdf = readSelectedFile($event) ?? previewPdf" />
             <div class="file-picker-row">
               <button type="button" class="file-picker-button" aria-label="选择文件（预览 PDF）"
-                aria-describedby="preview-pdf-hint" :disabled="busy" @click="previewPdfInput?.click()">选择文件</button>
+                aria-describedby="preview-pdf-hint pdf-format" :disabled="busy" @click="previewPdfInput?.click()">选择文件</button>
               <span class="file-picker-name" aria-live="polite">{{ previewPdf?.name || '未选择文件' }}</span>
+              <span id="pdf-format" class="file-format">.pdf · 最大 50 MB</span>
             </div>
-            <p id="preview-pdf-hint" class="file-hint">请从同一份 PPT 导出完整 PDF，页数和顺序须一致，最大 50 MB。PDF 用于预览，PPT 用于识别。</p>
+            <div id="preview-pdf-hint" class="attachment-guide">
+              <el-icon aria-hidden="true"><InfoFilled /></el-icon>
+              <p>请从本次 PPT 导出完整 PDF，保持页数和顺序一致。PDF 仅用于预览。</p>
+            </div>
             <el-button v-if="previewPdf" link type="primary" :disabled="busy" @click="previewPdf = undefined">取消 PDF，使用 PPT 预览</el-button>
           </div>
         </el-form-item>
-        <div class="dialog-actions">
-          <el-button :disabled="busy" @click="dialog = false">取消</el-button>
-          <el-button type="primary" native-type="submit" :loading="busy" :disabled="!canSubmit || batchNameTaken">解析 PPT</el-button>
-        </div>
       </el-form>
+      <template #footer>
+        <el-button :disabled="busy" @click="dialog = false">取消</el-button>
+        <el-button type="primary" native-type="submit" form="material-upload-form" :loading="busy"
+          :disabled="!canSubmit || batchNameTaken">解析 PPT</el-button>
+      </template>
     </el-dialog>
     <section v-if="reviewing" class="review-screen" aria-labelledby="ppt-review-heading">
       <header class="page-header">
@@ -1268,6 +1384,31 @@ onMounted(async () => {
           <p v-if="previewPdf">预览来源：{{ previewPdf.name }}</p>
         </div>
       </header>
+        <section v-if="reviewLoaded && duplicateTitles.length" class="title-conflicts" aria-label="重复标题">
+          <div class="conflict-summary">
+            <el-icon aria-hidden="true"><WarningFilled /></el-icon>
+            <div>
+              <strong role="status">发现 {{ duplicateTitles.length }} 组重复标题，涉及 {{ duplicatePages.size }} 页</strong>
+              <p>{{ chapterMode ? '同一章节内标题不能重复。' : '' }}点击页码修改标题，或跳过无需导入的页面。</p>
+            </div>
+            <button type="button" aria-controls="ppt-conflict-list" :aria-expanded="!conflictsCollapsed"
+              @click="conflictsCollapsed = !conflictsCollapsed">
+              {{ conflictsCollapsed ? '展开' : '收起' }}<el-icon><ArrowDown /></el-icon>
+            </button>
+          </div>
+          <ul v-show="!conflictsCollapsed" id="ppt-conflict-list" class="conflict-list">
+            <li v-for="group in duplicateTitles" :key="group.pages[0]">
+              <span>{{ group.title }}</span>
+              <div>
+                <button v-for="page in group.pages" :key="page" type="button" :disabled="busy"
+                  :aria-current="selectedPage === page ? 'page' : undefined"
+                  :aria-label="'定位到第 ' + page + ' 页'" @click="locateDuplicate(page)">第 {{ page }} 页</button>
+              </div>
+            </li>
+          </ul>
+        </section>
+        <el-alert v-if="reviewLoaded && emptyTitlePages.size" type="error" :closable="false" class="review-error"
+          :title="'请填写第 ' + [...emptyTitlePages].join('、') + ' 页的标题'" />
         <el-alert v-if="reviewError" :title="reviewError" type="error" :closable="false" class="review-error" />
         <p v-if="!reviewLoaded && busy" role="status">正在解析页面标题…</p>
         <template v-if="reviewLoaded">
@@ -1293,9 +1434,10 @@ onMounted(async () => {
                 <li v-for="row in visibleReviewRows" :key="row.page">
                   <button type="button" class="review-page" :aria-current="row.page === selectedPage ? 'page' : undefined"
                     @click="selectedPage = row.page">
-                    <span class="review-page-number">P{{ row.page }}</span>
+                    <span class="review-page-number" :class="{ 'page-conflict': duplicatePages.has(row.page) }"
+                      :title="duplicatePages.has(row.page) ? '标题重复' : undefined">P{{ row.page }}</span>
                     <span class="review-page-text">
-                      <strong :title="row.originalTitle">{{ row.originalTitle.trim() || '无标题' }}</strong>
+                      <strong :title="pageTitle(row)">{{ pageTitle(row).trim() || '无标题' }}</strong>
                       <small :title="row.section">{{ row.section || '—' }}</small>
                     </span>
                     <span class="review-status" :data-status="pageStatus(row).key">{{ pageStatus(row).label }}</span>
@@ -1336,15 +1478,18 @@ onMounted(async () => {
                       @update:model-value="(index: number) => selectTitleCandidate(selectedReviewRow!, index)">
                       <el-option v-for="(candidate, index) in selectedReviewRow.titleMatch.candidates" :key="candidate.title"
                         :label="[candidate.section, candidate.title].filter(Boolean).join(' · ')" :value="index" />
-                      <el-option label="保留原始标题，手动配置" :value="-1" />
+                      <el-option label="使用原始标题并手动配置" :value="-1" />
                     </el-select>
                     <p class="review-field-hint review-original-title">原始标题：{{ selectedReviewRow.titleMatch.originalTitle }}</p>
                   </div>
-                  <label v-if="selectedReviewRow.titleCandidateIndex < 0" class="review-field" for="ppt-review-title">
+                  <label class="review-field" for="ppt-review-title">
                     <span>页面标题</span>
-                    <el-input id="ppt-review-title" :model-value="selectedReviewRow.title" maxlength="512" placeholder="无标题，可留空"
-                      :disabled="busy" @update:model-value="changeReviewTitle(selectedReviewRow, $event)"
-                      @blur="refreshEditedTitle(selectedReviewRow)" />
+                    <el-input id="ppt-review-title" :model-value="pageTitle(selectedReviewRow)" maxlength="512"
+                      :placeholder="selectedReviewRow.originalTitle.trim() ? '请输入页面标题' : '无标题，可留空'"
+                      :disabled="busy" @update:model-value="editPageTitle(selectedReviewRow, $event)"
+                      @blur="selectedReviewRow.titleCandidateIndex < 0 && refreshEditedTitle(selectedReviewRow)" />
+                    <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">标题重复，请修改，可在末尾添加（1）、（2）等序号。</span>
+                    <span v-else-if="emptyTitlePages.has(selectedReviewRow.page)" class="title-warning">请填写页面标题。</span>
                   </label>
                   <div class="review-field">
                     <div class="review-field-heading">
@@ -1451,6 +1596,7 @@ onMounted(async () => {
                 </div>
               </div>
               <footer class="review-detail-footer">
+                <span v-if="duplicatePages.has(selectedReviewRow.page)" class="title-warning">标题重复，请修改或跳过本页</span>
                 <el-checkbox :model-value="selectedReviewRow.skip" :disabled="busy"
                   @update:model-value="setReviewSkip(selectedReviewRow, $event === true)">跳过本页</el-checkbox>
                 <div class="review-navigation">
@@ -1561,6 +1707,35 @@ onMounted(async () => {
   </div>
 </template>
 
+<style>
+/* 弹窗挂载到 body，单独调整可用高度，让常用上传项和底栏同时可见。 */
+.material-upload-dialog.ppt-dialog.el-dialog { max-height: 96dvh; }
+.material-upload-dialog.ppt-dialog .el-dialog__body { padding-block: 14px; }
+.material-upload-dialog .material-upload-form .el-form-item__label { margin-bottom: 4px; }
+.material-upload-dialog .material-upload-form .upload-field .el-form-item__label { margin-bottom: 0; }
+/* 下拉层挂载到 body，仅为历史版本菜单设置样式。 */
+.el-popper.ppt-version-menu {
+  border: 1px solid #dfe6f1;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px #1836631a, 0 2px 6px #1836630a;
+}
+.ppt-version-menu .el-dropdown-menu { padding: 6px; border-radius: 10px; }
+.ppt-version-menu .el-dropdown-menu__item {
+  padding: 9px 12px;
+  border-radius: 6px;
+  color: #30435f;
+  font-size: 14px;
+  line-height: 20px;
+}
+.ppt-version-menu .el-dropdown-menu__item .el-icon { margin-right: 10px; font-size: 16px; color: #607899; }
+.ppt-version-menu .el-dropdown-menu__item:not(.is-disabled):is(:hover, :focus) {
+  background: #edf3ff;
+  color: #2454c6;
+}
+.ppt-version-menu .el-dropdown-menu__item:is(:hover, :focus) .el-icon { color: inherit; }
+.ppt-version-menu .el-dropdown-menu__item--divided { margin: 5px 10px; border-color: #e5ebf4; }
+</style>
+
 <style scoped>
 .history-summary {
   display: flex;
@@ -1576,11 +1751,43 @@ onMounted(async () => {
 .history-summary span { color: var(--el-text-color-secondary); font-size: 13px; }
 .history-error { display: flex; flex-wrap: wrap; gap: 12px; }
 .history-table { border: 1px solid var(--el-border-color-light); border-radius: 8px; }
-.history-version, .history-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.history-version { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.history-actions { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
 .history-actions :deep(.el-button) { flex: none; margin-left: 0; white-space: nowrap; }
-.import-steps { margin-block: 12px; }
+.history-more[aria-expanded="true"] { background: #edf3ff; color: #2454c6; }
+.history-more[aria-expanded="true"] .el-icon { transform: rotate(180deg); }
+.import-steps { margin-bottom: 12px; padding-block: 10px; }
 #ppt-review-heading:focus { outline: none; }
 .review-error { margin-bottom: 12px; }
+.title-warning { color: #a5420b; font-size: 13px; line-height: 1.5; }
+.title-conflicts {
+  margin-bottom: 12px; border: 1px solid #f2cd93; border-radius: 12px; background: #fffbf2;
+  color: #783b0d; font-size: 13px; line-height: 1.5;
+}
+.conflict-summary { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+.conflict-summary > .el-icon { flex: none; color: #cb6908; font-size: 20px; }
+.conflict-summary strong { font-size: 14px; }
+.conflict-summary p { margin: 2px 0 0; color: #82542b; }
+.title-conflicts button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 4px 9px;
+  color: #884205; background: transparent; border: 1px solid transparent; border-radius: 6px;
+  cursor: pointer; font: inherit; white-space: nowrap;
+}
+.conflict-summary button { margin-left: auto; }
+.conflict-summary button[aria-expanded="true"] .el-icon { transform: rotate(180deg); }
+.conflict-list {
+  max-height: min(17vh, 154px); overflow: auto; list-style: none; margin: 0 14px; padding: 0;
+  border-top: 1px solid #f4dfbc; overscroll-behavior: contain;
+}
+.conflict-list li { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap; padding: 7px 0; }
+.conflict-list li + li { border-top: 1px dashed #f4dfbc; }
+.conflict-list li > span { overflow-wrap: anywhere; font-weight: 600; }
+.conflict-list li > div { display: flex; gap: 6px; flex-wrap: wrap; }
+.conflict-list button { border-color: #eec58a; background: white; font-variant-numeric: tabular-nums; }
+.title-conflicts button:hover { background: #ffedcb; }
+.conflict-list button[aria-current="page"] { background: #9a4b09; border-color: #9a4b09; color: white; }
+.title-conflicts button:focus-visible { outline: 2px solid #2855c4; outline-offset: -1px; }
+.review-page .page-conflict { background: #ffedcb; color: #8b4305; padding: 3px 0; text-align: center; border-radius: 5px; }
 .review-toolbar, .review-detail-header, .review-detail-footer {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
 }
@@ -1765,7 +1972,31 @@ onMounted(async () => {
 .last-upload { width: 100%; margin-top: 6px; color: #667085; overflow-wrap: anywhere; }
 .dialog-actions { justify-content: flex-end; padding-top: 16px; border-top: 1px solid #e9eef6; }
 .dialog-actions :deep(.el-button) { min-height: 38px; margin-left: 0; border-radius: 8px; }
-.material-upload-form :deep(.el-form-item) { margin-bottom: 22px; }
+.material-upload-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.material-upload-form :deep(.el-form-item) { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.material-upload-form :deep(.el-form-item__content) { min-width: 0; }
+.upload-field.el-form-item { display: grid; grid-template-columns: 150px minmax(0, 1fr); align-items: start; }
+.upload-field :deep(.el-form-item__label) { margin: 0; line-height: 32px; }
+.attachment { width: 100%; }
+.file-format { margin-left: auto; color: #526783; font-size: 13px; line-height: 1.5; white-space: nowrap; }
+.attachment-guide {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f4f7fc;
+  color: #425674;
+  font-size: 14px;
+  line-height: 22px;
+}
+.attachment-guide .el-icon { flex: none; margin-top: 4px; color: #5274b3; }
+.attachment-guide p { margin: 0; }
+@media (max-width: 740px) {
+  .upload-field.el-form-item { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .attachment .file-picker-row { flex-wrap: wrap; }
+  .attachment .file-format { flex-basis: 100%; }
+}
 .cloud-feedback-option.el-checkbox {
   box-sizing: border-box;
   width: 100%;
@@ -1793,16 +2024,34 @@ onMounted(async () => {
 .cloud-feedback-title { color: #173b92; font-size: 15px; font-weight: 700; }
 .cloud-feedback-hint { color: #465b7c; font-size: 13px; }
 .cloud-feedback-option.is-disabled { opacity: .65; }
-.file-picker { box-sizing: border-box; display: flex; align-items: center; gap: 12px; width: 100%; padding: clamp(14px, 2.5vw, 22px); border: 1px dashed #a9bde2; border-radius: 10px; background: #f5f8ff; }
-.file-picker:focus-within, .file-picker.has-file { border-color: #2855c4; }
-.file-picker-body { flex: 1; min-width: 0; }
-.upload-icon { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 9px; color: #2855c4; background: #e6eeff; font-size: 19px; }
+.file-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 88px;
+  padding: 14px 20px;
+  border: 1px dashed #91ade3;
+  border-radius: 10px;
+  background: #f5f8ff;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+.file-picker:hover:not(:disabled) { background: #edf3ff; border-color: #2855c4; }
+.file-picker:focus-visible { outline: 2px solid #2855c4; outline-offset: 2px; }
+.file-picker:disabled { cursor: not-allowed; opacity: .65; }
+.file-picker.has-file { border-color: #2855c4; }
+.ppt-file-info { display: grid; min-width: 0; gap: 2px; color: #526783; font-size: 13px; line-height: 1.5; }
+.ppt-file-info strong { overflow-wrap: anywhere; font-size: 16px; color: #2049b0; }
+.upload-icon { width: 44px; height: 44px; flex: none; border-radius: 12px; color: #2855c4; background: #e3edff; font-size: 25px; }
 .file-picker-row { display: flex; align-items: center; gap: 8px; }
 .file-picker-button { flex: none; padding: 5px 10px; border: 1px solid #c3d2ee; border-radius: 6px; background: #fff; color: #2049b0; cursor: pointer; font: inherit; line-height: 1.35; }
 .file-picker-button:not(:disabled):hover { background: #e6eeff; }
 .file-picker-button:disabled { cursor: not-allowed; opacity: .65; }
 .file-picker-name { min-width: 0; color: #314661; line-height: 1.35; overflow-wrap: anywhere; }
-.file-hint { margin-top: 4px; color: #52627a; font-size: 12px; line-height: 1.5; }
+.file-hint { margin: 8px 0 0; color: #52627a; font-size: 14px; line-height: 1.65; }
 @media (max-width: 640px) {
   .page-header h2 { font-size: 24px; }
 }

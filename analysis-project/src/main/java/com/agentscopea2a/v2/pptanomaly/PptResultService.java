@@ -150,6 +150,19 @@ public class PptResultService {
                 List.copyOf(pages), currentHandlersOnly, version.versionName());
     }
 
+    /** 对目录已授权事项按 ID 返回明细，避免在多个反馈列表中重复传输。 */
+    Map<Long, List<PptDetailService.View>> directoryDetails(long id, List<PptAnomalyModels.Finding> findings,
+                                                           Set<String> allowed) {
+        if (findings.isEmpty()) return Map.of();
+        var index = PptDetailService.index(mapper, persistence.detailContent(id));
+        var result = new HashMap<Long, List<PptDetailService.View>>();
+        for (var item : findings) {
+            var groups = PptDetailService.visible(index, item.pageNo(), item.title(), item.departments(), allowed);
+            if (!groups.isEmpty()) result.put(item.id(), groups);
+        }
+        return result;
+    }
+
     /** 保留原反馈顺序，仅为当前经办人的空栏补上个人反馈状态。 */
     private List<Feedback> feedbackEntries(PptAnomalyMapper.ResultFeedback note, List<Handler> assigned,
                                            Map<String, Handler> people, boolean currentHandlersOnly,

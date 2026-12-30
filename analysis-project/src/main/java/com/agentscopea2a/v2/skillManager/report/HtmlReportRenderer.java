@@ -461,6 +461,39 @@ public class HtmlReportRenderer {
                         ? "calc(var(--report-toc-width) + var(--report-toc-gap))" : "0px")
                 .replace("@@PADDING@@", includeToc || layout == Layout.LONG_TASK_NODE
                         ? "0px" : "var(--report-frame-padding)");
+        if (layout == Layout.LONG_TASK_SUMMARY) {
+            // 主标题独占正文宽度，指标入口靠右另起一行，长标题换行时也能保持间距。
+            return css + """
+                    #report .report-title-row {
+                        display: flex;
+                        flex-direction: column;
+                        gap: 8px;
+                        margin: 16px 0 20px;
+                    }
+                    #report .report-title-row .report-outline-title {
+                        margin: 0;
+                        padding: 0;
+                        overflow-wrap: anywhere;
+                    }
+                    #report .report-title-row .report-metric-info {
+                        align-self: flex-end;
+                        color: #1d4ed8;
+                        text-decoration: underline;
+                        text-underline-offset: 4px;
+                        text-decoration-thickness: 1px;
+                    }
+                    #report .report-title-row .report-metric-info:hover { color: #1e40af; }
+                    /* 手机保留目录导航，同时给标题和指标入口留出可读宽度。 */
+                    @media (max-width: 640px) {
+                        body[data-report-summary] {
+                            --report-toc-width: 32vw;
+                            --report-toc-gap: 4px;
+                            --report-content-offset: calc(var(--report-toc-width) + var(--report-toc-gap));
+                        }
+                        #report-toc { padding-inline: 4px; }
+                    }
+                    """;
+        }
         if (layout == Layout.LONG_TASK_NODE) {
             // 节点已有的 #report 和 .report 归节点自己的样式，渲染器使用独立的正文标记。
             return css.replace("#report ", "#report-node-content ")
@@ -900,14 +933,23 @@ public class HtmlReportRenderer {
         try {
             StringBuilder body = new StringBuilder();
             List<ChartBlock> charts = new ArrayList<>();
-            for (ReportPart part : parts) {
+            String safeTitle = escapeHtml(title == null || title.isBlank() ? "长任务报告" : title);
+            // 大纲首项已包含业务日期；旧任务没有大纲标题时复用报告名称。
+            boolean hasTitle = !parts.isEmpty() && parts.get(0).title();
+            body.append("<header class=\"report-title-row\">")
+                    .append("<h1 class=\"report-outline-title\" data-report-outline-heading=\"true\">")
+                    .append(hasTitle ? escapeHtml(parts.get(0).content()) : safeTitle)
+                    .append("</h1>")
+                    .append("<a class=\"report-metric-info\" href=\"http://dcp-web.icbc/weboffice/l/srtyn6xOxXGp4\" ")
+                    .append("target=\"_blank\" rel=\"noopener noreferrer\">指标规则及联系人</a></header>");
+            for (ReportPart part : parts.subList(hasTitle ? 1 : 0, parts.size())) {
                 if (part.node()) {
                     appendFramePart(LongTaskReportRenderer.normalizeCompleteHtml(part.content()), body, Layout.LONG_TASK_NODE);
                 } else {
                     appendMarkdownPart(part.content(), body, charts);
                 }
             }
-            return assembleHtml(escapeHtml(title == null ? "长任务报告" : title), body.toString(), charts,
+            return assembleHtml(safeTitle, body.toString(), charts,
                     "", Layout.LONG_TASK_SUMMARY, false);
         } finally {
             fullscreenDisabled.set(previous);

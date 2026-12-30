@@ -24,6 +24,7 @@ export interface ConversationSummary {
   conversationId: string;
   traceId: string;
   userId: string;
+  userName?: string;
   source: string;
   agentId: string;
   agentName: string;

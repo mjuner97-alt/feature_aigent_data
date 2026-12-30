@@ -20,6 +20,8 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
 import java.util.List;
+import java.util.Map;
+import com.agentscopea2a.v2.trace.model.TraceFilter;
 
 /** ClickHouse Trace 表查询与批量写入 Mapper */
 @Mapper
@@ -35,18 +37,20 @@ public interface TraceCkMapper {
      */
     void insertEvents(@Param("list") List<java.util.Map<String, Object>> list);
 
-    /** 分页查询会话列表（按 start_ts DESC）。支持 source 和 userId 可选过滤。 */
-    List<TraceConversation> listConversations(@Param("source") String source,
-                                              @Param("userId") String userId,
-                                              @Param("keyword") String keyword,
-                                              @Param("environment") String environment,
-                                              @Param("offset") int offset,
-                                              @Param("limit") int limit);
+    /** 按 f 筛选，跳过 offset 条，返回最多 limit 个会话的最新匹配轮次。 */
+    List<TraceConversation> listConversations(@Param("f") TraceFilter filter,
+                                              @Param("offset") int offset, @Param("limit") int limit);
 
-    /** 符合条件的会话总数（按 conversation_id 去重），供分页 total 使用。 */
-    long countConversations(@Param("source") String source,
-                            @Param("userId") String userId,
-                            @Param("keyword") String keyword, @Param("environment") String environment);
+    /** 返回符合 f 条件的独立会话数量。 */
+    long countConversations(@Param("f") TraceFilter filter);
+
+    /** 按 f 筛选，从上一批末行 after（首批为空）之后返回最多 limit 条问答轮次。 */
+    List<TraceConversation> exportRounds(@Param("f") TraceFilter filter,
+                                         @Param("after") TraceConversation after, @Param("limit") int limit);
+
+    /** 按 rounds 的会话和轮次组合批量返回问答事件，firstDay、lastDay 限制扫描的日期分区。 */
+    List<Map<String, String>> exportEvents(@Param("rounds") List<TraceConversation> rounds,
+                                           @Param("firstDay") String firstDay, @Param("lastDay") String lastDay);
 
     /** 根据 conversationId 查询单个会话（取最新一轮）。 */
     TraceConversation getConversation(@Param("conversationId") String conversationId);

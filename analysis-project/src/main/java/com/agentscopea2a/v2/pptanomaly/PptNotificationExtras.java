@@ -70,12 +70,13 @@ public record PptNotificationExtras(String newsUrl, String detailUrl, String con
             byte[] bytes = image.getBytes();
             try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
                 var readers = ImageIO.getImageReaders(input);
-                if (!readers.hasNext()) throw new IllegalArgumentException("材料联系人图片仅支持 PNG 和 JPEG");
+                if (!readers.hasNext()) throw new IllegalArgumentException("材料联系人图片仅支持 PNG、JPG 和 JPEG");
                 var reader = readers.next();
                 try {
                     String format = reader.getFormatName().toLowerCase(Locale.ROOT);
+                    if (format.equals("jpg")) format = "jpeg";
                     if (!format.equals("png") && !format.equals("jpeg")) {
-                        throw new IllegalArgumentException("材料联系人图片仅支持 PNG 和 JPEG");
+                        throw new IllegalArgumentException("材料联系人图片仅支持 PNG、JPG 和 JPEG");
                     }
                     reader.setInput(input, true, true);
                     if ((long) reader.getWidth(0) * reader.getHeight(0) > MAX_IMAGE_PIXELS) {

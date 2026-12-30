@@ -240,7 +240,7 @@ public class SkillJobService {
         }
     }
 
-    /** 删除 Job，仅创建人本人可删 */
+    /** 创建人或管理员按任务 ID 停用并软删除独立任务，历史执行仍可查 */
     @Transactional("gaussCustomerTransactionManager")
     public void delete(Long id, String userId) {
         SkillJob job = mapper.selectJobById(id);
@@ -601,6 +601,7 @@ public class SkillJobService {
                     + execId + ")");
         }
         SkillJob job = mapper.selectJobById(execution.getJobId());
+        if (job == null) throw new IllegalStateException("NotificationResendUnavailable: 已删除任务不可补发");
         Resource report = downloadExecutionFile(SkillJobExecutionDto.of(execution), userId);
         try {
             SkillJobNotification notification = notificationService.resend(
@@ -618,7 +619,7 @@ public class SkillJobService {
         if (execution == null) {
             throw new IllegalStateException("JobNotFound: 执行记录不存在 (id=" + execId + ")");
         }
-        SkillJob job = mapper.selectJobById(execution.getJobId());
+        SkillJob job = mapper.selectExecutionJob(execution.getJobId());
         if (job == null) {
             throw new IllegalStateException("JobNotFound: 任务不存在 (id=" + execution.getJobId() + ")");
         }
@@ -699,7 +700,7 @@ public class SkillJobService {
                     + exec.resolvedOutputPath());
         }
 
-        SkillJob job = mapper.selectJobById(exec.jobId());
+        SkillJob job = mapper.selectExecutionJob(exec.jobId());
         if (job == null) {
             throw new IllegalStateException("FileNotFoundOrAccessDenied: " + exec.id());
         }
@@ -740,10 +741,7 @@ public class SkillJobService {
      * 当前仅确认关联 Job 存在，userId 未与 job.createdBy 比较；因此下载权限实际由 execId 控制。
      */
     public Resource downloadExecutionFile(SkillJobExecutionDto exec, String userId) {
-        SkillJob job = mapper.selectJobById(exec.jobId());
-        if (job == null) {
-            throw new IllegalStateException("FileNotFoundOrAccessDenied: " + exec.id());
-        }
+        // 由统一下载入口校验原任务归属及文件目录，避免重复查询。
         return downloadExecutionFile(exec);
     }
 
