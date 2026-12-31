@@ -5,11 +5,13 @@ import com.agentscopea2a.mapper.gauss.PptAnomalyMapper.CarryRow;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -22,18 +24,52 @@ final class PptFeedbackMatcher {
     /** 自动事项只比较业务归属，关键词与人员顺序不影响结果。 */
     private record Key(String chapter, String title, String department, Set<String> keywords) {}
 
-    /** 人工事项按章节和完整标题定位，跨稿增删页不会影响匹配。 */
+    /** 人工事项定位使用完整标题，判断页面唯一性使用基础标题。 */
     private record PageKey(String chapter, String title) {}
 
-    /** 同一组来源只需合并一次，再复制到各目标。 */
-    record Group(List<CarryRow> sources, List<CarryRow> targets) {}
+    /** 经办人分派可跨分页匹配，反馈仅使用两稿均唯一的页面。 */
+    record Group(List<CarryRow> sources, List<CarryRow> targets) {
+        boolean uniqueForFeedback(Map<Long, Long> previousSlides) {
+            return sources.size() == 1 && targets.size() == 1
+                    && Objects.equals(sources.get(0).slideId(), previousSlides.get(targets.get(0).slideId()));
+        }
+    }
 
     // 只认末尾 1～999，保留年份、前导零、连字符和业务括号。
     private static final Pattern PAGE_SUFFIX = Pattern.compile("\\([1-9][0-9]{0,2}\\)$");
+    private static final Pattern PAGE_FRACTION = Pattern.compile("\\(\\s*\\d+\\s*[/／]\\s*([1-9]\\d*)\\s*\\)$");
 
     /** 统一中英文括号，先去除首尾空白，再提取分页基础标题。 */
     static String groupTitle(String title) {
         return PAGE_SUFFIX.matcher(PptImportSnapshotWriter.titleKey(title)).replaceFirst("").stripTrailing();
+    }
+
+    /** 在筛选部门、关键词和经办人之前按实际页面计数，调人时也要计入只有标题的其他页。 */
+    static Map<Long, Long> singleFeedbackSlides(long previous, List<CarryRow> rows) {
+        var oldPages = new HashMap<PageKey, Set<Long>>();
+        var newPages = new HashMap<PageKey, Set<Long>>();
+        var explicitMulti = new HashSet<PageKey>();
+        for (var row : rows) {
+            String title = PptImportSnapshotWriter.titleKey(row.titleKey());
+            var fraction = PAGE_FRACTION.matcher(title);
+            boolean numbered = fraction.find();
+            String base = numbered ? title.substring(0, fraction.start()).stripTrailing() : groupTitle(title);
+            if (base.isBlank()) continue;
+            var key = new PageKey(row.chapterScope(), base);
+            // 例如“质量（1/2）”，即使另一页被跳过，标题也明确表示有多页。
+            if (numbered && !"1".equals(fraction.group(1))) explicitMulti.add(key);
+            var pages = row.versionId() == previous ? oldPages : newPages;
+            pages.computeIfAbsent(key, ignored -> new HashSet<>()).add(row.slideId());
+        }
+        // 新稿页面 -> 唯一对应的旧稿页面。
+        var eligible = new HashMap<Long, Long>();
+        oldPages.forEach((key, sources) -> {
+            var targets = newPages.get(key);
+            if (sources.size() == 1 && targets != null && targets.size() == 1 && !explicitMulti.contains(key)) {
+                eligible.put(targets.iterator().next(), sources.iterator().next());
+            }
+        });
+        return eligible;
     }
 
     /** 先判断两稿是否涉及分页，再按章节、基础标题和责任部门确定同一批名单和反馈来源。 */
@@ -77,7 +113,7 @@ final class PptFeedbackMatcher {
             if (text == null) continue;
             for (var entry : groups.entrySet()) {
                 var key = entry.getKey();
-                if (!entry.getValue().targets().isEmpty() && java.util.Objects.equals(key.chapter(), row.chapterScope())
+                if (!entry.getValue().targets().isEmpty() && Objects.equals(key.chapter(), row.chapterScope())
                         && key.title().equals(groupTitle(row.titleKey()))
                         && key.department().equals(row.department())
                         && writer.matchesLegacyKeywords(text.title(), text.texts(), key.keywords(), row.fingerprint())) {

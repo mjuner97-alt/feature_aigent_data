@@ -1428,7 +1428,10 @@ public class PptAnomalyService {
         var candidates = PptFeedbackMatcher.candidates(persistence, previous, rows, this::readList,
                 occupied, new PptImportSnapshotWriter(persistence, mapper), null);
         handlerInheritance.carry(versionId, previous, candidates, handlers);
-        var groups = PptFeedbackMatcher.forHandlers(candidates, handlers);
+        // 经办人分派沿用原规则，反馈和完成状态仅在两稿页面唯一对应时继承。
+        var singleSlides = PptFeedbackMatcher.singleFeedbackSlides(previous, rows);
+        var feedbackCandidates = candidates.stream().filter(group -> group.uniqueForFeedback(singleSlides)).toList();
+        var groups = PptFeedbackMatcher.forHandlers(feedbackCandidates, handlers);
         // 整项待反馈时，仍需继承已提交的个人完成标记，包括只点保存但未填写正文的经办人。
         var pending = rows.stream().filter(row -> row.versionId() == previous)
                 .filter(row -> "PENDING_FEEDBACK".equals(row.status()))
@@ -1448,6 +1451,7 @@ public class PptAnomalyService {
             }
             persistence.keepCarriedManualFinding(id, selected.isEmpty() ? "UNASSIGNED" : "PENDING_FEEDBACK");
             if (!selected.isEmpty()) persistence.saveHandlerOrder(id, selected);
+            if (!Objects.equals(source.slideId(), singleSlides.get(match.target().slideId()))) continue;
             boolean complete = PptFeedbackMailTable.isAnalyzed(source.status());
             if (source.feedbackId() != null && (complete || (source.explanation() != null && !source.explanation().isEmpty()))) {
                 var slots = feedbackLayout.slots(source.handlerFeedback(), source.explanation(), selected);
@@ -1470,9 +1474,12 @@ public class PptAnomalyService {
         var target = rows.stream().filter(row -> row.versionId() == versionId && Objects.equals(row.findingId(), id))
                 .findFirst().orElse(null);
         if (target == null || target.manual() || !department.equals(target.department())) return;
+        var singleSlides = PptFeedbackMatcher.singleFeedbackSlides(previous, rows);
+        if (!singleSlides.containsKey(target.slideId())) return;
         // 先用与发布相同的标题及分页规则筛选，再批量读取匹配来源的经办人。
         var candidates = PptFeedbackMatcher.candidates(persistence, previous, rows, this::readList,
-                Set.of(), new PptImportSnapshotWriter(persistence, mapper), id);
+                Set.of(), new PptImportSnapshotWriter(persistence, mapper), id).stream()
+                .filter(group -> group.uniqueForFeedback(singleSlides)).toList();
         var ids = candidates.stream().flatMap(group -> group.sources().stream())
                 .map(PptAnomalyMapper.CarryRow::findingId).collect(java.util.stream.Collectors.toSet());
         if (ids.isEmpty()) return;
