@@ -27,8 +27,10 @@ test('task type filter resets pagination and stays selected across pages', async
   const flush = async () => { await new Promise(resolve => setImmediate(resolve)); await nextTick(); };
   try {
     await flush();
-    const select = find(root, node => node.type === 'select' && node.props['aria-label'] === '任务类型筛选');
+    const select = find(root, node => node.type === 'select' && node.props['aria-label'] === '报告类型筛选');
     assert.ok(select);
+    assert.ok(find(root, n => n.type === 'button' && text(n) === '报告类型分配'));
+    assert.ok(find(root, n => n.type === 'button' && text(n) === '报告类型管理'));
     find(root, node => node.type === 'pager').props.onCurrentChange(3);
     await flush();
     assert.equal(requests.at(-1).page, 3);
@@ -74,7 +76,9 @@ for (const fails of [false, true]) {
       await find(root, n => n.type === 'button' && text(n) === '编辑').props.onClick();
       await flush();
       const dialog = find(root, n => n.type === 'dialog');
-      find(dialog, n => n.type === 'el-select').props['onUpdate:modelValue'](7);
+      const typeSelect = find(dialog, n => n.type === 'el-select');
+      assert.equal(typeSelect.props.disabled ?? false, false, '管理员应能调整报告类型');
+      typeSelect.props['onUpdate:modelValue'](7);
       await find(dialog, n => n.type === 'button' && text(n) === '保存').props.onClick();
       await flush();
       assert.deepEqual(writes, [{ id: 9, input: { typeId: 7, enabled: true } }]);

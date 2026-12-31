@@ -140,7 +140,7 @@ const routes: RouteRecordRaw[] = [
           { path: '', component: SqlRegistryPage, meta: { requiresAuth: true, title: 'SQL 注册' } },
           { path: 'python', component: ScriptRegistryPage, meta: { requiresAuth: true, title: 'python 脚本注册' } },
           { path: 'skills', component: SkillRoutingConfigPage, meta: { requiresAuth: true, title: 'Skill 配置' } },
-          { path: 'long-task-config', component: LongTaskConfigPage, meta: { requiresAuth: true, requiresAdmin: true, title: '长任务配置' } },
+          { path: 'long-task-config', component: LongTaskConfigPage, meta: { requiresAuth: true, requiresAdmin: true, title: '报告类型配置' } },
           { path: 'tool-routing', component: ToolRoutingPage, meta: { requiresAuth: true, title: '工具路由' } },
           { path: 'team-config', component: () => import('./pages/TeamConfigPage.vue'), meta: { requiresAuth: true, title: '长任务（团队配置）' } },
           { path: 'overlap', component: RoutingOverlapPage, meta: { requiresAuth: true, title: '重叠检测' } },

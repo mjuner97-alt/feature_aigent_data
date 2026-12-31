@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import { InfoFilled } from '@element-plus/icons-vue';
 import { configuredFlowTypes } from '../../utils/flowCreation';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { listSkillFlowPage, updateSkillFlowConfig } from '../../api/skillFlow';
@@ -40,7 +41,7 @@ const flowDialog = ref(false),
 const creatorLabel = (id?: string) => (id ? (creatorNames.value[id] ? `${creatorNames.value[id]}(${id})` : id) : '-');
 const configuredTypes = computed(() => configuredFlowTypes(allTypes.value));
 const typeName = (id?: number | null) =>
-  configuredTypes.value.find((t) => t.id === id)?.name || '未配置类型';
+  configuredTypes.value.find((t) => t.id === id)?.name || '未分配报告类型';
 const typeSortOrder = (id?: number | null) =>
   id == null ? 0 : (allTypes.value.find((t) => t.id === id)?.sortOrder ?? 0);
 const creatorQuery = computed(() => creatorIds.value.join(','));
@@ -184,8 +185,8 @@ async function saveFlow(){
   flowSaving.value=true;
   try{
     await updateSkillFlowConfig(flowEditing.value.id,{...flowForm.value});
-    flowDialog.value=false;flowPage.value=1;await load();ElMessage.success('已保存长任务配置');
-  }catch(e){ElMessage.error(e instanceof Error?e.message:'保存长任务配置失败')}
+    flowDialog.value=false;flowPage.value=1;await load();ElMessage.success('已保存报告类型配置');
+  }catch(e){ElMessage.error(e instanceof Error?e.message:'保存报告类型配置失败')}
   finally{flowSaving.value=false}
 }
 function fmt(t?: string) {
@@ -200,14 +201,20 @@ onMounted(load);
 <template>
   <div class="config-page"
     ><div class="header"
-      ><div><h2>长任务配置</h2><p>按任务类型的优先级管理自动触发顺序，类型优先级数值越小越优先（从小到大）。</p></div
+      ><div>
+        <h2>报告类型配置</h2>
+        <p class="priority-hint">
+          <InfoFilled aria-hidden="true" />
+          <span>报告类型决定长任务的触发顺序。<strong>优先级数值越小，越先触发。</strong></span>
+        </p>
+      </div
       ><div class="actions"
         ><select
           v-if="activeTab === 'configs'"
           v-model="selectedTypeId"
-          aria-label="任务类型筛选"
+          aria-label="报告类型筛选"
           @change="resetFlowPageAndLoad"
-          ><option :value="undefined">全部任务类型</option
+          ><option :value="undefined">全部报告类型</option
           ><option v-for="t in configuredTypes" :key="t.id" :value="t.id">{{ t.name }}</option></select
         ><input v-model="keyword" placeholder="搜索任务名称" @input="onKeywordInput" /><input
           v-model="creator"
@@ -220,13 +227,13 @@ onMounted(load);
         ><button @click="load">刷新</button></div
       ></div
     ><div class="tabs" role="tablist">
-      <button class="tab" :class="{ active: activeTab === 'configs' }" @click="switchTab('configs')">长任务配置</button>
-      <button class="tab" :class="{ active: activeTab === 'types' }" @click="switchTab('types')">长任务类型管理</button>
+      <button class="tab" :class="{ active: activeTab === 'configs' }" @click="switchTab('configs')">报告类型分配</button>
+      <button class="tab" :class="{ active: activeTab === 'types' }" @click="switchTab('types')">报告类型管理</button>
     </div>
     <section v-if="activeTab === 'types'" class="panel"
       ><div class="panel-title"
-        ><h3>长任务类型管理</h3
-        ><div class="panel-actions"><button class="primary" @click="openCreate">新增类型</button></div></div
+        ><h3>报告类型管理</h3
+        ><div class="panel-actions"><button class="primary" @click="openCreate">新增报告类型</button></div></div
       ><table
         ><thead
           ><tr><th>名称</th><th>说明</th><th>类型优先级</th><th>状态</th><th>操作</th></tr></thead
@@ -240,7 +247,7 @@ onMounted(load);
             ><td
               ><button @click="openEdit(t)">编辑</button><button class="danger" @click="remove(t)">删除</button></td
             ></tr
-          ><tr v-if="!types.length"><td colspan="5" class="empty">暂无类型</td></tr></tbody
+          ><tr v-if="!types.length"><td colspan="5" class="empty">暂无报告类型</td></tr></tbody
         ></table
       ><el-pagination
         class="type-pagination"
@@ -255,14 +262,14 @@ onMounted(load);
     /></section>
     <section v-else class="panel"
       ><div class="panel-title"
-        ><h3>长任务配置列表</h3><span>{{ flowTotal }} 条</span></div
+        ><h3>报告类型分配列表</h3><span>{{ flowTotal }} 条</span></div
       ><div v-if="loading" class="empty">加载中…</div
       ><template v-else
         ><table
           ><thead
             ><tr
-              ><th>名称</th><th>创建人</th><th>任务类型</th
-              ><th title="优先级由任务类型统一控制，数值越小越优先">类型优先级</th><th>启用状态</th><th>更新时间</th
+              ><th>名称</th><th>创建人</th><th>报告类型</th
+              ><th title="优先级由报告类型统一控制，数值越小越优先">类型优先级</th><th>启用状态</th><th>更新时间</th
               ><th>操作</th></tr
             ></thead
           ><tbody
@@ -287,19 +294,19 @@ onMounted(load);
           layout="total, sizes, prev, pager, next, jumper"
           @size-change="changeFlowPageSize"
           @current-change="changeFlowPage" /></template></section
-    ><el-dialog v-model="dialog" title="长任务类型" width="460px"
+    ><el-dialog v-model="dialog" title="报告类型" width="460px"
       ><el-form label-width="90px"
         ><el-form-item label="名称"><el-input v-model="form.name" maxlength="128" /></el-form-item
         ><el-form-item label="说明"><el-input v-model="form.description" type="textarea" /></el-form-item
-        ><el-form-item label="排序值"><el-input-number v-model="form.sortOrder" :min="0" /></el-form-item
+        ><el-form-item label="类型优先级"><el-input-number v-model="form.sortOrder" :min="0" /></el-form-item
         ><el-form-item label="启用"><el-switch v-model="form.enabled" /></el-form-item></el-form
       ><template #footer
         ><button @click="dialog = false">取消</button><button class="primary" @click="save">保存</button></template
       ></el-dialog
-    ><el-dialog v-model="flowDialog" title="编辑长任务配置" width="460px"
+    ><el-dialog v-model="flowDialog" title="编辑报告类型配置" width="460px"
       ><el-form label-width="90px"
-        ><el-form-item label="任务类型"
-          ><el-select disabled v-model="flowForm.typeId" style="width: 100%"
+        ><el-form-item label="报告类型"
+          ><el-select v-model="flowForm.typeId" style="width: 100%"
             ><el-option
               v-for="t in allTypes.filter((x) => x.enabled)"
               :key="t.id"
@@ -325,14 +332,33 @@ onMounted(load);
   gap: 12px;
 }
 .header {
+  flex-wrap: wrap;
   margin-bottom: 16px;
 }
 .header h2 {
   margin: 0;
 }
-.header p {
-  margin: 5px 0;
-  color: #64748b;
+.priority-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 0;
+  color: #475569;
+  font-size: 13px;
+  line-height: 20px;
+  text-wrap: pretty;
+}
+.priority-hint svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  color: #3b82f6;
+}
+.priority-hint strong {
+  color: #1d4ed8;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .actions {
   display: flex;
